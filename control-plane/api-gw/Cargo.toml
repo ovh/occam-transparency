@@ -1,0 +1,61 @@
+[package]
+name = "occam-api-gw"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+occam-shared = { path = "../shared" }
+tokio.workspace = true
+axum.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+chrono.workspace = true
+anyhow.workspace = true
+sha2.workspace = true
+p256.workspace = true
+sqlx.workspace = true
+rustls.workspace = true
+
+# The agent's client certificate, to read its serial off.
+#
+# ingress-nginx forwards the certificate (`ssl-client-cert`) and does NOT emit
+# `$ssl_client_serial` - its template sets verify, subject-dn and issuer-dn and
+# nothing else - so the serial is parsed here. Same version and same feature as
+# occam-shared's, which is the crate that encodes these certificates: one
+# decoder on both ends of the wire means one spelling of a serial.
+x509-cert = { version = "0.3", features = ["pem"] }
+# Serials in log lines and in the public lookup's URL.
+hex.workspace = true
+
+# Reverse proxy to internal services (enrollment-svc).
+reqwest.workspace = true
+
+# Required for axum SSE streaming (futures_core::Stream trait).
+# Already present in the dependency graph via axum; this makes it importable.
+futures-core = { version = "0.3", default-features = false }
+
+# JWT verification: RS256 for Keycloak dashboard users, ES256 for OKMS.
+jsonwebtoken.workspace = true
+
+# A tenant name's NFKD form, for its client id (keycloak_onboard::slug, the
+# rule of tools/onboard-customer.py); already in the lock through url/idna.
+unicode-normalization = "0.1"
+
+# api-gw had no dev-dependencies at all, which is the structural reason it
+# carried four unit tests - all of them parsing CIDRs. The route tests in
+# src/rest/mod.rs need a KMS double and a way to drive the router.
+[dev-dependencies]
+occam-shared = { path = "../shared", features = ["test-mocks"] }
+tokio = { workspace = true, features = ["test-util"] }
+tower = { version = "0.5", features = ["util"] }
+# Test-only: the JWT interop test implements KmsClient, which is an
+# #[async_trait] trait. Without the macro the impl is compared raw against
+# the desugared trait and every method with a reference argument fails
+# E0195 on lifetimes.
+async-trait.workspace = true

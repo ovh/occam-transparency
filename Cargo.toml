@@ -1,0 +1,178 @@
+[workspace]
+resolver = "2"
+members = [
+    "control-plane/shared",
+    "control-plane/enrollment-svc",
+    "control-plane/verifier-svc",
+    "control-plane/policy-engine",
+    "control-plane/api-gw",
+    "control-plane/audit-svc",
+    "data-plane/occam-agent",
+    # NVML loaded at run time (dlopen of libnvidia-ml.so.1): the only crate
+    # with unsafe code (its FFI), and one no other crate depends on - the
+    # user's decision Q-18 of 2026-10-12 (B300-16a).
+    "data-plane/occam-nvml",
+    # A Relying Party reference client. Deliberately does not depend on
+    # occam-shared outside its dev-dependencies: it exists to show that
+    # somebody who did not write the service can consume its output.
+    "clients/occam-verify",
+    # A port of NVIDIA's local GPU evidence verifier (B300-21, route B, first
+    # half): a library verifier-svc alone depends on since B300-21b, route B's
+    # second half (gpu_local, reached by no request until B300-13).
+    "control-plane/nvidia-evidence",
+    # The confidential inference gateway (CI-2b): OHTTP (RFC 9458) to an HPKE
+    # key born in the attested VM, its key configuration bound to the agent's
+    # EAT by occam_shared::inference_binding, relayed to a local
+    # OpenAI-compatible server. docs/specs/confidential-inference-wire.md.
+    "data-plane/occam-ci-gateway",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+# Raised from 1.75.0 on 2026-09-19, because 1.75.0 was never true.
+#
+# `clippy::incompatible_msrv` caught `slice::as_chunks` in
+# control-plane/shared/src/ovmf_table.rs, stable since 1.88. That was the only
+# violation clippy found, but it is the first time anything has ever checked:
+# there is no CI, and the deployment server runs 1.92, so a floor of 1.75 had
+# never been compiled against and was an aspiration rather than a measurement.
+#
+# Raised rather than worked around. The alternative was rewriting `as_chunks`
+# back into `chunks_exact` plus a fallible array conversion, which reintroduces
+# an error branch that cannot be reached - and an unreachable branch in a
+# parser reading customer-supplied firmware is exactly what that code was
+# rewritten to remove.
+#
+# This is a real promise for one crate: `clients/occam-verify` is meant to be
+# published, and inherits this value. Its own code may well build on something
+# older, but nobody has compiled it against an older toolchain, so claiming one
+# would be the same fiction in a smaller font. Lower it when someone measures
+# it, not before.
+rust-version = "1.88.0"
+authors = ["OVHcloud oCCAM Team"]
+license = "Apache-2.0"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["full"] }
+axum = { version = "0.8", features = ["macros"] }
+# 0.23.45 and not 0.23, for RUSTSEC-2026-0285 / GHSA-2mjx-qc3c-rqvc: before
+# 0.23.45, TLS 1.3 handshake messages were accepted across an encryption-level
+# boundary. Found on 2026-09-24 by `python tools/audit-deps.py` (OSV) with
+# 0.23.43 in Cargo.lock. The floor is raised here as well as in the lockfile so
+# that no `cargo update` or fresh resolution can go back under it; 0.23.45
+# declares rust-version 1.71, below this workspace's 1.88.
+#
+# aws-lc-rs and not ring since lot PQ-3 (2026-10-24, the user's decision:
+# the most secure choice the libraries offer): rustls offers the hybrid
+# post-quantum group X25519MLKEM768 under aws-lc-rs only, and
+# `prefer-post-quantum` puts it first in rustls' own default list, which
+# sqlx and axum-server take. oCCAM's own configurations go through
+# occam_shared::tls_provider, which names the groups itself. Until reqwest
+# 0.13 (2026-11-27) ring was compiled into rustls through reqwest 0.12's
+# `rustls-tls`; 0.13's `rustls` is aws-lc-rs, and reqwest takes the process
+# default every main installs first. ring stays for verifier-svc's and
+# occam-verify's signature checks (and rcgen's default features).
+rustls = { version = "0.23.45", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "v5", "v7", "serde"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
+thiserror = "2"
+anyhow = "1"
+zeroize = { version = "1", features = ["derive"] }
+chrono = { version = "0.4", features = ["serde"] }
+aes-gcm = "0.11"
+# ecdh is for secret_wrap: releasing a secret encrypted to a key the
+# enclave holds needs ECDH, not just signatures.
+p256 = { version = "0.14", features = ["ecdsa", "ecdh"] }
+sha2 = "0.11"
+hkdf = "0.13"
+# 0.13 since 2026-11-27: `rustls` (was `rustls-tls`), `query` and `form` now
+# opt-in. Its `rustls` reads the host's root store through
+# rustls-platform-verifier unless a client names its roots, where 0.12's
+# `rustls-tls` loaded webpki-roots: every client names them,
+# occam_shared::http::with_bundled_roots (the same Mozilla set), held by
+# that module's test; a decision-plane guest has no store of its own.
+reqwest = { version = "0.13", features = ["json", "query", "form", "rustls"], default-features = false }
+# Dependabot flags `rsa` 0.9 here (RUSTSEC-2023-0071, Marvin: key recovery
+# by timing, no fixed version). It arrives as an optional dependency of
+# `sqlx-mysql`, and Cargo.lock records optional dependencies whether or
+# not a feature enables them, so a lockfile scanner sees it. Nothing
+# compiles it: `cargo tree -i rsa --target all` prints nothing, before or
+# after any feature change here, while the same command on sqlx-postgres
+# prints a tree. Measured on 2026-09-18 - do not spend an afternoon
+# trimming features to make the alert go away, it does not move.
+# The honest resolution is to dismiss the alert as "vulnerable code not
+# actually used", with that command as the evidence.
+#
+# `runtime-tokio` and `tls-rustls-aws-lc-rs` rather than `runtime-tokio-rustls`
+# (which is `tls-rustls-ring`) since PQ-3, 2026-10-24: sqlx builds its own
+# rustls client on rustls' default aws-lc-rs provider, X25519MLKEM768 first
+# under `prefer-post-quantum` (sqlx-core 0.8.6, net/tls/tls_rustls.rs:94-104).
+sqlx = { version = "0.9", features = ["postgres", "uuid", "chrono", "runtime-tokio", "tls-rustls-aws-lc-rs"] }
+async-trait = "0.1"
+# 0.7 pulled rustls-pemfile, flagged unmaintained by RUSTSEC-2025-0134.
+# Only two symbols are used from this crate - RustlsConfig::from_config
+# and bind_rustls - because shared/src/tls.rs builds its own
+# rustls::ServerConfig and parses PEM itself, so the upgrade surface is
+# two call sites.
+axum-server = { version = "0.9", features = ["tls-rustls"] }
+rcgen = "0.14"
+# Already in Cargo.lock through axum; a direct dependency of occam-shared since
+# 2026-10-03 for the TLS acceptor that hands the proxy's certificate identity
+# to every request (audit H5). tower-service, not axum's AddExtension, whose
+# module is private in axum 0.7 (E0603 on the reference host, 2026-10-04).
+tower-service = "0.3"
+tokio-rustls = "0.26"
+rustls-pki-types = "1"
+# 10.4 and not 9, for CVE-2026-25537 / GHSA-h395-gr6q-cpjc: a standard claim
+# sent with the wrong JSON type parsed to `FailedToParse`, which the validator
+# treated exactly like `NotPresent`, so an enabled `validate_exp` skipped a
+# malformed `exp` entirely. 10.3.0 makes `FailedToParse` an error whenever the
+# corresponding `validate_*` is on.
+#
+# This deployment was NOT exposed, and the reason is worth keeping: both call
+# sites list `exp` in `required_spec_claims`
+# (`api-gw/src/middleware/auth.rs`, `clients/occam-verify/src/lib.rs`), which is
+# the one path the old code checked with `matches!(.., Parsed(_))`. That was a
+# configuration standing in for a library guarantee; now it is both.
+#
+# 12 since 2026-11-27 (12 refuses an empty HMAC secret, so `from_secret`
+# returns a Result: one test of occam-verify; 11 removed APIs no call site
+# here used; neither changes a verification this workspace makes).
+#
+# `aws_lc_rs` and not `rust_crypto`, deliberately. 10.0 removed the default
+# crypto backend, so one must be named. aws-lc-rs is already compiled in every
+# build of this workspace - rustls and rustls-webpki pull it - and it is the
+# closest thing to the `ring` backend 9.x used on these same call sites.
+# `rust_crypto` would pull `rsa`, which is exactly what the `ring` pin below
+# exists to keep out of the binary, plus ed25519-dalek, p256, p384 and rand.
+#
+# It is NOT free, and the first draft of this comment said it was. jsonwebtoken
+# enables an aws-lc-rs feature that rustls does not, which adds `untrusted
+# 0.7.1` - so the graph now carries two versions of `untrusted`, 0.7.1 under
+# aws-lc-rs and 0.9.0 under ring. One small crate against five is still the
+# trade that was wanted; "adds no new code" was simply wrong, and the lockfile
+# said so.
+jsonwebtoken = { version = "12", features = ["aws_lc_rs"] }
+getrandom = "0.4"
+subtle = "2"
+p384 = { version = "0.14", features = ["ecdsa"] }
+# Signature verification for X.509 path validation (chain.rs). Already in the
+# tree via rustls, so pinning it here adds no new code to the build - and it
+# keeps the `rsa` crate, and RUSTSEC-2023-0071 with it, out of the binary.
+ring = "0.17"
+hmac = "0.13"
+base64 = "0.23"
+hex = "0.4"
+# 0.14 rather than 0.13, for RUSTSEC-2024-0437 (uncontrolled recursion in
+# protobuf 2.28). 0.13 pins `protobuf ^2`, non-optional, and it really is
+# compiled - `cargo tree -e normal -i protobuf` on 2026-09-03 printed
+# `protobuf v2.28.0 <- prometheus v0.13.4 <- occam-shared`, and from there
+# all seven crates. 0.14 moves to `protobuf ^3.7.2` and makes it optional;
+# `>=3.7.2` is exactly the range the advisory names as fixed. Nothing this
+# crate uses (Registry, Opts, *Vec, Encoder, TextEncoder, core::Collector)
+# changed between the two.
+prometheus = "0.14"

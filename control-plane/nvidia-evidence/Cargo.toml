@@ -1,0 +1,59 @@
+[package]
+name = "occam-nvidia-evidence"
+description = "A port of NVIDIA's local GPU evidence verifier: SPDM report, opaque data, device chain, FWID"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+
+# A LEAF, ON PURPOSE (B300-21, route B, first half).
+#
+# Since B300-21b (2026-10-14) verifier-svc depends on this crate, and nothing
+# else in the workspace does: the test `only_verifier_svc_depends_on_this_crate`
+# holds that list, and a lot that adds a dependent adds it there and says so
+# in its commit. verifier-svc's binary moved with it (the release sha256 of
+# B300-21b); no other binary links this crate.
+#
+# It does not depend on occam-shared either. It carries no binding between two
+# ends of oCCAM, only facts about NVIDIA's formats, ported from NVIDIA's own
+# verifier with their vectors (CLAUDE.md, "The corollary"). A binding would
+# live in occam-shared with an independent half; a vendor format has one
+# right answer and one implementation.
+#
+# The dependencies are already in Cargo.lock, at the features the workspace
+# already compiles them with: `x509-cert` exactly as occam-shared and
+# verifier-svc declare it, `p384` from the workspace. Another feature here
+# would be unified into every crate that shares the package and could move a
+# binary that never calls this code (the release sha256 check says whether it
+# did). A new dependency goes through `python tools/audit-deps.py` first, and
+# through the test that holds this list
+# (`no_source_file_of_this_crate_contains_unsafe_and_its_manifest_names_only_the_allowed_dependencies`).
+#
+# B300-22 (2026-10-15) added the RIM and OCSP halves of route B, and with
+# them five dependencies, each through `python tools/audit-deps.py` first
+# (AI-ENG-10; the user's decision of 2026-10-15 on the lot's question 3):
+# `roxmltree` reads a RIM's XML (a read-only tree, `forbid(unsafe_code)`, no
+# DTD unless asked, which this crate never does); `x509-ocsp` is RustCrypto's
+# RFC 6960 types over the `der`, `spki` and `x509-cert` already in the lock;
+# `sha1` (already in the lock) hashes a responder's key for an OCSP
+# `ResponderID` byKey, which RFC 6960 section 4.2.1 defines as SHA-1;
+# `base64` and `serde_json` move from the tests to the code, the RIM
+# service answering JSON whose `rim` is base64, as are the XML signature's
+# values and certificates.
+[dependencies]
+p384.workspace = true
+x509-cert = { version = "0.2", features = ["pem"] }
+sha2.workspace = true
+thiserror.workspace = true
+roxmltree = "0.21.1"
+x509-ocsp = "0.2.1"
+sha1 = "0.11"
+base64.workspace = true
+serde_json.workspace = true
+
+# Only to read NVIDIA's vectors in the tests: the JSON and CMW envelopes are
+# not the report, and no production path decodes them here.
+[dev-dependencies]
+hex.workspace = true

@@ -1,0 +1,156 @@
+[Unit]
+Description=oCCAM Attestation Agent
+Documentation=https://github.com/ovh/occam-sdk
+After=network-online.target
+# After cloud-init's network stage, which writes the enrolment credential
+# of a lab guest (write_files, review of 2026-10-05). That stage is ordered
+# Before=network-online.target upstream already; named here so the agent
+# never reads its credential file before it is written, whichever name the
+# stage has (cloud-init.service, cloud-init-network.service since 24.3). A
+# unit that does not exist orders nothing.
+After=cloud-init.service cloud-init-network.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=occam
+Group=occamgrp
+EnvironmentFile=/etc/occam/agent.env
+ExecStart=/usr/bin/occam-agent
+Restart=on-failure
+RestartSec=5
+
+# Exit 78 means "this machine has no TEE device", and no amount of restarting
+# will give it one.
+#
+# Without this line the agent logged the same refusal every five seconds for
+# as long as anybody left it running. Watched on 2026-09-17 on two different
+# hosts, both times because the agent had been installed beside the control
+# plane rather than inside the confidential guest - an easy mistake, since an
+# SNP *host* does have /dev/sev, and only the guest has /dev/sev-guest.
+#
+# 78 is sysexits.h EX_CONFIG, so `systemd-analyze exit-status 78` says what it
+# means. The value is `NO_TEE_EXIT_CODE` in main.rs; a test compares the two
+# files, because this is a number that has to be the same in both and nothing
+# else would notice if it stopped being.
+RestartPreventExitStatus=78
+
+# Exit 77 means "the policy that governs this enclave is retired"
+# (403 OCCAM_ERR_017 at enrolment or renewal, 2026-10-05, and at an
+# attestation since A-017, written the same day). A retirement is never undone,
+# so a restart would only enrol, be refused and be audited again every
+# RestartSec: enrollment-svc finds the enclave by its node and refuses it
+# again. 77 is sysexits.h EX_NOPERM; `POLICY_RETIRED_EXIT_CODE` in main.rs,
+# compared with this line by a test. Once another policy governs the node
+# (attached to its enclave, or listing its measurement for a new node),
+# `systemctl restart occam-agent`.
+RestartPreventExitStatus=77
+
+# Exit 79 means "the tenant's enrolment credential was refused, or its file is
+# unusable" (403 OCCAM_ERR_018, 2026-10-05): absent where the tenant requires
+# one, unknown, revoked, expired, outside its measurements or exhausted, or a
+# file owned or readable too widely. A restart would be refused the same way.
+# `CREDENTIAL_REFUSED_EXIT_CODE` in main.rs, compared with this line by a test.
+# Put a valid credential at OCCAM_ENROLMENT_CREDENTIAL_FILE, then
+# `systemctl restart occam-agent`.
+RestartPreventExitStatus=79
+
+# How a report is taken, and why this unit could not take one.
+#
+# The agent asks the firmware through configfs-tsm - it makes a directory
+# under /sys/kernel/config/tsm/report, writes the 64-byte nonce to `inblob`
+# and reads the signed report back from `outblob` (quote_engine/sev_snp.rs).
+# That path was chosen over the SNP_GET_REPORT ioctl on /dev/sev-guest
+# because it needs no `unsafe`, and the ioctl path is still unimplemented.
+#
+# So the DeviceAllow lines further down are NOT what makes SEV-SNP attestation
+# work, and as shipped until 2026-09-16 this unit could not attest at all:
+# ProtectKernelTunables=true mounts /sys/kernel read-only, and everything
+# under the report directory belongs to root.
+#
+# What made the lab guest work was a drop-in written by hand -
+# /etc/systemd/system/occam-agent.service.d/, created by nothing in this
+# repository - which set User=root and turned the protection off. It was found
+# on 2026-09-16 only because the guest was being wiped. A fresh install on a
+# real SEV-SNP machine would have failed to attest, pointing at the TEE rather
+# than at this file. known-gaps step 05 saw it coming ("add
+# SupplementaryGroups and a udev rule to the systemd unit, or the agent will be
+# denied the device the day the real path lands"); the real path landed as
+# configfs-tsm rather than the ioctl, and the unit did not follow.
+#
+# The grant below is the narrow one, and it was arrived at by measuring rather
+# than by reasoning. Handing the report DIRECTORY to the service group is not
+# enough: an ExecStartPre that chgrp'd it to occamgrp let the agent mkdir its
+# entry and then failed with
+#
+#     opening inblob: Permission denied (os error 13)
+#
+# because configfs creates the attribute files inside that entry owned by root
+# whatever the parent's ownership. CAP_DAC_OVERRIDE is what bypasses that, and
+# it is one capability rather than the forty root carries. Measured on a real
+# SEV-SNP guest the same day: with it, `Self-attestation quote generated
+# tee_type=SEV_SNP quote_len=1184`, still as occam:occamgrp.
+
+# Security hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+# false, not true: it is what makes /sys/kernel read-only, and
+# /sys/kernel/config is under it. ProtectSystem=strict leaves /sys alone, so
+# this directive is the only thing standing between the agent and configfs.
+ProtectKernelTunables=false
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+MemoryDenyWriteExecute=true
+
+# Exactly one capability, in both sets: the bounding set is what the process
+# may ever hold, the ambient set is what it actually starts with. Naming it
+# twice is not redundancy - with only the bounding entry the agent would hold
+# nothing, and the failure would again be EACCES on inblob.
+#
+# CAP_DAC_OVERRIDE bypasses file permission checks, and nothing else. It does
+# not grant module loading, raw sockets, ptrace or mount - all of which root
+# would carry. Adding a second capability here should need the same kind of
+# measurement this one got.
+CapabilityBoundingSet=CAP_DAC_OVERRIDE
+AmbientCapabilities=CAP_DAC_OVERRIDE
+
+# The agent persists nothing - the configfs `inblob` is its only write
+# anywhere on the filesystem - so no state directory is granted.
+ReadWritePaths=/sys/kernel/config
+# /run/occam, for the workload socket (OCCAM_AGENT_SOCKET, off unless set).
+# ProtectSystem=strict makes /run read-only to the agent, so without this the
+# bind fails with EROFS. 0755 on the directory, not 0750: access is the
+# socket's own 0660 and OCCAM_AGENT_SOCKET_GROUP, and a workload in that
+# group but not in occamgrp must still traverse the directory. Added
+# 2026-09-24, not yet started under systemd.
+RuntimeDirectory=occam
+RuntimeDirectoryMode=0755
+
+# TEE guest device access.
+#
+# NOT the SEV-SNP path - see the note above; SEV-SNP goes through configfs.
+# These cover TDX, and the SNP ioctl if it is ever implemented. Intel SGX
+# was removed on 2026-10-02, and /dev/sgx_enclave with it.
+# Detection reads them too: detect_tee_type() probes for their existence.
+#
+# Guest interfaces only. /dev/sev is the HOST device created by the ccp
+# module on any EPYC with a Platform Security Processor; it cannot produce
+# an attestation report and was allowed here until 2026-09.
+#
+# Note that DeviceAllow is a cgroup device policy, not DAC: the agent also
+# needs read/write permission on the node. /dev/sev-guest is typically
+# root:root 0600, so a udev rule or
+# SupplementaryGroups= is still required - see known-gaps step 05.
+DeviceAllow=/dev/sev-guest rw
+DeviceAllow=/dev/tdx_guest rw
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=occam-agent
+
+[Install]
+WantedBy=multi-user.target

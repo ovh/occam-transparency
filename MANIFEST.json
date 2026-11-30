@@ -1,0 +1,1460 @@
+{
+ "decision_plane_measurement": "2eca555ce4eb4e47c8c07d4c8401fff87c72cee76f0d287a2e728d945dab434b909b7ca3e960650c3557dcde89529282",
+ "dp_binaries": {
+  "binaries": {
+   "occam-api-gw": {
+    "sha256": "85ba93e6c968adfa62d184d755ac6524a427365f516b0e91fdf14efd3cf89d85",
+    "size": 26827264
+   },
+   "occam-policy-engine": {
+    "sha256": "0406fe37713a880108404de6a451fa4d496ab661dd792ecdb5a2431065faa81d",
+    "size": 17149568
+   },
+   "occam-verifier-svc": {
+    "sha256": "4fd49741dbbdd7b15223eb0e88bccb0d221594752028ea7a4afed931fc56fe53",
+    "size": 19136568
+   }
+  },
+  "command": "cargo build --release --locked -p occam-api-gw -p occam-verifier-svc -p occam-policy-engine --target-dir /target",
+  "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)"
+ },
+ "files": {
+  ".gitattributes": {
+   "mode": "644",
+   "sha256": "705fd4d6451a31d36b3df7de96f83f30ac976c9b4a6d1e51671d8e2f33e2d0da",
+   "size": 8
+  },
+  "Cargo.lock": {
+   "mode": "644",
+   "sha256": "ee9f7eb76d7ba92b676db36ebb78ef72be8784448dff52e52c222ba140b7ae03",
+   "size": 97355
+  },
+  "Cargo.toml": {
+   "mode": "644",
+   "sha256": "6bb45cbd049cdb29c002f6f5a6280b0f889bdb78408756927b650cd453e84bae",
+   "size": 9708
+  },
+  "LICENSE": {
+   "mode": "644",
+   "sha256": "aac73b3148f6d1d7111dbca32099f68d26c644c6813ae1e4f05f6579aa2663fe",
+   "size": 11360
+  },
+  "README.md": {
+   "mode": "644",
+   "sha256": "3c0fbdcede4fc2db35f7043954a0a2fc7b67032cf3d963be344d44082a2c9959",
+   "size": 3933
+  },
+  "clients/occam-verify/Cargo.toml": {
+   "mode": "644",
+   "sha256": "81c8ad631ed213ac4157340e8e791fc29d27e9330bbe4c2ba4ebc37713377d3e",
+   "size": 4796
+  },
+  "clients/occam-verify/src/lib.rs": {
+   "mode": "644",
+   "sha256": "64f50a19853592dc0e16bfccfc7ef1e91e0da1937d0e9230497a3cff8e951e18",
+   "size": 46697
+  },
+  "clients/occam-verify/src/secret.rs": {
+   "mode": "644",
+   "sha256": "40eaa15d2d78fd556ae1cd5506d54f2903e7abc6e86e97254a0a25c6ecce5166",
+   "size": 9447
+  },
+  "clients/occam-verify/src/secret_v2.rs": {
+   "mode": "644",
+   "sha256": "d45661bffbaa469699868e82bca62b53a94bc43182dccf20e3bb58951bdf5538",
+   "size": 11930
+  },
+  "clients/occam-verify/src/signer_evidence.rs": {
+   "mode": "644",
+   "sha256": "cd9b960b5da82548c36a6ab7c97fa0735c07499dae70c18234d4e5ed2c4626e1",
+   "size": 71330
+  },
+  "control-plane/api-gw/Cargo.toml": {
+   "mode": "644",
+   "sha256": "ae822d286d19156858da7d743b559e7311a088abe44cc5ad469618c184a65772",
+   "size": 2345
+  },
+  "control-plane/api-gw/src/jwks.rs": {
+   "mode": "644",
+   "sha256": "0862919cb39cabb5b4c2e79d637f5ea760723bbe1beff1de8d274a1e90251503",
+   "size": 9018
+  },
+  "control-plane/api-gw/src/jwt.rs": {
+   "mode": "644",
+   "sha256": "d42cf8ae6f889bb46b4f6d629bbc5cfcd3639cfba9fd427103ca67af6bfeecd5",
+   "size": 50222
+  },
+  "control-plane/api-gw/src/keycloak_onboard.rs": {
+   "mode": "644",
+   "sha256": "011882b2a7a87ad973ec2e1e67242afc393ed31e13f6c1721d544cc18ef74a0d",
+   "size": 27839
+  },
+  "control-plane/api-gw/src/keycloak_purge.rs": {
+   "mode": "644",
+   "sha256": "6a3f7afca78b60d8a878ae38fb8122d47a214bcd3fcadf9f8f09d9ed7504c955",
+   "size": 20263
+  },
+  "control-plane/api-gw/src/main.rs": {
+   "mode": "644",
+   "sha256": "eedd3fdf857ced8b957c5e2a48d694de449c39c869ece01f05d98c3db50ce961",
+   "size": 67857
+  },
+  "control-plane/api-gw/src/middleware/auth.rs": {
+   "mode": "644",
+   "sha256": "d3c85b67c08429c7f14c690c0df4ff6f06de813c16ab6a8a2552956f70637cbe",
+   "size": 97354
+  },
+  "control-plane/api-gw/src/middleware/error_log.rs": {
+   "mode": "644",
+   "sha256": "18ce6afa149225971250112de8165c4ce68b798b5c981efab1523482a45c7d5d",
+   "size": 12822
+  },
+  "control-plane/api-gw/src/middleware/mod.rs": {
+   "mode": "644",
+   "sha256": "6047a6291713a3256c3126e598c44ba10448c815e717a87ac1d05458749659ff",
+   "size": 932
+  },
+  "control-plane/api-gw/src/middleware/rate_limit.rs": {
+   "mode": "644",
+   "sha256": "d866f8aa15242e0a635155c23dbfee87c10e5b6aa8b8da41e2f0d6171b0af63b",
+   "size": 34542
+  },
+  "control-plane/api-gw/src/middleware/revocation.rs": {
+   "mode": "644",
+   "sha256": "204051e901aeee4be2a7084cf8dd5ab6007f3d2182ccd75a1e4c83e6ad51a622",
+   "size": 41234
+  },
+  "control-plane/api-gw/src/middleware/tenant_ctx.rs": {
+   "mode": "644",
+   "sha256": "c64674d6aeb38bb01d10c16484acde129166e3c2f7bcd86c9e000aca95f1950f",
+   "size": 6742
+  },
+  "control-plane/api-gw/src/middleware/testdata/keycloak-test-jwks.json": {
+   "mode": "644",
+   "sha256": "bd7a34e50b865377d08ec15a2f8fd881a9ca084c0ef704731a2295096d0f94e4",
+   "size": 505
+  },
+  "control-plane/api-gw/src/middleware/testdata/keycloak-test-rsa.pem": {
+   "mode": "644",
+   "sha256": "1dc60a34fcea71b1c23a8b8b068300909c11e853b47cdb36f102c1949adcf3f3",
+   "size": 1679
+  },
+  "control-plane/api-gw/src/rest/agent.rs": {
+   "mode": "644",
+   "sha256": "d6546033b8ba4a1c020f0f3740c5b57748b5f5a4293144d65c43d80207015e75",
+   "size": 17555
+  },
+  "control-plane/api-gw/src/rest/api_clients.rs": {
+   "mode": "644",
+   "sha256": "5408a71d3e968b2b3ab8551de86eba219ccbd9e10b87445f95543bf5a5360ed3",
+   "size": 17924
+  },
+  "control-plane/api-gw/src/rest/attest.rs": {
+   "mode": "644",
+   "sha256": "f8aad7b6889d0bae6a13594e31c8f5b974476df6764516f7d634a8d0f82e8fff",
+   "size": 199543
+  },
+  "control-plane/api-gw/src/rest/attestations.rs": {
+   "mode": "644",
+   "sha256": "15ce51a932af07579e4d4f6c3fd7d7f8a1998e91c01ec889797946c1f953c88c",
+   "size": 55144
+  },
+  "control-plane/api-gw/src/rest/audit.rs": {
+   "mode": "644",
+   "sha256": "8fc6bf2ab107ab02985043b9123009cb8a25ff304f5470189ea2fc3d12858834",
+   "size": 83208
+  },
+  "control-plane/api-gw/src/rest/auth.rs": {
+   "mode": "644",
+   "sha256": "38c1460aaf488bb9f5cf9f4ba0b784c94b39babd708b2b7a0d21e98a53afe56c",
+   "size": 3709
+  },
+  "control-plane/api-gw/src/rest/cleanup.rs": {
+   "mode": "644",
+   "sha256": "f13d58675c0e19c35e7d9866e0aae3904d0dc95bdc92e6c6b5062ec8f72d7012",
+   "size": 22330
+  },
+  "control-plane/api-gw/src/rest/collateral_endpoints.rs": {
+   "mode": "644",
+   "sha256": "9c9ce1521d1734a429e882791ba492c23f986e3e4db73afdd5048c2d09733fc6",
+   "size": 23211
+  },
+  "control-plane/api-gw/src/rest/dashboard.rs": {
+   "mode": "644",
+   "sha256": "21aefed63b0c9d55bd339837a5d001619aaa99331a7f8ddf19709b7e1a799281",
+   "size": 11694
+  },
+  "control-plane/api-gw/src/rest/demo_feed.rs": {
+   "mode": "644",
+   "sha256": "815de2cbc672029464add32459ead7628fcea7da7b435e4aeb7b5368d7c3d6ab",
+   "size": 71884
+  },
+  "control-plane/api-gw/src/rest/demo_page.rs": {
+   "mode": "644",
+   "sha256": "e5de1eb7ffa9ea6ded625837ff8e902644982ce09fd54e38984cefc0301199f7",
+   "size": 45116
+  },
+  "control-plane/api-gw/src/rest/dp_bundle.rs": {
+   "mode": "644",
+   "sha256": "74de1198aeb28a0f440353646bdacca0e881bb65a3a5c99f92a96e574dc41264",
+   "size": 76184
+  },
+  "control-plane/api-gw/src/rest/enclave_measurement.rs": {
+   "mode": "644",
+   "sha256": "393dcbe983ac9be580645f50cda1786b323d292b0c26e423c4b60f5f38b6b5c4",
+   "size": 11865
+  },
+  "control-plane/api-gw/src/rest/enclave_roles.rs": {
+   "mode": "644",
+   "sha256": "89bf8fe38a678017788816aa453c625b4d92423a2e09876864d3daa3770febf5",
+   "size": 13540
+  },
+  "control-plane/api-gw/src/rest/enclaves.rs": {
+   "mode": "644",
+   "sha256": "2d4e5b89db165b3e4280e9614d91419dcf5593d393f89b2d1bacde946d16e870",
+   "size": 88396
+  },
+  "control-plane/api-gw/src/rest/enrollment_proxy.rs": {
+   "mode": "644",
+   "sha256": "dc4feaad4336946b89f34ba360f151b4d7ca5e17bdc9b3b0efcc012c5997c4bd",
+   "size": 14431
+  },
+  "control-plane/api-gw/src/rest/enrolment_credentials.rs": {
+   "mode": "644",
+   "sha256": "b45a4e1fce21cd06d259c91df0039a72bc251b9e53601bce6e752017e8321b8a",
+   "size": 43683
+  },
+  "control-plane/api-gw/src/rest/firmware.rs": {
+   "mode": "644",
+   "sha256": "0a9870e4bed33f0f9b4b7de94d61ad4b0acf7ce34c970c1b21c93d56bcc8023b",
+   "size": 66733
+  },
+  "control-plane/api-gw/src/rest/firmware_usage.rs": {
+   "mode": "644",
+   "sha256": "46306f4e0020a2e7de22f20618cb7659acb4f6603b53b6867a60b97c2f066fe6",
+   "size": 39269
+  },
+  "control-plane/api-gw/src/rest/hardening.rs": {
+   "mode": "644",
+   "sha256": "849fcfd72a505a98ab9565d861ae51ed9057411a1d2656b68800f6bfe72e5bd7",
+   "size": 32728
+  },
+  "control-plane/api-gw/src/rest/heartbeat.rs": {
+   "mode": "644",
+   "sha256": "166cfa4d769096b30d1e26da93c6209892f35cda34eb8704daae21ce4ee395bd",
+   "size": 6915
+  },
+  "control-plane/api-gw/src/rest/image_kind.rs": {
+   "mode": "644",
+   "sha256": "6cd09be0579ae60f8365bd8a86fd2b08d168f97f84a73475533d104c775d7cf1",
+   "size": 23954
+  },
+  "control-plane/api-gw/src/rest/k8s_pod_secrets.rs": {
+   "mode": "644",
+   "sha256": "eda4a860cb70121def2919c8625182e3ada97bfa94b71bc4813ab4f893f58f5b",
+   "size": 19570
+  },
+  "control-plane/api-gw/src/rest/key_custody.rs": {
+   "mode": "644",
+   "sha256": "6c4089c73dd59e992633e2cde9fca4ec369c8c662c0721859c1a52c4699333bf",
+   "size": 16869
+  },
+  "control-plane/api-gw/src/rest/key_mode.rs": {
+   "mode": "644",
+   "sha256": "56b483d85c74aecb0e88c7e0b9860ae89cd0820887adaad8549eb84327e8f035",
+   "size": 53098
+  },
+  "control-plane/api-gw/src/rest/kms.rs": {
+   "mode": "644",
+   "sha256": "576a781a128d8753a2038cbcfe5f146cd49c051a596f9a0956a29428e4a1d99f",
+   "size": 42226
+  },
+  "control-plane/api-gw/src/rest/mod.rs": {
+   "mode": "644",
+   "sha256": "89b577a9f08ba9cf955a1b36e568421cc3ad6a7d279677f512cbd3cdc04bb0fb",
+   "size": 139995
+  },
+  "control-plane/api-gw/src/rest/mrenclaves.rs": {
+   "mode": "644",
+   "sha256": "a4e14782d126bc397385153302aad878decf2fe77aba3b4ddc30b919900becbf",
+   "size": 97747
+  },
+  "control-plane/api-gw/src/rest/mrenclaves/tdx.rs": {
+   "mode": "644",
+   "sha256": "41c6f0ba0d370e3beaeb1b007e6e39898f155b8881d9e085fe0ae68d3a91b0e2",
+   "size": 33230
+  },
+  "control-plane/api-gw/src/rest/pki.rs": {
+   "mode": "644",
+   "sha256": "0703fcef303d2b7bba3b94ad7dc2c2e928ca0c21306cb7461f5c6e18d11045cb",
+   "size": 60018
+  },
+  "control-plane/api-gw/src/rest/policies.rs": {
+   "mode": "644",
+   "sha256": "df2f9bfbad7028690c398e854dcec91c4ff73d1049db8b5e56eabd216fad153e",
+   "size": 140138
+  },
+  "control-plane/api-gw/src/rest/policy_set_agent.rs": {
+   "mode": "644",
+   "sha256": "ec16ec084a4bef67b94b6f9221d4665e5df7d5e89ad4c316bf5f16a0a464f80d",
+   "size": 15526
+  },
+  "control-plane/api-gw/src/rest/policy_signature.rs": {
+   "mode": "644",
+   "sha256": "76ef4f21b3e20e2b8eef10c271c94bdf849bed47556bb5ad6c2031f00fb44bb3",
+   "size": 26497
+  },
+  "control-plane/api-gw/src/rest/revocations.rs": {
+   "mode": "644",
+   "sha256": "cc47208a79f784b8c70002265dc35dd16699070185b675aba3abd88c4ea8646a",
+   "size": 104795
+  },
+  "control-plane/api-gw/src/rest/scope.rs": {
+   "mode": "644",
+   "sha256": "07adb93694353163406c96ac1732813e1be0adaa49bc18fb5f7b91ff3bb2209a",
+   "size": 7903
+  },
+  "control-plane/api-gw/src/rest/secret_wrap_policy.rs": {
+   "mode": "644",
+   "sha256": "746d7d5c5b5a56c2decc5037d60c6771fed67c3518755e111c0e9a3d289032e9",
+   "size": 16156
+  },
+  "control-plane/api-gw/src/rest/secrets.rs": {
+   "mode": "644",
+   "sha256": "d601cd03d350fc1a07226b8aaf74ab104ee4e5105aa76c232398b8c02e5367d8",
+   "size": 169636
+  },
+  "control-plane/api-gw/src/rest/stale_revocation.rs": {
+   "mode": "644",
+   "sha256": "575220826737d3c07cd54b480bb39f472c00dd2a63b8ba1e2acb54ec9eb4cd4c",
+   "size": 23570
+  },
+  "control-plane/api-gw/src/rest/tenant_purge.rs": {
+   "mode": "644",
+   "sha256": "2726526818483d1c5065343f552556af618fa75546fa3d59b275d49b05e9ef3a",
+   "size": 101557
+  },
+  "control-plane/api-gw/src/rest/tenants.rs": {
+   "mode": "644",
+   "sha256": "4d0a11ed93046b30d7b2d896de2106585edd1d318c155a2a612e17f5cc973cb5",
+   "size": 72894
+  },
+  "control-plane/api-gw/src/rest/transparency_page.rs": {
+   "mode": "644",
+   "sha256": "42040131fbe21ff58170c985273f117fc07336b754f9a963f780f6695ef32d51",
+   "size": 36673
+  },
+  "control-plane/api-gw/src/rest/well_known.rs": {
+   "mode": "644",
+   "sha256": "4073b841658e6ef5bbd8858df218e81e6400665b0670cf12e106e5e04b30ef5f",
+   "size": 54982
+  },
+  "control-plane/api-gw/src/rest/whitelist_signature.rs": {
+   "mode": "644",
+   "sha256": "06fbcb7e7e6ca442dccaeacd707d6ff627c4ec466057a6046bd5e3a9eeaa5935",
+   "size": 42586
+  },
+  "control-plane/api-gw/src/result_signer.rs": {
+   "mode": "644",
+   "sha256": "fe9d1cbbd0aee7183e460f2cccc6810b069ed4c960460aba7332c88d219a61ff",
+   "size": 43834
+  },
+  "control-plane/api-gw/static/demo/index.html": {
+   "mode": "644",
+   "sha256": "21df5ce0f78e06ef81847543fa6e6a2621fa08ad375cb7ad4793e3b22280f81f",
+   "size": 1059055
+  },
+  "control-plane/api-gw/static/transparency/index.html": {
+   "mode": "644",
+   "sha256": "b40c610c1bf111bdf38b183c62c5a9634cb805f2aa514f98ac086b8a4b13c4fe",
+   "size": 242702
+  },
+  "control-plane/audit-svc/Cargo.toml": {
+   "mode": "644",
+   "sha256": "772429ba37990eaa9d3531173766fed8575299505ae15884beac48334d769433",
+   "size": 947
+  },
+  "control-plane/audit-svc/src/archive.rs": {
+   "mode": "644",
+   "sha256": "d1203c3e7b6431f896fdc6720ad54a0fd93003fd4f69d8091fc3a2cf5aa9c12b",
+   "size": 40982
+  },
+  "control-plane/audit-svc/src/audit_log.rs": {
+   "mode": "644",
+   "sha256": "bdd6b72ba0164ef198bbe878eeae7b2a469dcc67d744c950aca189028a3a39c5",
+   "size": 87993
+  },
+  "control-plane/audit-svc/src/data_keys.rs": {
+   "mode": "644",
+   "sha256": "cd361efb4d49d94cc0a23e50d14e3790ac741ea9811d96854e05fc497fbfd390",
+   "size": 17300
+  },
+  "control-plane/audit-svc/src/destroyed_keys.rs": {
+   "mode": "644",
+   "sha256": "1355cdea60ba2f594684dd01ea57ef8541c14007b0be5733603e100802b8430b",
+   "size": 21084
+  },
+  "control-plane/audit-svc/src/details_envelope.rs": {
+   "mode": "644",
+   "sha256": "def33d48bbc8320ae62aa60b4b9970d5ecf7249a4aa1cebf3f5981af456801d1",
+   "size": 27790
+  },
+  "control-plane/audit-svc/src/export.rs": {
+   "mode": "644",
+   "sha256": "2e9f22f9365c3832142756adad0998c04214a6e7682dadc8a302047cd7fb23fd",
+   "size": 22245
+  },
+  "control-plane/audit-svc/src/main.rs": {
+   "mode": "644",
+   "sha256": "882f5b4beeb504bff7bc39ac22303187bd868bc5c0a7750a78f83014520b720f",
+   "size": 63830
+  },
+  "control-plane/audit-svc/src/pg_engine.rs": {
+   "mode": "644",
+   "sha256": "66ce730258a6cf5174ef9bab3ee70a06844f5dc43c1ad43a4eb3040d1f3d4504",
+   "size": 134861
+  },
+  "control-plane/enrollment-svc/Cargo.toml": {
+   "mode": "644",
+   "sha256": "541d316563b2dfa995d25231f47e8dc34e030c8d12417bdf7d47ebbd187f5c10",
+   "size": 1706
+  },
+  "control-plane/enrollment-svc/src/enrollment.rs": {
+   "mode": "644",
+   "sha256": "60601ca634109898bcebd6ed8e0ad697ea3fa65344f47053eaa24682107f65e6",
+   "size": 277646
+  },
+  "control-plane/enrollment-svc/src/main.rs": {
+   "mode": "644",
+   "sha256": "33180987a41055cfd5c2990d07dda6864e65f0be10c35163ecba3c0941370efd",
+   "size": 120159
+  },
+  "control-plane/enrollment-svc/src/mrenclave_registry.rs": {
+   "mode": "644",
+   "sha256": "e8ea3d2f4704321cc1dda24b5425feb4d9d35b4c2035e68620bd6a3faa36b59e",
+   "size": 9688
+  },
+  "control-plane/enrollment-svc/src/pg_stores.rs": {
+   "mode": "644",
+   "sha256": "e6cc437ca35670138aa091e267ef0c1c02df45171ac47697d1f401501d796ce2",
+   "size": 236093
+  },
+  "control-plane/enrollment-svc/src/pki.rs": {
+   "mode": "644",
+   "sha256": "1b81bab32e72ca9eba7d86c6f81c9ca04bb6910f8ce6cba99947eea952a27d7c",
+   "size": 157547
+  },
+  "control-plane/enrollment-svc/src/retention.rs": {
+   "mode": "644",
+   "sha256": "7944c38025c71683bbaf6896c5db96402f2e012ec27063f88c7fb96add67d9fd",
+   "size": 14199
+  },
+  "control-plane/enrollment-svc/src/stale_revocation.rs": {
+   "mode": "644",
+   "sha256": "8ba4a74a0cfc5419989efd97679d39da7d7191f5f9dbce20fe2a47e8c73a9306",
+   "size": 20185
+  },
+  "control-plane/enrollment-svc/src/supersession.rs": {
+   "mode": "644",
+   "sha256": "9df059aba9e92cdd1006ee5de6351be44ae994f1c3a17d7d6be5bca463071445",
+   "size": 11783
+  },
+  "control-plane/enrollment-svc/src/testutil.rs": {
+   "mode": "644",
+   "sha256": "607584f4a752bc446cf53c57c7ed36235aa8d05fb665b2b0d9a38c963fa3b837",
+   "size": 8204
+  },
+  "control-plane/enrollment-svc/src/verifier_client.rs": {
+   "mode": "644",
+   "sha256": "0f8058bc06130716d43075cb3ccf6564a60dc39c7244fd1284b4d69215b38c05",
+   "size": 19828
+  },
+  "control-plane/nvidia-evidence/Cargo.toml": {
+   "mode": "644",
+   "sha256": "9015e022ad9b8c84e8efabfef4f2dd1b0872e081211f6fda49a71ae6b1bfe80d",
+   "size": 2846
+  },
+  "control-plane/nvidia-evidence/anchors/nvidia-corim-signing-root-ca.pem": {
+   "mode": "644",
+   "sha256": "a02d042fcb64b4b753fcfb574ad06ccc4687aede653df8fb3000185a0e242aee",
+   "size": 810
+  },
+  "control-plane/nvidia-evidence/anchors/nvidia-device-identity-ca.pem": {
+   "mode": "644",
+   "sha256": "5f6ce25ce0374fff3d28b85812d1d902a0c2680e2e3c2aa36e67f7d83f1a543d",
+   "size": 769
+  },
+  "control-plane/nvidia-evidence/src/anchors.rs": {
+   "mode": "644",
+   "sha256": "9105dea8184aa8151e5c1f5f197b527f8cdc71de279cc656be17b214567267b5",
+   "size": 8777
+  },
+  "control-plane/nvidia-evidence/src/c14n.rs": {
+   "mode": "644",
+   "sha256": "9d4b2a5bf624ad9100ffa45241ba96cbedf75132faadaff85a1dda276b28ac2b",
+   "size": 15458
+  },
+  "control-plane/nvidia-evidence/src/chain.rs": {
+   "mode": "644",
+   "sha256": "8e87e470ae72531e604e81605db04f596f3b5d6fb5f59f42c6f4c831ff243b33",
+   "size": 35152
+  },
+  "control-plane/nvidia-evidence/src/evidence.rs": {
+   "mode": "644",
+   "sha256": "56e72c8842b1f0b1f5bf814e60dd918371d855f218a24c95aa9ff6c12b6cd5e9",
+   "size": 29687
+  },
+  "control-plane/nvidia-evidence/src/fwid.rs": {
+   "mode": "644",
+   "sha256": "a529dbeb7124c11b1fe6ea8d05a5a5396009aeceb6682c60fcdc94d2816a804b",
+   "size": 18745
+  },
+  "control-plane/nvidia-evidence/src/lib.rs": {
+   "mode": "644",
+   "sha256": "7cca79ad500c0dd1c571eb1285439a34201de2f4f9eec020701b3dc4123e5e1b",
+   "size": 10991
+  },
+  "control-plane/nvidia-evidence/src/measurements.rs": {
+   "mode": "644",
+   "sha256": "4f772b4c26b6292acc0382a519bba7f4833f7b337ed64397061ad07a84333812",
+   "size": 11209
+  },
+  "control-plane/nvidia-evidence/src/ocsp.rs": {
+   "mode": "644",
+   "sha256": "257926bb3557c1eae4e0a6d714df0ba7d6a9d37aa041b9dedd49466bc72378e6",
+   "size": 27808
+  },
+  "control-plane/nvidia-evidence/src/opaque.rs": {
+   "mode": "644",
+   "sha256": "d32b4e67276021339975e7eea2981a620869bbe064873a8f87e501ee31aaf851",
+   "size": 28092
+  },
+  "control-plane/nvidia-evidence/src/refusal.rs": {
+   "mode": "644",
+   "sha256": "dea8eee3349185b44cbe839039ca43ed18ab2c2ca83bba341055bcc161a7e0ab",
+   "size": 7728
+  },
+  "control-plane/nvidia-evidence/src/rim.rs": {
+   "mode": "644",
+   "sha256": "eb816e2b429f5ae6395cad1950b200f90f2268c5758e6d4b45d7ac676a7ae974",
+   "size": 32219
+  },
+  "control-plane/nvidia-evidence/src/spdm.rs": {
+   "mode": "644",
+   "sha256": "e30b99b59e10df4c61904aaeee0c149c8731a221b67583b33b30814f7c752693",
+   "size": 16027
+  },
+  "control-plane/nvidia-evidence/src/vectors.rs": {
+   "mode": "644",
+   "sha256": "687b9b7463c52c8bffae916ab369378e3969fffd5452a0675e0a54ca73ad052c",
+   "size": 11009
+  },
+  "control-plane/policy-engine/Cargo.toml": {
+   "mode": "644",
+   "sha256": "508de1ae5cc36906a3421f8557b2328c7c94d822720d8311b7f723eb1ca63287",
+   "size": 905
+  },
+  "control-plane/policy-engine/src/dry_run.rs": {
+   "mode": "644",
+   "sha256": "ca808c5d85b767e16b887e8220f086dfbe9da69472df25d01626e98b8eee0d7c",
+   "size": 27991
+  },
+  "control-plane/policy-engine/src/gpu_policy.rs": {
+   "mode": "644",
+   "sha256": "2f330a53ff91205ce9029d4ec7bff038839fa0d3b73126e0c41766143294b599",
+   "size": 24212
+  },
+  "control-plane/policy-engine/src/main.rs": {
+   "mode": "644",
+   "sha256": "b83e3f1d542a6582d0537fe6bd853df8510cb441f1fe9994901d3771e8ece11f",
+   "size": 59909
+  },
+  "control-plane/policy-engine/src/pg_store.rs": {
+   "mode": "644",
+   "sha256": "f8d12566f8c4c095ab078284066ef3d5ae3c97330bd10961dc98819eb67e3b3d",
+   "size": 129400
+  },
+  "control-plane/policy-engine/src/policy.rs": {
+   "mode": "644",
+   "sha256": "c9d0dfa71562e18405859b90a0cc342c4a521fe1a1c3e37061060a2c9a622cc3",
+   "size": 40366
+  },
+  "control-plane/policy-engine/src/refusals.rs": {
+   "mode": "644",
+   "sha256": "780b5141c57200e3c92e1295319b3dc03840c9f5df10da0ed900f8b0d2faa65c",
+   "size": 7356
+  },
+  "control-plane/shared/Cargo.toml": {
+   "mode": "644",
+   "sha256": "7d293ba79d72ec1d177ce873436655b47c11a2ba45e1d8891f84a7af655d0b58",
+   "size": 3549
+  },
+  "control-plane/shared/src/attest_binding.rs": {
+   "mode": "644",
+   "sha256": "0560a99d4d7f0e27c9c4ba44381cb0a92a2e83da23ed2dc049f22a277e54ea13",
+   "size": 13534
+  },
+  "control-plane/shared/src/audit_client.rs": {
+   "mode": "644",
+   "sha256": "10716acf3f1ec3c44c51634f31da4b60ab712ad47380d49f4d81e09d2c29e9a5",
+   "size": 9839
+  },
+  "control-plane/shared/src/audit_mac.rs": {
+   "mode": "644",
+   "sha256": "2dd176dd1d96ca1cd28c606bf1e4f23dcb6552d228d1176a8482d6d6bef1929a",
+   "size": 20246
+  },
+  "control-plane/shared/src/bin/snp-transcript.rs": {
+   "mode": "644",
+   "sha256": "c4b1a320d6cbd65b87bb3af5ab401e531798e5570dfdc01e42933e3c9f3bdb54",
+   "size": 7007
+  },
+  "control-plane/shared/src/ca_rotation.rs": {
+   "mode": "644",
+   "sha256": "0f149b07eaecbfacf90a67f1b8adbe4fc562ba04cd28ffd1cf800c45bdc6d0fb",
+   "size": 28097
+  },
+  "control-plane/shared/src/cert_lifetime.rs": {
+   "mode": "644",
+   "sha256": "4caa68601be8735ebe7434ed575ad4ca34639926b7d1f91e66a70c3a2ac3b684",
+   "size": 12234
+  },
+  "control-plane/shared/src/crypto.rs": {
+   "mode": "644",
+   "sha256": "b1992b81f13fc176515f2105a224d9a503e4acc0abe20279a9617cff0a85520e",
+   "size": 5204
+  },
+  "control-plane/shared/src/db_session.rs": {
+   "mode": "644",
+   "sha256": "7ecd050f16cfc0bd43f505d77ae21dfa38cf2871903c71ea2da097e5d5af453d",
+   "size": 18056
+  },
+  "control-plane/shared/src/enclave_revocation.rs": {
+   "mode": "644",
+   "sha256": "d6f5df0c58e450b9da902fc5141b6e792416911802e9ca27b75089375e41eb21",
+   "size": 26716
+  },
+  "control-plane/shared/src/enclave_role.rs": {
+   "mode": "644",
+   "sha256": "0be655ed893d98e052a5f0623153d525b57f7d8381812fdc9129c45d4e2cedeb",
+   "size": 28872
+  },
+  "control-plane/shared/src/enrolment_binding.rs": {
+   "mode": "644",
+   "sha256": "9c24c3f11f58bd6a11e2d7c29f476c3806314b03653bc9085fe46f81ad5b8986",
+   "size": 19090
+  },
+  "control-plane/shared/src/enrolment_credential.rs": {
+   "mode": "644",
+   "sha256": "5e75220b66b3040abca2d8929c0ad062c4cb4741d0c58c4bc0b9a75c2d0be847",
+   "size": 31567
+  },
+  "control-plane/shared/src/enrolment_nonce.rs": {
+   "mode": "644",
+   "sha256": "cf2fb8a6c7182371b393239fe8f66eff4bf7bf00e65747fa5fe8277939b590ce",
+   "size": 14567
+  },
+  "control-plane/shared/src/errors.rs": {
+   "mode": "644",
+   "sha256": "b4ab55f46b18f9cd2991baed9bb1f3de7fa158d9665bf233fd6b375b8711e96b",
+   "size": 14626
+  },
+  "control-plane/shared/src/fail_code.rs": {
+   "mode": "644",
+   "sha256": "a53377f09f0d371caa832fbc2ce47b4f6d168ed2895dc2be7f838d513203e8c8",
+   "size": 52733
+  },
+  "control-plane/shared/src/gpu_appraisal.rs": {
+   "mode": "644",
+   "sha256": "7529e8efd1cc4158c964162e0702b9720aaa98e06188fb90b05e1ad4b9d562ca",
+   "size": 19781
+  },
+  "control-plane/shared/src/gpu_binding.rs": {
+   "mode": "644",
+   "sha256": "fef985bea37d1fe22c2ff65ce5e2f81863e9a6087a1faa3c78ad5b2e3bd08727",
+   "size": 22527
+  },
+  "control-plane/shared/src/gpu_evidence.rs": {
+   "mode": "644",
+   "sha256": "8725b40457ddb24643b7a2ca676fa5963d7751e5cc0a45e714ad50f83c26a3fb",
+   "size": 46526
+  },
+  "control-plane/shared/src/gpu_tcb.rs": {
+   "mode": "644",
+   "sha256": "18630876721350e0ac110a8df227181c65200f4bc3798e08c2cadfc9f0743fe4",
+   "size": 86027
+  },
+  "control-plane/shared/src/http.rs": {
+   "mode": "644",
+   "sha256": "1b08e7640187d957bc02f3e483dd57243654b1520a5d210bfa212e47a12c6eed",
+   "size": 10309
+  },
+  "control-plane/shared/src/inference_binding.rs": {
+   "mode": "644",
+   "sha256": "1893ccad260860752202c6aa971be5a4fc9af973475f370537f0b57ce28f3ea4",
+   "size": 18474
+  },
+  "control-plane/shared/src/internal_auth.rs": {
+   "mode": "644",
+   "sha256": "3902c7f708d22f918ac1178b1ce4f9ce69df34556a9aa2d0ce6b973f6eec1cbc",
+   "size": 18622
+  },
+  "control-plane/shared/src/k8s_allowlist.rs": {
+   "mode": "644",
+   "sha256": "ccc7051d17d5cfe50987bcb21d70b147911a59642c40c2a0c72ed937d2765dd0",
+   "size": 5177
+  },
+  "control-plane/shared/src/k8s_binding.rs": {
+   "mode": "644",
+   "sha256": "f460834ea69d23937c86dc1a75d10aee00d7552ec25f4b9c80c6639f92b13cc9",
+   "size": 27195
+  },
+  "control-plane/shared/src/k8s_pod_secret.rs": {
+   "mode": "644",
+   "sha256": "0349f9d078fd9be5252802794edf5e74273ae4df28de6818c6e23079b004f502",
+   "size": 18962
+  },
+  "control-plane/shared/src/k8s_secret_signature.rs": {
+   "mode": "644",
+   "sha256": "779d9e4b1ea936240bcdc51516919cb314ce3bcf4238967d1c8c5b037600b4fe",
+   "size": 30608
+  },
+  "control-plane/shared/src/key_commitment.rs": {
+   "mode": "644",
+   "sha256": "225957292d7e58c4c633c47e16b5922e1ef73ca60913b915178d364e4ab439d0",
+   "size": 12619
+  },
+  "control-plane/shared/src/kms_client.rs": {
+   "mode": "644",
+   "sha256": "7e7fa34bd5735fc1d72870d3f4619ef93c9b7bc6eb58e6887445fe0669ffac42",
+   "size": 86265
+  },
+  "control-plane/shared/src/kms_envelope.rs": {
+   "mode": "644",
+   "sha256": "86386261b46b750f719c2697c066922974f172a2e7f1f2a84ab384cbbe73355f",
+   "size": 13774
+  },
+  "control-plane/shared/src/lib.rs": {
+   "mode": "644",
+   "sha256": "3949553c41b20106bcbec84485ffe82b901675de2bd571da3bf396bb7c689dd1",
+   "size": 11565
+  },
+  "control-plane/shared/src/measured_root.rs": {
+   "mode": "644",
+   "sha256": "293de62764fc2967d75605567375259a99308ef66e06e75aba9da6463cdadec6",
+   "size": 10981
+  },
+  "control-plane/shared/src/measurement.rs": {
+   "mode": "644",
+   "sha256": "eefc0d158fc10784a441ed24d9146ffb2fa1d351627c621b27cc5eb7915345e9",
+   "size": 11443
+  },
+  "control-plane/shared/src/metrics.rs": {
+   "mode": "644",
+   "sha256": "974c58432e75ba2fc13a7dff7e7ba1294cc8bd4652d5ad1b611b4e68b33b9a85",
+   "size": 27771
+  },
+  "control-plane/shared/src/nras_refusal.rs": {
+   "mode": "644",
+   "sha256": "5db84fbad294f919a2894f560f52a93e18816f68218603b2deaccd1be68f89ea",
+   "size": 10384
+  },
+  "control-plane/shared/src/ovmf_table.rs": {
+   "mode": "644",
+   "sha256": "bfc3a942f90a50e822289a45dfd0138170c8da63ac49c02a21a134fb961bdca0",
+   "size": 76251
+  },
+  "control-plane/shared/src/policy_retirement.rs": {
+   "mode": "644",
+   "sha256": "437e8f0c8bb4309e6d1fbb76fa1f77f4dfd3c1cb2f3f054f56a1c578e6942a14",
+   "size": 4718
+  },
+  "control-plane/shared/src/policy_rules.rs": {
+   "mode": "644",
+   "sha256": "d0d25f69b5172776db35d1a0ff511cb048c8ac1a49efc7878a2ca82eb73c6b2b",
+   "size": 27180
+  },
+  "control-plane/shared/src/policy_set.rs": {
+   "mode": "644",
+   "sha256": "5b6c39617571e90579b82a501f141c47bda7d67b226a44ccd61d52406f9fae37",
+   "size": 59792
+  },
+  "control-plane/shared/src/policy_set_store.rs": {
+   "mode": "644",
+   "sha256": "a6ca27f944b7858c414ab2b65b0112440a44de9ec2951afb1816148f6fbd69f9",
+   "size": 116189
+  },
+  "control-plane/shared/src/policy_set_wire.rs": {
+   "mode": "644",
+   "sha256": "0452eddaa572ae5bf9fb037618d67a9f62028823f736e875548cc125e57e0dc2",
+   "size": 15967
+  },
+  "control-plane/shared/src/policy_whitelist.rs": {
+   "mode": "644",
+   "sha256": "27d6539dd55076d2545bc7343a3d2861afbc1383652b025f33e4fd6350d5b0d0",
+   "size": 16245
+  },
+  "control-plane/shared/src/quote_report_data.rs": {
+   "mode": "644",
+   "sha256": "d40e39ba0d2fdf1951456d6b3626e05da9ef7e4d33217b7feafe07fe3ab5ecf5",
+   "size": 5299
+  },
+  "control-plane/shared/src/region.rs": {
+   "mode": "644",
+   "sha256": "216f03d46a24104be9aaa598af828bb2913f811af76099953fd2a2b8d7f243e3",
+   "size": 5337
+  },
+  "control-plane/shared/src/release_receipt.rs": {
+   "mode": "644",
+   "sha256": "c3d7867f6e75a0c85ad211358ffbc51ea159dbcec7c9948705443b39c483e09b",
+   "size": 13174
+  },
+  "control-plane/shared/src/relying_party_nonce.rs": {
+   "mode": "644",
+   "sha256": "7c7ca55e9a44c6955ca66cefba466e0fba8e565f173bdb7554b0d3fd643ae06b",
+   "size": 9416
+  },
+  "control-plane/shared/src/result_signer_binding.rs": {
+   "mode": "644",
+   "sha256": "fd0968d33edbf4176a2bbc9b1abf6a5f5392eb9a7f2456ab7cdd6edd522f6f3b",
+   "size": 9782
+  },
+  "control-plane/shared/src/revocation_stream.rs": {
+   "mode": "644",
+   "sha256": "6d7598bd2c63f3da525d79e5d73f32ca7d24f6770c5373f8c90e549f5fd5177b",
+   "size": 10420
+  },
+  "control-plane/shared/src/root_rotation.rs": {
+   "mode": "644",
+   "sha256": "bbb0dfcef26f9373b44526b5b3976aca8ca215ce251c5fa189c7d46f4885acad",
+   "size": 19219
+  },
+  "control-plane/shared/src/schema_fixture.rs": {
+   "mode": "644",
+   "sha256": "1725caf8c414a9dc1449da547dc8a2b59c33daf3e416f72daa4ba9d51a377385",
+   "size": 7209
+  },
+  "control-plane/shared/src/secret_split.rs": {
+   "mode": "644",
+   "sha256": "1bcfe50f94ab5e57bff0a26a540130bab5d95bed02ce60c5660f00225fbd1d13",
+   "size": 11258
+  },
+  "control-plane/shared/src/secret_wrap.rs": {
+   "mode": "644",
+   "sha256": "0ce02a4a41296abf42e295eda8269d16f83e3837c6653ed6f5af66d2d9839e2f",
+   "size": 47639
+  },
+  "control-plane/shared/src/service_identity.rs": {
+   "mode": "644",
+   "sha256": "5d250bc5ba79f1135ed4c5ac440d2cc41ca54c667d4016029fd784335183b84a",
+   "size": 9941
+  },
+  "control-plane/shared/src/service_roles_fixture.rs": {
+   "mode": "644",
+   "sha256": "97c5717990b429078fb4062dff2fc2c221e01c2843959b02458d928ca13dec93",
+   "size": 7450
+  },
+  "control-plane/shared/src/sev_hash_table.rs": {
+   "mode": "644",
+   "sha256": "2eb0c0713463ece330d93bbc79bf47cde13fa3f801274ebbbf91f7d26a80aac3",
+   "size": 30311
+  },
+  "control-plane/shared/src/snp_launch_digest.rs": {
+   "mode": "644",
+   "sha256": "4dc92240b49f5a6c5db954b56aeb79357b89d7e17cfcb1eeb257d585bef4fb17",
+   "size": 36573
+  },
+  "control-plane/shared/src/snp_measurement.rs": {
+   "mode": "644",
+   "sha256": "2ed924f20a0d8f7550ea5b4fbc32bf9321c3e87c10272730c7a6272506563752",
+   "size": 41492
+  },
+  "control-plane/shared/src/snp_vmsa.rs": {
+   "mode": "644",
+   "sha256": "93bf9844da8fb7478100bcd7e50e7fef8461197f704ea18432c5c2e5a007703d",
+   "size": 47912
+  },
+  "control-plane/shared/src/tdx_launch.rs": {
+   "mode": "644",
+   "sha256": "30dd9e7992c06b49029b7d149f296cced62e349f6135496e71c2aba2a76abe94",
+   "size": 48013
+  },
+  "control-plane/shared/src/tdx_td_measurement.rs": {
+   "mode": "644",
+   "sha256": "896738236c23dce581d864ed9348f31ee745e547fdff581c6fab5aa86725c445",
+   "size": 6253
+  },
+  "control-plane/shared/src/tee_type_refusal.rs": {
+   "mode": "644",
+   "sha256": "9d723ad729c4a9d7de488efc69420a6bf34cd96d06fad3f75630e27abc5aea48",
+   "size": 7744
+  },
+  "control-plane/shared/src/telemetry.rs": {
+   "mode": "644",
+   "sha256": "79349b7a587faa29f14bb1eb86e5d9596dce4455b542914689158a24884fde18",
+   "size": 2121
+  },
+  "control-plane/shared/src/tenant_crypto.rs": {
+   "mode": "644",
+   "sha256": "d217341a7c4fe4c37398d1c406e99c9277f88e459fcc2ccbbb9d1de59a7aeff9",
+   "size": 10819
+  },
+  "control-plane/shared/src/tenant_key_migration.rs": {
+   "mode": "644",
+   "sha256": "f1c03dfd5db97bee901586f71532029db5c1f2bdba5466523196e34ebd0482f2",
+   "size": 16712
+  },
+  "control-plane/shared/src/tenant_region.rs": {
+   "mode": "644",
+   "sha256": "668bb07e8e11d39a43047b2f6729499a3ce4c945bafbd436b4d1303bb9231f37",
+   "size": 9040
+  },
+  "control-plane/shared/src/tls.rs": {
+   "mode": "644",
+   "sha256": "b9a9f50b0925b351a0ed64e5f7eaddb2c3535cec4c1243d1fa43e6b683f069c0",
+   "size": 22249
+  },
+  "control-plane/shared/src/tls_provider.rs": {
+   "mode": "644",
+   "sha256": "9f010d068df995e342dd9c1db2f8c1fd473d4cb261ccd5b24585f3e084f85b03",
+   "size": 14764
+  },
+  "control-plane/shared/src/tsm_report.rs": {
+   "mode": "644",
+   "sha256": "6c7f8ee9e4eb43dab813cf485a1fac6fce9b1497400a728da56e1042c52114b6",
+   "size": 13721
+  },
+  "control-plane/shared/src/types.rs": {
+   "mode": "644",
+   "sha256": "c5063f80e4507afef6fa232b4dae14bee186da0f123782fe49d157e6cce953dd",
+   "size": 139433
+  },
+  "control-plane/shared/src/whitelist_gate_two.rs": {
+   "mode": "644",
+   "sha256": "8063989f91403c669884e51db5a4ef6649a03616a0f1bf53e26cde203678cc5e",
+   "size": 57840
+  },
+  "control-plane/shared/src/whitelist_integrity.rs": {
+   "mode": "644",
+   "sha256": "b7daa864b5782e4632c10f3e9ee34f797b21d325dc4d9d598b3927aeebee4eee",
+   "size": 75146
+  },
+  "control-plane/shared/src/whitelist_key_chain.rs": {
+   "mode": "644",
+   "sha256": "1b1708fb5f43a2ec679a4a454b76326540fe0fc333c7d23294e8bb247074a47a",
+   "size": 13312
+  },
+  "control-plane/shared/src/x509.rs": {
+   "mode": "644",
+   "sha256": "cfe39805054d1f80518ae9e51cb2c02e9dcb4a79a77f1ee8e77d9fef7c59e3aa",
+   "size": 32984
+  },
+  "control-plane/verifier-svc/Cargo.toml": {
+   "mode": "644",
+   "sha256": "1159933b367eea2f83c4a4b7960082043343fd6be2e095efff476147cd1f74c0",
+   "size": 1878
+  },
+  "control-plane/verifier-svc/anchors/amd-genoa-chain.pem": {
+   "mode": "644",
+   "sha256": "e6ecc853fa56d3170a624d40851f98a1036f974b50204ea69e6aec91d777aca3",
+   "size": 4602
+  },
+  "control-plane/verifier-svc/anchors/amd-milan-chain.pem": {
+   "mode": "644",
+   "sha256": "22e62f8d2c21a156470145fc75f7b5a377cb053ced3e97f0bd3f8d8ca5941ce6",
+   "size": 4602
+  },
+  "control-plane/verifier-svc/anchors/amd-turin-chain.pem": {
+   "mode": "644",
+   "sha256": "3bc97ef895aa1be2150b2e9fb12403f131e80c68fbc9683d2ae465220188dbfe",
+   "size": 4602
+  },
+  "control-plane/verifier-svc/anchors/intel-sgx-root-ca.pem": {
+   "mode": "644",
+   "sha256": "7d4e649fc0951bdd240240b83f59a41cd53015b331dc6264dfc0d07af3fcdfea",
+   "size": 948
+  },
+  "control-plane/verifier-svc/src/anchors.rs": {
+   "mode": "644",
+   "sha256": "b7ccad7790108a68f14cc079e156ea2e90f7b600a57d71600962f45ea0323b49",
+   "size": 8032
+  },
+  "control-plane/verifier-svc/src/chain.rs": {
+   "mode": "644",
+   "sha256": "40f726702f24c0498638670eb55dd9946e08c3083e8b88a0e6dd8cda595d1251",
+   "size": 26473
+  },
+  "control-plane/verifier-svc/src/collateral_client.rs": {
+   "mode": "644",
+   "sha256": "2e98d4ce32031334dde8275793be67ff3d5e383be2875b20a5c59c7025a99b42",
+   "size": 51521
+  },
+  "control-plane/verifier-svc/src/crl.rs": {
+   "mode": "644",
+   "sha256": "4b51b36fc0ced169f1cb5cc99be165c15a760a8de4951390863796ffde6b6161",
+   "size": 18677
+  },
+  "control-plane/verifier-svc/src/gpu_local.rs": {
+   "mode": "644",
+   "sha256": "9a12277acb1fcb4f94d256d9f0f7330e10ce41c7cdced823b0c5dd8096505ffa",
+   "size": 43337
+  },
+  "control-plane/verifier-svc/src/intel_collateral.rs": {
+   "mode": "644",
+   "sha256": "868dff91d0d2f91465b3e7a0643c7883a2f352b70cc4f16b9b4bb4e988feed49",
+   "size": 28394
+  },
+  "control-plane/verifier-svc/src/intel_tcb.rs": {
+   "mode": "644",
+   "sha256": "f7feb2a75c58f345d31f00e8136747092c13a1b2712624b8a938f399866f2e66",
+   "size": 61226
+  },
+  "control-plane/verifier-svc/src/local_route.rs": {
+   "mode": "644",
+   "sha256": "cf5f30ead96c724f41ad2e100702f76ef260e2521abe3a06d65f5174f360a4de",
+   "size": 54573
+  },
+  "control-plane/verifier-svc/src/main.rs": {
+   "mode": "644",
+   "sha256": "cfa24c234e645f28968bb3c35e90b23d535ff721612c305c334f55645be99d5d",
+   "size": 162936
+  },
+  "control-plane/verifier-svc/src/nras.rs": {
+   "mode": "644",
+   "sha256": "9f2fd354fd6168a4bf4d55621f583ede4ebb94e00a0e936ddbd4f97b9559f419",
+   "size": 147671
+  },
+  "control-plane/verifier-svc/src/nvidia_collateral.rs": {
+   "mode": "644",
+   "sha256": "fc27933156f2e71112c583f56fdd552618eff37c40497ea03f78684e144bb2a6",
+   "size": 51657
+  },
+  "control-plane/verifier-svc/src/pck_cache.rs": {
+   "mode": "644",
+   "sha256": "a62a851710cc5b163774f37045ba8eec41d2f4798d5c476d67c52905226c0d94",
+   "size": 42324
+  },
+  "control-plane/verifier-svc/src/pck_ext.rs": {
+   "mode": "644",
+   "sha256": "023ac1795c1ad498332a4f24de85e163aed8a3d0fdc99941f04e9490d3569a97",
+   "size": 15830
+  },
+  "control-plane/verifier-svc/src/qe_cert_data.rs": {
+   "mode": "644",
+   "sha256": "3df0fc967b81050e9675f81c6d927f0fe7c1aebd2274b8a7ea78c5f109e39d19",
+   "size": 32459
+  },
+  "control-plane/verifier-svc/src/settings_store.rs": {
+   "mode": "644",
+   "sha256": "33afd9134ca88068608785b6c5c5c8b14f967275183d22e94f2a1cbcf887aac4",
+   "size": 31614
+  },
+  "control-plane/verifier-svc/src/snp_verifier.rs": {
+   "mode": "644",
+   "sha256": "42ef5561f7e3f6d97d5c0ee22b53d7c81050284c7ea2494bd740c5188d411ea9",
+   "size": 175976
+  },
+  "control-plane/verifier-svc/src/tdx_verifier.rs": {
+   "mode": "644",
+   "sha256": "5e8e30461d0279b3249f7b700789763466664c0e8334182ed88a8f988a863cbb",
+   "size": 66665
+  },
+  "control-plane/verifier-svc/src/x509_util.rs": {
+   "mode": "644",
+   "sha256": "917b426a21febea60d1cb378f182336554dc4ce4c68844c8eab5850be7b2ce0a",
+   "size": 3917
+  },
+  "data-plane/occam-agent/Cargo.toml": {
+   "mode": "644",
+   "sha256": "622ed5aecf726de144bfb789a28709d662d037c04ca0a2859d8f8a5f400ca7c5",
+   "size": 4943
+  },
+  "data-plane/occam-agent/pkg/agent.env.template": {
+   "mode": "644",
+   "sha256": "bb7cdb56430dccc3dd10ebf7fd454c19015e40b6692a8ec0fa78873a1827b746",
+   "size": 573
+  },
+  "data-plane/occam-agent/pkg/gpu-ready/occam-gpu-ready": {
+   "mode": "755",
+   "sha256": "feb6c23dc691bde5e400e120eb1e19439d25624bd36b7f20b7bfe5f773db7b29",
+   "size": 4239
+  },
+  "data-plane/occam-agent/pkg/gpu-ready/occam-gpu-ready.path": {
+   "mode": "644",
+   "sha256": "d2948923a0768148eb26a5e058a6e0d2c99aa2965297aeeac59dfcccef7b9db0",
+   "size": 502
+  },
+  "data-plane/occam-agent/pkg/gpu-ready/occam-gpu-ready.service": {
+   "mode": "644",
+   "sha256": "4a0914d9d9b3d87a31ed66b18ce7ba6c9fd280c297ee04121d1f830cef027477",
+   "size": 1156
+  },
+  "data-plane/occam-agent/pkg/occam-agent.service": {
+   "mode": "644",
+   "sha256": "30ceb77e9d3f7606d11d279661d0387c2be4742050b3d7671e1a3dbe4853645a",
+   "size": 7442
+  },
+  "data-plane/occam-agent/pkg/scripts/postinst": {
+   "mode": "755",
+   "sha256": "8ef21ebb19d23eca156621f1c8a7dd537651f16567eea93600504d5da361a78a",
+   "size": 2893
+  },
+  "data-plane/occam-agent/pkg/scripts/postrm": {
+   "mode": "755",
+   "sha256": "3e4b09bc8c446df36450503bd23b798fdbe647b669c74297b0467748eae6fb9f",
+   "size": 666
+  },
+  "data-plane/occam-agent/pkg/scripts/preinst": {
+   "mode": "755",
+   "sha256": "fde0f16c5276f8ad42992da5051b4956669da5335d179e0286c7a29c93d353c3",
+   "size": 1621
+  },
+  "data-plane/occam-agent/pkg/scripts/prerm": {
+   "mode": "755",
+   "sha256": "be59dc7aaa33a87abbd2a59624055c1cf603d0a3f27eb073d453f0273f3eb310",
+   "size": 562
+  },
+  "data-plane/occam-agent/src/bootstrap/attestation.rs": {
+   "mode": "644",
+   "sha256": "b6c1e6d97733600e1cc0508c68cb8c02c672179bafb7020a26ae394a6818e4c8",
+   "size": 49407
+  },
+  "data-plane/occam-agent/src/bootstrap/cert_store.rs": {
+   "mode": "644",
+   "sha256": "58f8a96cfc918d87fe3ff6b452925f09786edb5a66fa7e91142651b10ed1ecc4",
+   "size": 19779
+  },
+  "data-plane/occam-agent/src/bootstrap/credential.rs": {
+   "mode": "644",
+   "sha256": "876ca0703c70ddf8ac838245cbf42af6c9eacc928a09a3bc07b5c2ca90284e7c",
+   "size": 7107
+  },
+  "data-plane/occam-agent/src/bootstrap/enrollment.rs": {
+   "mode": "644",
+   "sha256": "bdb3142aa25209584dbd9a2cf814688ba00a39a3b66aa8f012d13fd5a8d0add5",
+   "size": 83609
+  },
+  "data-plane/occam-agent/src/bootstrap/mod.rs": {
+   "mode": "644",
+   "sha256": "a990f4340705dea69622a570913a524bd2580a9e51cb4f1f9285380034426030",
+   "size": 605
+  },
+  "data-plane/occam-agent/src/config.rs": {
+   "mode": "644",
+   "sha256": "c9376111cc751e8651954dff57953e26756fccf57c6cde36cdeb2a87cf4eee13",
+   "size": 104796
+  },
+  "data-plane/occam-agent/src/gpu_collector.rs": {
+   "mode": "644",
+   "sha256": "d57f55c4b31c1b292065752f9e704843f1507c0b078e39d4f3938f5e21515754",
+   "size": 22194
+  },
+  "data-plane/occam-agent/src/gpu_nvml.rs": {
+   "mode": "644",
+   "sha256": "f45793f273ad7dcb01678bb388b28462878f893bad9d1e09df8c1179c712c7ce",
+   "size": 26730
+  },
+  "data-plane/occam-agent/src/gpu_ready.rs": {
+   "mode": "644",
+   "sha256": "65ba9a1835e59927223d0e17a038b36de9c28914526b842be5ab8c44fa01e04f",
+   "size": 18278
+  },
+  "data-plane/occam-agent/src/heartbeat/loop_task.rs": {
+   "mode": "644",
+   "sha256": "4c1facf07d9e13229ed02e80d7ba0556c52e78989fc39774adeb0cd7e2545f3d",
+   "size": 100967
+  },
+  "data-plane/occam-agent/src/heartbeat/mod.rs": {
+   "mode": "644",
+   "sha256": "3ebef397a491872d2617baf13cc840a64bdf067c9316f26196d5a255eebaca89",
+   "size": 339
+  },
+  "data-plane/occam-agent/src/heartbeat/revocation_watcher.rs": {
+   "mode": "644",
+   "sha256": "40cc314c08ead131b58e6d005e85b9e60b662ca0becf120f9c94f3c047a2e78f",
+   "size": 23916
+  },
+  "data-plane/occam-agent/src/http_limits.rs": {
+   "mode": "644",
+   "sha256": "cb054275d7157814bd59d666024fa7c50496c0d5b2f244f855466ab2a468c02d",
+   "size": 7556
+  },
+  "data-plane/occam-agent/src/k8s_policy.rs": {
+   "mode": "644",
+   "sha256": "045ec94dd2a41a3efc95eeb7e30b89aa77ab6c115f6635122c10ecf12b9e6f83",
+   "size": 38648
+  },
+  "data-plane/occam-agent/src/k8s_secret.rs": {
+   "mode": "644",
+   "sha256": "e689ea6fd5231310ebda994a16a9efd0a54dde40ef50998d525a3e2304761219",
+   "size": 29852
+  },
+  "data-plane/occam-agent/src/k8s_wg.rs": {
+   "mode": "644",
+   "sha256": "9f795a11c066294169aca790cd4636b2a39b30377ff228de2c2537572958d310",
+   "size": 45689
+  },
+  "data-plane/occam-agent/src/k8s_wg/tests.rs": {
+   "mode": "644",
+   "sha256": "46af7d9c5abc19135277ef540a995475701fa49e1e5f7ca7dd11bb8405525a7e",
+   "size": 42092
+  },
+  "data-plane/occam-agent/src/local_http.rs": {
+   "mode": "644",
+   "sha256": "f78313cb8ba22a6cefd159f8eb3c948ad8fd7d7243e2748a13ff19410f9b33be",
+   "size": 7915
+  },
+  "data-plane/occam-agent/src/main.rs": {
+   "mode": "644",
+   "sha256": "8d85b2169f27d1d228ee6f09e9226853c375ba8517875454ba34e61fa45cbfd6",
+   "size": 156118
+  },
+  "data-plane/occam-agent/src/okms_source.rs": {
+   "mode": "644",
+   "sha256": "afaf6d90e75d76df02f5f6931bb7d6959bc8dbf298dbec18439236012ff9fe5b",
+   "size": 28066
+  },
+  "data-plane/occam-agent/src/pck_cache/cache.rs": {
+   "mode": "644",
+   "sha256": "553eeb15647ff6090f075f72089ef55e41a3fc1d81fc27c67378706fa3e821eb",
+   "size": 10328
+  },
+  "data-plane/occam-agent/src/pck_cache/mod.rs": {
+   "mode": "644",
+   "sha256": "85e6d8454063f68e4b156f9a7f80d25e57b16adf1680766da5d260daea04d024",
+   "size": 272
+  },
+  "data-plane/occam-agent/src/pod_identity.rs": {
+   "mode": "644",
+   "sha256": "af3bccd9b0c1fdbd0e626cda3240ac90d2fcb5ffa73919b0d631483054f11f59",
+   "size": 78393
+  },
+  "data-plane/occam-agent/src/pod_secrets.rs": {
+   "mode": "644",
+   "sha256": "451b94b034ecb83703d1eda2360ea9680c6ce6062580f049f4c22ae8c654bd09",
+   "size": 58851
+  },
+  "data-plane/occam-agent/src/pod_socket.rs": {
+   "mode": "644",
+   "sha256": "d3822e9b48f7e8757c782362b575aa544cf56edcab82ef2076d2feae2daf0864",
+   "size": 60774
+  },
+  "data-plane/occam-agent/src/quote_engine/mod.rs": {
+   "mode": "644",
+   "sha256": "6d7ffba1e7a29061737465ee99d7635a4b1b1bc24a3762ece75cf9b219ebea12",
+   "size": 26081
+  },
+  "data-plane/occam-agent/src/quote_engine/sev_snp.rs": {
+   "mode": "644",
+   "sha256": "473699b7227e985746ff81fb1e7f7e416e7db39a1a6243dde393a1dc330f649d",
+   "size": 12732
+  },
+  "data-plane/occam-agent/src/quote_engine/tdx.rs": {
+   "mode": "644",
+   "sha256": "e33f8b9c2071cb5543f189be9ea6300537e54d7a75c2f4addd88e1790405d617",
+   "size": 9702
+  },
+  "data-plane/occam-agent/src/secrets.rs": {
+   "mode": "644",
+   "sha256": "37bd7f7906113369c0a03a343766fac789b0b6b873b27a3af0940879b87cc78b",
+   "size": 62978
+  },
+  "data-plane/occam-agent/src/test_http.rs": {
+   "mode": "644",
+   "sha256": "8a6cf3ffe2ff387bf3fd514a77dbbfd86d303c1041a781fc762992c239d312c9",
+   "size": 9619
+  },
+  "data-plane/occam-agent/src/workload_socket.rs": {
+   "mode": "644",
+   "sha256": "f97d8a29d24154b82de3ab5ddc4a431e5a3588a455740d0c835c7739b66a44cb",
+   "size": 27399
+  },
+  "data-plane/occam-ci-gateway/Cargo.toml": {
+   "mode": "644",
+   "sha256": "7aacf87b632a2bb1a13200e2e2250b59ba7c52833c03b5108ba3568b3d74b148",
+   "size": 3709
+  },
+  "data-plane/occam-ci-gateway/src/api_keys.rs": {
+   "mode": "644",
+   "sha256": "c74f158b76f31cf2147e539c54885eba9f98b02ce6008050d1fddca9be97dba9",
+   "size": 8504
+  },
+  "data-plane/occam-ci-gateway/src/api_keys/tests.rs": {
+   "mode": "644",
+   "sha256": "6f1a7b5c5467c3a01d6c719a31dc3ac2d0d62e4e80a8394f3333006e6aff9137",
+   "size": 5851
+  },
+  "data-plane/occam-ci-gateway/src/attestation.rs": {
+   "mode": "644",
+   "sha256": "17ef2538320f332ce23f101e491e198fddc6397c7ae39e70f40731f3acfdadb9",
+   "size": 10482
+  },
+  "data-plane/occam-ci-gateway/src/attestation/tests.rs": {
+   "mode": "644",
+   "sha256": "11d94d7f470476c7c126c2ad23ebd8aabc947c54ad3396e774c4d85442d044e3",
+   "size": 8140
+  },
+  "data-plane/occam-ci-gateway/src/config.rs": {
+   "mode": "644",
+   "sha256": "60e0742d3702d4d526d2d30111b03d46725d6ec607d2ff3e8e18cb58adacdc88",
+   "size": 13477
+  },
+  "data-plane/occam-ci-gateway/src/error.rs": {
+   "mode": "644",
+   "sha256": "f6282fc1c15db78e1533a28572f28f6f461e4a6ad11dab4f1409edeee1bf01b6",
+   "size": 11604
+  },
+  "data-plane/occam-ci-gateway/src/frame.rs": {
+   "mode": "644",
+   "sha256": "86fe76d939bf8e2803de8df1e3c7fa7261cd232e90770f8a3db15b2c91ae6cde",
+   "size": 12581
+  },
+  "data-plane/occam-ci-gateway/src/frame/tests.rs": {
+   "mode": "644",
+   "sha256": "6a147a02cb1a63d7b0d783e6942778227b3b4e45355029f01d5775befef899b8",
+   "size": 23344
+  },
+  "data-plane/occam-ci-gateway/src/keys.rs": {
+   "mode": "644",
+   "sha256": "340708453f01ba24208f8d6e3b58bde0278f996964b0c26a28887e5f9489e348",
+   "size": 13561
+  },
+  "data-plane/occam-ci-gateway/src/keys/tests.rs": {
+   "mode": "644",
+   "sha256": "be6e0f12a4d79fa26a3381b908cc273d3675cdc96890463048302c9fc0cbf868",
+   "size": 9674
+  },
+  "data-plane/occam-ci-gateway/src/main.rs": {
+   "mode": "644",
+   "sha256": "f71a74742379439f2e5e3dee7ee5a2728593405d9266e504f40fef9e226faa6a",
+   "size": 7689
+  },
+  "data-plane/occam-ci-gateway/src/relay.rs": {
+   "mode": "644",
+   "sha256": "32fb6ed9082bc0854b28f2bc3cde7eb52094d149215c46b9afac3036d31cca58",
+   "size": 11497
+  },
+  "data-plane/occam-ci-gateway/src/relay/tests.rs": {
+   "mode": "644",
+   "sha256": "e26f87a0466dd3a3d9690549181827d8a5736c3ca920bffb79baf605d95ac102",
+   "size": 10190
+  },
+  "data-plane/occam-ci-gateway/src/server.rs": {
+   "mode": "644",
+   "sha256": "96c99f3b08449a068396f3c1f4d8a13715155121c2b144e56525002a797ad08d",
+   "size": 25761
+  },
+  "data-plane/occam-ci-gateway/src/server/tests.rs": {
+   "mode": "644",
+   "sha256": "ce5af25c9ed688fb6b2fe29ba16027200ffe45340e71b7f59e864c8f172b3ba0",
+   "size": 43986
+  },
+  "data-plane/occam-ci-gateway/src/testkit.rs": {
+   "mode": "644",
+   "sha256": "c853409f5acf885a3b29974467a3506363d732a745825b9a807e435ff63f45a9",
+   "size": 25527
+  },
+  "data-plane/occam-nvml/Cargo.toml": {
+   "mode": "644",
+   "sha256": "a5bf71c2a24fc04b2569db78d3d2820b0570a9e2e332be4a1f0fede071423aaa",
+   "size": 1471
+  },
+  "data-plane/occam-nvml/src/collect.rs": {
+   "mode": "644",
+   "sha256": "613445c576c13a72dc4d47ccc523312969b8eb657bba512864f1272bfc5b9bfc",
+   "size": 4589
+  },
+  "data-plane/occam-nvml/src/error.rs": {
+   "mode": "644",
+   "sha256": "e12933c31376d33ca48871621722e32fffee5d9311d3542cbbe74bd6ce6d52b8",
+   "size": 4177
+  },
+  "data-plane/occam-nvml/src/ffi.rs": {
+   "mode": "644",
+   "sha256": "04191ed264037869208e8f052f9dfad435906a9834c3995ac880cd405c6eaa89",
+   "size": 16768
+  },
+  "data-plane/occam-nvml/src/lib.rs": {
+   "mode": "644",
+   "sha256": "3607ea9a5cdc4f65223e1bc47132c8c0634bacf72b4603dc085f673a05881746",
+   "size": 2970
+  },
+  "data-plane/occam-nvml/src/nvml.rs": {
+   "mode": "644",
+   "sha256": "0812abbcd611854a8cfefeea257ab33be37cca71b7b0c2af1726e349dcbbee07",
+   "size": 20418
+  },
+  "data-plane/occam-nvml/src/test_fake.rs": {
+   "mode": "644",
+   "sha256": "83012f3d93807e8b88c647e1fe9b9499aa960a815a9043d041bf034b4dc875df",
+   "size": 7587
+  },
+  "data-plane/occam-nvml/src/tests.rs": {
+   "mode": "644",
+   "sha256": "c4e388778b4958660d41c5b03e700431dad39fcc2eeac5bd512f1ec6e06f18d7",
+   "size": 34299
+  },
+  "deployment/snp/dp-archive.py": {
+   "mode": "644",
+   "sha256": "8fa411f74d297b4d629b87fd483e9833a9ee659663405e4fd098ed616d142061",
+   "size": 20493
+  },
+  "tools/assemble-agent-deb.sh": {
+   "mode": "755",
+   "sha256": "283913fd95db5d97c2f3d6919b55770e203adaa4939c80a7dac8d0daf5091219",
+   "size": 6230
+  },
+  "tools/build-ci-gateway.py": {
+   "mode": "755",
+   "sha256": "8852f11d10a1c3887aad386663f5e4521518e2f4d8033f66656724f82e197340",
+   "size": 19941
+  },
+  "tools/build-dp-binaries.py": {
+   "mode": "644",
+   "sha256": "a249d986fc649a18aefb4950a60ee03762cf87e90082995e32a6a9d6f3c67210",
+   "size": 12123
+  },
+  "tools/verify-deb-reproducible.sh": {
+   "mode": "755",
+   "sha256": "d922dfd9caf7da948712c8f5328d21401c56c995ec69504664eaf18514803679",
+   "size": 8712
+  }
+ },
+ "format": "occam-transparency/v1",
+ "names_in_sources_accepted": false,
+ "occam_commit": "a3706ca090141951315a0c1cfc0c0f4b71d4c5be",
+ "occam_tree": "e50e3d987b5fc99636a4a8aaf178d2719770a219",
+ "source_date_epoch": 1796033033,
+ "source_paths": [
+  "Cargo.toml",
+  "Cargo.lock",
+  "control-plane/shared/Cargo.toml",
+  "control-plane/shared/src",
+  "control-plane/enrollment-svc/Cargo.toml",
+  "control-plane/enrollment-svc/src",
+  "control-plane/verifier-svc/Cargo.toml",
+  "control-plane/verifier-svc/src",
+  "control-plane/policy-engine/Cargo.toml",
+  "control-plane/policy-engine/src",
+  "control-plane/api-gw/Cargo.toml",
+  "control-plane/api-gw/src",
+  "control-plane/audit-svc/Cargo.toml",
+  "control-plane/audit-svc/src",
+  "control-plane/nvidia-evidence/Cargo.toml",
+  "control-plane/nvidia-evidence/src",
+  "data-plane/occam-agent/Cargo.toml",
+  "data-plane/occam-agent/src",
+  "data-plane/occam-nvml/Cargo.toml",
+  "data-plane/occam-nvml/src",
+  "data-plane/occam-ci-gateway/Cargo.toml",
+  "data-plane/occam-ci-gateway/src",
+  "clients/occam-verify/Cargo.toml",
+  "clients/occam-verify/src",
+  "control-plane/verifier-svc/anchors",
+  "control-plane/nvidia-evidence/anchors",
+  "control-plane/api-gw/static",
+  "data-plane/occam-agent/pkg"
+ ],
+ "tag": "dp-2eca555ce4eb",
+ "toolchain": "1.100.0"
+}

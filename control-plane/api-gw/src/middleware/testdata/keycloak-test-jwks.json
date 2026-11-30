@@ -1,0 +1,12 @@
+{
+  "keys": [
+    {
+      "kty": "RSA",
+      "kid": "occam-test-keycloak",
+      "use": "sig",
+      "alg": "RS256",
+      "n": "468Z3ce85B1DuJ-jr8EeB5WORJMtmSI-pi10Lr8l1ox6g-fRd3NWxqLsFW1QMY1al2M63mLr8OKpUb2AJO6LDCn69vc4s7jeprMYs_XuOpNq3aZHWLIMPdt3A9GDAguOnWvFLF4rRJjBiQRLH6qm-l578WqsccJYVLviXE_mcHLHTnJQ8ph5gkgDsMnoaYZYty5r_yIQ4lWw4E-lnok8bC-I7bZbmcEscIYfwy-COKknjk7AKkThrp1C-F3PpqRWgPQ2DoNNzuhLI6lg46kccTrA2qPTY7poTEErMznVtbHx0SPu7DrQYosTGopWYpruc7FbMZr9gfGWWxyGHvH6gQ",
+      "e": "AQAB"
+    }
+  ]
+}

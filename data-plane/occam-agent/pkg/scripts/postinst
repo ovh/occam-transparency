@@ -1,0 +1,78 @@
+#!/bin/sh
+set -e
+
+# Identity the agent runs as: user `occam`, group `occamgrp`, no shell.
+#
+# The group is `occamgrp` and not `occam` so that the user's own name is never
+# also a group name - a `chown occam:occam` that should have been
+# `occam:occamgrp` then fails loudly instead of silently granting the wrong
+# thing. The shell is nologin: nothing about this account is meant to be
+# logged into.
+if ! getent group occamgrp >/dev/null 2>&1; then
+    groupadd --system occamgrp
+fi
+
+if ! id occam >/dev/null 2>&1; then
+    useradd --system --gid occamgrp --home-dir /var/lib/occam \
+        --create-home --shell /usr/sbin/nologin occam
+else
+    # Upgrade from the releases where the primary group was `occam`.
+    # usermod is idempotent; the old group is left alone because something
+    # else on the machine may have been given it.
+    if [ "$(id -gn occam)" != "occamgrp" ]; then
+        usermod --gid occamgrp occam
+        echo "occam-agent: primary group of user 'occam' moved to 'occamgrp'"
+    fi
+    # The shell is asserted rather than assumed: an account created by an
+    # earlier package, or by hand, may have a real one.
+    if [ "$(getent passwd occam | cut -d: -f7)" != "/usr/sbin/nologin" ]; then
+        usermod --shell /usr/sbin/nologin occam
+        echo "occam-agent: shell of user 'occam' set to /usr/sbin/nologin"
+    fi
+fi
+
+# Config directory: readable by the agent, by nobody else.
+mkdir -p /etc/occam
+chown occam:occamgrp /etc/occam
+chmod 750 /etc/occam
+
+# State directory, in case useradd did not create it (existing account).
+mkdir -p /var/lib/occam
+chown occam:occamgrp /var/lib/occam
+chmod 750 /var/lib/occam
+
+# If agent.env doesn't exist yet, create from template
+if [ ! -f /etc/occam/agent.env ]; then
+    cp /etc/occam/agent.env.template /etc/occam/agent.env
+    echo "occam-agent: created /etc/occam/agent.env - edit it before starting the service"
+fi
+# Applied whether or not it was just created: an upgrade must not leave the
+# file owned by a group the service no longer runs as.
+chown occam:occamgrp /etc/occam/agent.env
+chmod 640 /etc/occam/agent.env
+if [ -f /etc/occam/agent.env.template ]; then
+    chown occam:occamgrp /etc/occam/agent.env.template
+fi
+
+# Check swap
+if [ -f /proc/swaps ]; then
+    swap_count=$(tail -n +2 /proc/swaps | wc -l)
+    if [ "$swap_count" -gt 0 ]; then
+        echo "WARNING: swap is enabled. oCCAM agent requires swap to be disabled for memory security."
+        echo "  Disable with: sudo swapoff -a"
+    fi
+fi
+
+# Reload systemd to pick up the unit file
+systemctl daemon-reload
+
+echo ""
+echo "occam-agent installed successfully."
+echo ""
+echo "Runs as: occam:occamgrp (nologin, no capabilities)"
+echo ""
+echo "Next steps:"
+echo "  1. Edit /etc/occam/agent.env with your Control Plane URL, region, and tenant ID"
+echo "  2. sudo systemctl enable --now occam-agent"
+echo "  3. sudo journalctl -u occam-agent -f"
+echo ""

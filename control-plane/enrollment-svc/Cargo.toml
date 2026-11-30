@@ -1,0 +1,47 @@
+[package]
+name = "occam-enrollment-svc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+occam-shared = { path = "../shared" }
+async-trait.workspace = true
+tokio.workspace = true
+axum = { workspace = true }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+chrono.workspace = true
+anyhow.workspace = true
+sqlx.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+base64.workspace = true
+hex.workspace = true
+# Production, not test-only, since 2026-09-19: `build_and_sign` parses the
+# certificate it has just assembled to read the serial back out, so the value
+# recorded in `agent_certificates` is the one a decoder sees rather than a
+# second derivation of the random draw. Same version as occam-shared's, which
+# is the crate that encodes the certificate in the first place.
+x509-cert = { version = "0.3", features = ["pem"] }
+
+[dev-dependencies]
+rcgen.workspace = true
+# For one test fixture: a P-256 point that is actually on the curve.
+# `enroll` validates the key it is given, so `vec![4u8; 65]` is refused -
+# correctly - and the test needs a real one.
+p256.workspace = true
+# Enables occam-shared's test doubles for this crate's tests only.
+# Cargo unifies features per build: `cargo test` gets MockKmsClient,
+# `cargo build --release` does not compile it at all.
+occam-shared = { path = "../shared", features = ["test-mocks"] }
+tokio = { workspace = true, features = ["test-util"] }
+tower = { version = "0.5", features = ["util"] }

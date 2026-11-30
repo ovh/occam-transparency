@@ -1,0 +1,99 @@
+#!/bin/sh
+# occam-gpu-ready - set the NVIDIA GPUs' confidential-computing ready state
+# to accepting, on the oCCAM agent's request.
+#
+# Run as root by occam-gpu-ready.service, which occam-gpu-ready.path starts
+# whenever the agent writes its request. The agent runs as occam:occamgrp
+# with CAP_DAC_OVERRIDE alone, and NVIDIA's driver refuses it the ready
+# state: observed in a TD on NVIDIA HGX B300,
+# nvmlSystemSetConfComputeGpusReadyState answered NVML_ERROR_NO_PERMISSION.
+# Read in NVIDIA's open kernel modules (open-gpu-kernel-modules, main at
+# 615.78.08; 595.58.03 not read): the control behind it,
+# NV_CONF_COMPUTE_CTRL_CMD_SYSTEM_SET_GPUS_STATE (0xcb330105), carries
+# RMCTRL_FLAGS_PRIVILEGED (g_conf_compute_api_nvoc.c, flags 0x4u;
+# rmapi/control.h), which a user-mode caller passes only at
+# RS_PRIV_LEVEL_USER_ROOT (rmapi/control.c), given when osIsAdministrator()
+# (unix escape.c), that is capable(CAP_SYS_ADMIN) (nv-linux.h, NV_IS_SUSER).
+#
+# What it does, and nothing else:
+#   - reads the request, one line of 32 lowercase hex characters the agent
+#     chose (anything else refused, nothing done), never through a link
+#     (the directory resolved first, the file opened O_NOFOLLOW and
+#     O_NONBLOCK by dd, at most 64 bytes);
+#   - runs `nvidia-smi conf-compute -srs 1`: accepting, never 0
+#     ("If the ready-state is set to 0 after attestation, the
+#     driver fails to load"); no argument of the request reaches it;
+#   - answers `<tag> ok` or `<tag> error: <nvidia-smi's output>`, the tag the
+#     SHA-256 of the request's line in hex, never the line itself, in its own
+#     directory, root's, written whole by a rename (the agent reads it
+#     there; nothing is written, created or removed in the agent's
+#     directory). The agent owns that directory and could race the checks
+#     to have root read another file named `request`: root then reads at
+#     most 64 bytes of it and publishes only their hash, never them.
+#
+# It decides nothing about attestation: the agent writes the request only
+# after the first passing result that carried every GPU's evidence,
+# and reads the state back through NVML itself. Root on the TD can always set
+# the state by hand; this helper gives that one action to the occam user, and
+# no other.
+#
+# The paths can be moved for the tests by
+# the environment, which only the unit sets.
+set -u
+
+REQUEST=${OCCAM_GPU_READY_REQUEST:-/run/occam/gpu-ready/request}
+RESULT_DIR=${OCCAM_GPU_READY_RESULT_DIR:-/run/occam-gpu-ready}
+NVIDIA_SMI=${OCCAM_NVIDIA_SMI:-nvidia-smi}
+
+say() { echo "occam-gpu-ready: $*"; }
+
+# answer <id> <text>: the whole answer, or none (mktemp then rename).
+answer() {
+    tmp=$(mktemp "$RESULT_DIR/.result.XXXXXX") || { say "FATAL: cannot write in $RESULT_DIR"; exit 1; }
+    if ! printf '%s %s\n' "$1" "$2" > "$tmp" || ! chmod 0644 "$tmp" || ! mv -f "$tmp" "$RESULT_DIR/result"; then
+        rm -f "$tmp"
+        say "FATAL: the answer could not be written to $RESULT_DIR/result"
+        exit 1
+    fi
+}
+
+dir=${REQUEST%/*}
+if [ "$(readlink -f "$dir" 2>/dev/null)" != "$dir" ]; then
+    say "the request's directory $dir is a link or is missing: refused, nothing done"
+    exit 1
+fi
+if [ -L "$REQUEST" ] || [ ! -f "$REQUEST" ]; then
+    say "no request at $REQUEST: nothing done"
+    exit 0
+fi
+id=$(dd if="$REQUEST" bs=64 count=1 iflag=nofollow,nonblock status=none 2>/dev/null | head -n 1)
+case "$id" in
+    "" | *[!0-9a-f]*)
+        say "the request is not 32 lowercase hex characters: refused, nothing done"
+        exit 1
+        ;;
+esac
+if [ "${#id}" -ne 32 ]; then
+    say "the request is not 32 lowercase hex characters: refused, nothing done"
+    exit 1
+fi
+
+tag=$(printf '%s' "$id" | sha256sum | cut -c1-64)
+case "$tag" in
+    *[!0-9a-f]* | "")
+        say "FATAL: sha256sum gave no digest"
+        exit 1
+        ;;
+esac
+
+out=$("$NVIDIA_SMI" conf-compute -srs 1 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ]; then
+    line=$(printf '%s' "$out" | tr '\r\n' '  ' | cut -c1-300)
+    answer "$tag" "error: nvidia-smi conf-compute -srs 1 exited $rc: $line"
+    say "request $tag: nvidia-smi conf-compute -srs 1 exited $rc: $line"
+    exit 1
+fi
+answer "$tag" ok
+say "request $tag: the GPUs' ready state set to accepting (nvidia-smi conf-compute -srs 1)"
+exit 0

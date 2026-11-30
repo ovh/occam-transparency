@@ -1,0 +1,30 @@
+[package]
+name = "occam-policy-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+occam-shared = { path = "../shared" }
+async-trait.workspace = true
+tokio.workspace = true
+axum.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+chrono.workspace = true
+anyhow.workspace = true
+sqlx.workspace = true
+
+[dev-dependencies]
+# Enables occam-shared's test doubles for this crate's tests only.
+# Cargo unifies features per build: `cargo test` gets MockKmsClient,
+# `cargo build --release` does not compile it at all.
+occam-shared = { path = "../shared", features = ["test-mocks"] }
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+tokio = { workspace = true, features = ["test-util"] }

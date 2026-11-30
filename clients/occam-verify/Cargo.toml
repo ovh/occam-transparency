@@ -1,0 +1,97 @@
+[package]
+name = "occam-verify"
+description = "Reference Relying Party client: verify an oCCAM Attestation Result and unwrap a released secret"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+# Registry metadata. Nothing here has been published, and no `cargo package`
+# has ever run on this crate - see README.md, "Publishing status". The fields
+# exist so that the step which is missing is the decision to publish, not a
+# manifest that would be rejected.
+#
+# `license.workspace = true` is Apache-2.0, from the root Cargo.toml. The
+# LICENSE beside this file is a copy of the repository's: cargo packages only
+# what is inside the crate directory, so `../../LICENSE` would not travel with
+# the .crate and the archive would carry a licence name with no licence text.
+#
+# `repository` names oCCAM's one public repository (the SDK and the customer
+# documentation). This crate's source is not in it: it lives in the service's
+# internal repository (since 2026-11-29). Publishing the crate first needs its
+# source somewhere public, and this field then names that place.
+repository = "https://github.com/ovh/occam-sdk"
+documentation = "https://docs.rs/occam-verify"
+readme = "README.md"
+keywords = ["attestation", "tee", "sev-snp", "eat", "jwt"]
+categories = ["cryptography", "authentication", "api-bindings"]
+
+# Explicit, because the alternative is a .crate whose contents depend on what
+# happens to be lying in the directory. Adding a file here is part of adding
+# the file.
+include = [
+    "src/**/*.rs",
+    "Cargo.toml",
+    "README.md",
+    "LICENSE",
+]
+
+# DELIBERATELY NOT DEPENDING ON occam-shared.
+#
+# This crate is what a Relying Party writes, and the point of emitting a
+# standard JWT and documenting an EAT profile is that somebody who did not
+# write the service can consume the result. Reusing our own types and our own
+# crypto here would prove nothing: it would only show that our code agrees
+# with itself, which is how the double-hashing bug survived - the verifier
+# next door made the same mistake.
+#
+# So the dependencies below are the ones an integrator would pick, and the
+# secret unwrapping is an independent reimplementation of the scheme
+# documented in occam_shared::secret_wrap rather than a call into it.
+#
+# occam-shared appears in [dev-dependencies] only, to cross-check that the two
+# implementations agree. If they ever disagree, the scheme is under-specified
+# and that is the bug worth knowing about.
+[dependencies]
+jsonwebtoken = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+p256 = { workspace = true }
+aes-gcm = { workspace = true }
+hkdf = { workspace = true }
+sha2 = { workspace = true }
+base64 = { workspace = true }
+zeroize = { workspace = true }
+# The signer evidence (K8S-10, src/signer_evidence.rs): AMD's ARK, ASK and
+# VCEK read with x509-cert and verified with ring, as verifier-svc's chain.rs
+# does (RSASSA-PSS SHA-384, then the report's ECDSA P-384). Both are already
+# in Cargo.lock through verifier-svc and rustls: no new crate in the tree.
+ring = { workspace = true }
+x509-cert = { version = "0.3", features = ["pem"] }
+# secret_wrap v2 (2026-10-24, lot PQ-2): the X-Wing KEM alone, RustCrypto's,
+# already in Cargo.lock through hpke. The HPKE key schedule over it is this
+# crate's own (src/secret_v2.rs), written from RFC 9180, so that the service's
+# hpke and this file are two readings of one document.
+x-wing = { version = "=0.1.1", default-features = false }
+
+# `occam-shared` is a path dependency on a crate that is not published, which
+# would block `cargo publish` if it were a normal dependency. It is not: cargo
+# strips a path-only dev-dependency from the manifest it uploads, so the
+# published crate has no reference to it.
+#
+# The consequence is worth writing down rather than discovering: the
+# cross-check tests in src/secret.rs do not compile from an unpacked .crate,
+# because the crate they check against is not there. They are a workspace
+# test, and `cargo test -p occam-verify --lib` in this repository is the only
+# place they run. Nothing about that is a reason to make occam-shared a normal
+# dependency - the two implementations are meant to be independent, and a
+# published client that linked the service's own crypto would prove nothing.
+[dev-dependencies]
+occam-shared = { path = "../../control-plane/shared" }
+# The tests alter a real certificate to watch each refusal: x509-cert 0.3
+# keeps a certificate's fields private, so they go through a mirror of RFC
+# 5280's SEQUENCE (`der::Sequence`), decoded, altered and encoded again.
+der = { version = "0.8", features = ["derive", "oid", "alloc"] }
+tokio = { workspace = true, features = ["macros", "rt"] }

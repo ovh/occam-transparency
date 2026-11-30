@@ -1,0 +1,21 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = "purge" ]; then
+    rm -rf /etc/occam
+    if id occam >/dev/null 2>&1; then
+        userdel occam 2>/dev/null || true
+    fi
+    # Both spellings: `occamgrp` is the group since 2026-09-16, `occam` is
+    # what installs before that created. groupdel refuses a group that is
+    # still someone's primary group, which is the wanted behaviour - it is
+    # not this package's business to take a group another account depends on.
+    for grp in occamgrp occam; do
+        if getent group "$grp" >/dev/null 2>&1; then
+            groupdel "$grp" 2>/dev/null || true
+        fi
+    done
+    rm -rf /var/lib/occam
+fi
+
+systemctl daemon-reload

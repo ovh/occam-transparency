@@ -1,0 +1,103 @@
+[package]
+name = "occam-agent"
+description = "oCCAM attestation agent for confidential computing TEE nodes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[features]
+# Compiles the synthetic quote generators. Enabled only for tests,
+# so `cargo build --release` produces an agent that cannot fabricate
+# evidence - it fails instead. The GPU collector's doubles are under
+# `#[cfg(test)]` alone (B300-06, AI-ENG-08); the GPU/SPDM doubles of
+# the old gpu_module went with it. Real evidence needs the hardware paths; see
+# product-documentation/as-built/known-gaps.md step 05.
+test-mocks = []
+
+[dependencies]
+occam-shared = { path = "../../control-plane/shared" }
+# NVML at run time (B300-16b, the user's decision of 2026-10-14 on Q1 of the
+# lot: an unconditional dependency, no cargo feature, which closes Q-18 de
+# facto). The one crate of the workspace with `unsafe` code, its FFI; this
+# crate keeps `#![deny(unsafe_code)]`. The agent loads libnvidia-ml.so.1
+# only for a composite TEE type and never in an initramfs (--claim-once):
+# gpu_collector::uses_nvml. occam-nvml's `unsafe_stays_in_this_crate` holds
+# this line as the only dependent.
+occam-nvml = { path = "../occam-nvml" }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+chrono.workspace = true
+anyhow.workspace = true
+sha2.workspace = true
+reqwest.workspace = true
+async-trait.workspace = true
+# getrandom: the agent's keys are drawn from the system source through p256
+# 0.14's `Generate` (rand 0.8's OsRng implements rand_core 0.6, which
+# elliptic-curve 0.14 no longer takes; RUSTSEC-2026-0387 moved it to 0.14).
+p256 = { workspace = true, features = ["pkcs8", "getrandom"] }
+rcgen.workspace = true
+rustls-pki-types.workspace = true
+# The mTLS clients are built on a rustls ClientConfig whose client certificate
+# comes from the cert store at each handshake (bootstrap::cert_store), so a
+# renewal needs no restart. webpki-roots is the root set reqwest's rustls-tls
+# feature loaded before, kept identical (the clients that verify a server
+# without a whole configuration use the same set as certificates,
+# occam_shared::http::with_bundled_roots, since reqwest 0.13).
+rustls.workspace = true
+webpki-roots = "1"
+rand = "0.10"
+# The pod socket (K8S-6) identifies its caller by the pidfd the kernel
+# captured at connect(), SO_PEERPIDFD (Linux 6.5 and later): a pid read from
+# SO_PEERCRED alone could be reused while the request waits. nix's
+# `sockopt::PeerPidfd` is the safe call, so this crate keeps
+# #![deny(unsafe_code)]; the `unsafe` inside nix is a dependency's, as
+# tokio's and libc's are ("unsafe lives in occam-nvml only" is about this
+# workspace's crates). Only the `socket` feature: no other part of nix.
+nix = { version = "0.32", default-features = false, features = ["socket"] }
+
+# The verification of a WireGuard peer's EAT (K8S-10, src/k8s_wg.rs) goes
+# through the one Relying Party verifier of this repository: the signer
+# evidence to AMD's root, then the result with that key alone
+# (docs/specs/confidential-k8s.html, section 5). The first crate of the
+# workspace to depend on occam-verify; it brings jsonwebtoken (aws-lc-rs),
+# ring and x509-cert into the agent, all already in Cargo.lock.
+occam-verify = { path = "../../clients/occam-verify" }
+
+[dev-dependencies]
+# The pod socket's tests run its 60 s and 120 s bounds on a paused clock
+# (`#[tokio::test(start_paused = true)]`), as verifier-svc's do. A
+# dev-dependency: the release build compiles no test-util.
+tokio = { workspace = true, features = ["test-util"] }
+# K8S-10: the admission socket's tests sign peer EATs as api-gw signs
+# results (ES256), with the crate occam-verify already brings in.
+jsonwebtoken = { workspace = true }
+
+[package.metadata.deb]
+maintainer = "OVHcloud oCCAM Team <occam@ovhcloud.com>"
+copyright = "2024-2026 OVHcloud"
+license-file = ["../../LICENSE", "0"]
+extended-description = """\
+oCCAM attestation agent for confidential computing nodes. \
+Runs in Intel TDX or AMD SEV-SNP confidential guests. \
+ Automatically enrols with the oCCAM \
+Control Plane via hardware-rooted attestation and maintains \
+continuous re-attestation over mTLS."""
+section = "admin"
+priority = "optional"
+depends = "ca-certificates"
+assets = [
+    ["target/release/occam-agent", "usr/bin/",                       "755"],
+    ["pkg/occam-agent.service",    "lib/systemd/system/",            "644"],
+    ["pkg/agent.env.template",     "etc/occam/agent.env.template",   "644"],
+    ["pkg/gpu-ready/occam-gpu-ready",         "usr/lib/occam/",       "755"],
+    ["pkg/gpu-ready/occam-gpu-ready.service", "lib/systemd/system/",  "644"],
+    ["pkg/gpu-ready/occam-gpu-ready.path",    "lib/systemd/system/",  "644"],
+]
+conf-files = ["/etc/occam/agent.env.template"]
+maintainer-scripts = "pkg/scripts"

@@ -1,0 +1,14 @@
+# oCCAM: the agent's request to set the NVIDIA GPUs' ready
+# state. The agent creates /run/occam/gpu-ready (0700, its own) and writes the
+# request there after its first passing composite result; systemd watches the
+# nearest existing parent until then. Enabled on a GPU machine only (a GPU
+# image does it).
+[Unit]
+Description=oCCAM agent's request to set the NVIDIA GPUs' ready state
+
+[Path]
+PathChanged=/run/occam/gpu-ready/request
+Unit=occam-gpu-ready.service
+
+[Install]
+WantedBy=multi-user.target

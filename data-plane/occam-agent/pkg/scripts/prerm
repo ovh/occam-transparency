@@ -1,0 +1,16 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+    if systemctl is-active --quiet occam-agent 2>/dev/null; then
+        systemctl stop occam-agent
+    fi
+    if systemctl is-enabled --quiet occam-agent 2>/dev/null; then
+        systemctl disable occam-agent
+    fi
+    # B300-READY: the GPU ready-state helper's path unit, enabled by the
+    # operator of a GPU machine; its files go with the package.
+    if systemctl is-enabled --quiet occam-gpu-ready.path 2>/dev/null; then
+        systemctl disable --now occam-gpu-ready.path
+    fi
+fi

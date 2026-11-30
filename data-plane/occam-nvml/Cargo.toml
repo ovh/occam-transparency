@@ -1,0 +1,33 @@
+[package]
+name = "occam-nvml"
+description = "NVML loaded at run time (dlopen of libnvidia-ml.so.1): a GPU's confidential computing evidence, CC state and ready state, as bytes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+
+# The only crate of this workspace with `unsafe` code (the FFI), and one the
+# agent alone depends on, unconditionally, since B300-16b (the user's
+# decision of 2026-10-14, which closes Q-18 de facto; until then no crate
+# depended on it). Its test `unsafe_stays_in_this_crate` reads every
+# member's manifest for it.
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+# ISC, github.com/nagisa/rust_libloading. dlopen and dlsym at run time: the
+# library is never linked at build time (no build script, no `links` key).
+# 0.9.0 declares rust-version 1.88.0, this workspace's floor; on unix it
+# brings only cfg-if, already in Cargo.lock, and it enables no feature on a
+# crate another member uses. Not in [workspace.dependencies], so that no
+# other crate inherits it by accident. OSV listed no advisory for any
+# version of it on 2026-10-12, and `python tools/audit-deps.py` was run
+# after it entered Cargo.lock (docs/operations/dependency-audit.md).
+libloading = "0.9"
+
+# The test double is C (tests/fake/fake_nvml.c), compiled by the tests with
+# `cc`; sha2 only hashes the NVIDIA vectors the tests read.
+[dev-dependencies]
+sha2 = { workspace = true }

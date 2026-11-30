@@ -1,0 +1,67 @@
+[package]
+name = "occam-ci-gateway"
+description = "oCCAM confidential inference gateway: OHTTP to an attested HPKE key, relayed to a local OpenAI-compatible server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+# The binding of the key configuration to the EAT (CI-2a, the one function)
+# and the Relying Party nonce's rule.
+occam-shared = { path = "../../control-plane/shared" }
+tokio.workspace = true
+axum.workspace = true
+# The accept loop of `server::serve` (audit L-6): axum::serve sets no timer,
+# so hyper read a request's headers without a deadline. The versions axum
+# already links (hyper 1.11.1, hyper-util 0.1.20), no new crate in the lock.
+hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["server-auto", "server-graceful", "tokio", "service"] }
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+sha2.workspace = true
+# The relay to the local inference server (http to a loopback address only,
+# no proxy read from the environment).
+reqwest.workspace = true
+# The gateway's own nonces and the 32 bytes each key is derived from, as the
+# agent draws its own.
+rand = "0.10"
+# HPKE, RFC 9180: rozbb/rust-hpke, pure Rust over RustCrypto, its latest
+# release, pinned (CI-ENG-02). One suite since 2026-10-24 (Q-PQ-1, the
+# user's decision): X-Wing, MLKEM768-X25519 (`draft-ietf-hpke-pq-05`, KEM
+# 0x647a), HKDF-SHA256, AES-256-GCM. `mlkem` brings RustCrypto's `ml-kem`
+# 0.3.3, `x-wing` 0.1.1, `sha3` (the X-Wing combiner) and `shake` (the
+# DeriveKeyPair and key expansion; `turboshake` comes with it, unused),
+# `x25519` brings `x25519-dalek` 3.0.0 (over `curve25519-dalek` 5.0.0), `aes`
+# AES-GCM. Not brought by hpke (`cargo tree -e normal`, WSL, 2026-10-24):
+# P-256 (`nistp`, the suite of CI-2b until that day, removed so that no
+# classical suite remains to downgrade to), ChaCha and hpke's getrandom (the
+# key's input is drawn by `rand` above and derived with DeriveKeyPair;
+# occam-shared links its own P-256 and getrandom, for other uses). None of
+# these crates reports an independent
+# audit (docs/specs/pq-crypto-study.md section 3): X-Wing's hybrid is what
+# makes that acceptable, as strong as the stronger of its two halves.
+hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "mlkem", "x25519", "aes"] }
+# RFC 9458's response key derivation and AEAD (frame.rs): the workspace's
+# HKDF and AES-GCM, those of occam_shared::secret_wrap.
+hkdf.workspace = true
+aes-gcm.workspace = true
+# The private key's input and the response secret are zeroed after use.
+zeroize.workspace = true
+# The body of a streamed answer (CI-2d): `Stream`, as api-gw takes it for
+# its revocation stream; already in the lock.
+futures-core = { version = "0.3", default-features = false }
+# Binary HTTP, RFC 9292: Martin Thomson's implementation, pinned.
+bhttp = "=0.8.0"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+# The published OHTTP library, in the tests only: frame.rs is held to it in
+# both directions on the suites its pure-Rust backend supports (it has no
+# AES-256-GCM, which is why the framing is the gateway's).
+ohttp = { version = "=0.8.0", default-features = false, features = ["client", "server", "rust-hpke"] }
+# RFC 9180's P-256 and X25519 vectors and RFC 9458's X25519 example (the
+# framing and the key schedule, tests only), `draft-ietf-hpke-pq-05` A.5's
+# X-Wing vector (its AEAD is ChaCha20Poly1305), and the tests' client.
+hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "getrandom", "x25519", "nistp", "mlkem", "aes", "chacha"] }

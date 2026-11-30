@@ -1,0 +1,82 @@
+[package]
+name = "occam-shared"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "occam_shared"
+path = "src/lib.rs"
+
+[features]
+# Compiles the test doubles (currently MockKmsClient). Enabled *only* from
+# [dev-dependencies], so `cargo build` and `cargo build --release` leave
+# them out of every production binary. See the doc comment on
+# MockKmsClient: a mock that cannot be compiled cannot be reached by a
+# missing environment variable or a stray TODO.
+test-mocks = []
+
+[dependencies]
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+chrono.workspace = true
+anyhow.workspace = true
+reqwest.workspace = true
+# The roots every reqwest client names (src/http.rs, with_bundled_roots):
+# Mozilla's set as webpki-roots carries it, as whole certificates, the set
+# reqwest 0.12's rustls-tls loaded by itself. Released with webpki-roots;
+# the test holds the two to one count.
+webpki-root-certs = "1"
+p256.workspace = true
+sha2.workspace = true
+# The audit chain's MAC (src/audit_mac.rs). OKMS has no MAC operation, so the
+# service computes HMAC-SHA256 itself under a key OKMS wraps.
+hmac.workspace = true
+aes-gcm.workspace = true
+hkdf.workspace = true
+sqlx.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+axum-server.workspace = true
+tower-service.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+rustls-pki-types.workspace = true
+getrandom.workspace = true
+subtle.workspace = true
+base64.workspace = true
+prometheus.workspace = true
+# secret_wrap v2 (2026-10-24, lot PQ-2): HPKE (RFC 9180) base mode with the
+# X-Wing KEM (MLKEM768-X25519, 0x647a), HKDF-SHA256 and AES-256-GCM. rozbb's
+# `hpke`, the version the inference gateway already pins (in Cargo.lock since
+# CI-2b), with its `mlkem` feature over RustCrypto's `ml-kem` and `x-wing`
+# (both already in Cargo.lock). Pinned exactly: its X-Wing follows
+# draft-ietf-hpke-pq, a draft, and the shared fixture holds it to -05's A.5.
+# `x25519` too: hpke exports `kem::XWing` only under `mlkem` AND `x25519`.
+# Without it this crate compiled in the workspace build alone, where the
+# inference gateway's features unified it in, and not as `cargo test -p
+# occam-shared` (found by the watch cases of PQ-2, 2026-10-24: BUILD).
+hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "mlkem", "x25519", "hkdfsha2", "aes"] }
+# Certificate construction (src/x509.rs). Already used by verifier-svc;
+# the PKI needs it to build a TBSCertificate the KMS can sign.
+x509-cert = { version = "0.3", features = ["pem"] }
+# x509-cert 0.3 keeps a TBSCertificate's fields private and builds one only
+# through its own builder, which chooses the version, the extension order and
+# the signer; src/x509.rs writes the same SEQUENCE through a local mirror
+# instead (`der::Sequence`), so that the bytes the KMS signs do not move.
+der = { version = "0.8", features = ["derive", "oid", "alloc"] }
+
+[dev-dependencies]
+webpki-roots = "1"
+tokio = { workspace = true, features = ["test-util"] }
+# The anchor of secret_wrap v2's fixture is draft-ietf-hpke-pq-05 A.5.1,
+# whose AEAD is ChaCha20Poly1305: enabled for the tests only (resolver 2 does
+# not unify a dev-dependency's features into a release build).
+hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "mlkem", "x25519", "hkdfsha2", "aes", "chacha"] }

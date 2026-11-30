@@ -1,0 +1,49 @@
+[package]
+name = "occam-verifier-svc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+occam-shared = { path = "../shared" }
+# Route B (B300-21b, 2026-10-14): the port of NVIDIA's local GPU verifier,
+# appraising a co_attestation in src/gpu_local.rs. The only crate of the
+# workspace that depends on it, which its test
+# `only_verifier_svc_depends_on_this_crate` holds. No feature: p384,
+# x509-cert (pem), sha2 and thiserror are already compiled here with the
+# features it asks, so nothing new is unified into this binary's other
+# dependencies.
+occam-nvidia-evidence = { path = "../nvidia-evidence" }
+async-trait.workspace = true
+tokio.workspace = true
+axum.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+chrono.workspace = true
+anyhow.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+p256.workspace = true
+p384.workspace = true
+subtle.workspace = true
+reqwest.workspace = true
+x509-cert = { version = "0.2", features = ["pem"] }
+ring.workspace = true
+
+[dev-dependencies]
+# Enables occam-shared's test doubles for this crate's tests only.
+# Cargo unifies features per build: `cargo test` gets MockKmsClient,
+# `cargo build --release` does not compile it at all.
+occam-shared = { path = "../shared", features = ["test-mocks"] }
+tokio = { workspace = true, features = ["test-util"] }
+# Route B's tests (B300-22): the fake OCSP responder of nvidia_collateral's
+# test_support signs a fresh answer over the nonce of the request it is sent,
+# with the test responder's key (not NVIDIA's). Already in the lock, at the
+# version and features occam-nvidia-evidence compiles it with; never in the
+# release build, which compiles no dev-dependency.
+x509-ocsp = "0.2.1"

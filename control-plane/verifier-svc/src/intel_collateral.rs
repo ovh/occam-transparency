@@ -1,0 +1,726 @@
+//! Intel collateral for one quote: fetched, cached, verified and appraised.
+//!
+//! # Why this module exists
+//!
+//! Until 2026-09-23 the SGX and TDX verifiers looked their TCB verdict up in
+//! `PckCache`, which nothing had ever written an Intel entry into, so every
+//! Intel attestation was refused as `Unknown`. The documentation said the
+//! cause was a missing PCS subscription key. It was not: the key is not
+//! needed (measured, see `collateral_client`), and the verdict was never
+//! computed because nothing asked Intel for anything.
+//!
+//! This is the asking, in one place, so that two Intel paths could not grow
+//! two readings of the same collateral - SGX and TDX until SGX was removed on
+//! 2026-10-02, TDX alone since:
+//!
+//! 1. **Revocation** - the PCK certificate against its CA's list, and that CA
+//!    against the root's list. A listed serial is `Revoked`, always.
+//! 2. **QE identity** - whether the enclave that signed the QE report is
+//!    Intel's Quoting Enclave, and how current it is.
+//! 3. **TCB info** - the platform level for the PCK certificate's FMSPC, and
+//!    for TDX the TDX module's.
+//!
+//! and the answer is the worst of the three ([`crate::intel_tcb::converge`]).
+//!
+//! # Failure modes, and which way each one falls
+//!
+//! | What fails | Result |
+//! |---|---|
+//! | a revocation list cannot be fetched or verified | proceed - the same fail-open trade as the AMD list, for the same reason, logged at `error` |
+//! | a list names the PCK or its CA | `Revoked` |
+//! | the QE, or the TDX module, is not the one Intel publishes | refused, `QuoteVerificationFailed` - a foreign enclave is not an out-of-date one |
+//! | a document cannot be fetched, is unsigned, stale, or for another platform | `Unknown`, refused by the verifier |
+//!
+//! # Caching
+//!
+//! A document or list is reused for [`DOCUMENT_TTL`] / [`CRL_TTL`] after it
+//! has **verified**; nothing unverified is kept. When a fetch fails, a cached
+//! copy of any age is used instead, and the verification that follows still
+//! enforces its `nextUpdate` - a stale copy yields `Unknown`, not a verdict.
+//! Air-gap mode therefore keeps Intel attestations working for as long as the
+//! cached documents are current, which is about a month for Intel's.
+
+use std::collections::HashMap;
+use std::hash::Hash;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use chrono::{DateTime, Utc};
+use uuid::Uuid;
+use x509_cert::der::Encode as _;
+use x509_cert::Certificate;
+
+use occam_shared::types::TcbStatus;
+use occam_shared::AttestationError;
+
+use crate::collateral_client::{CollateralFetcher, IntelCrl, IntelDocument, IntelSignedDocument};
+use crate::crl::RevocationCheck;
+use crate::intel_tcb::{self, IntelTee, TdTcb};
+use crate::pck_ext::PckExtensions;
+use crate::qe_cert_data::SignatureSection;
+
+/// How long a verified TCB info or QE identity is reused before it is fetched
+/// again. Intel reissues both daily with a month's `nextUpdate`, so an hour
+/// costs at most an hour of lag on a new advisory.
+const DOCUMENT_TTL: Duration = Duration::from_secs(3600);
+
+/// How long a verified revocation list is reused - `crl.rs`'s six hours.
+const CRL_TTL: Duration = Duration::from_secs(6 * 3600);
+
+/// Whether an Intel TCB status refuses the attestation.
+///
+/// One function for the Intel verifiers. The lists were written out
+/// separately in `sgx_verifier` (removed 2026-10-02) and `tdx_verifier`,
+/// identically, and both
+/// accepted `ConfigurationAndSwHardeningNeeded` while refusing
+/// `ConfigurationNeeded` - a status strictly worse than one they refused.
+///
+/// Accepted: `UpToDate` and `SwHardeningNeeded`. Everything else is refused,
+/// `Unknown` included; a policy may be stricter, never looser.
+#[must_use]
+pub const fn intel_tcb_status_is_refused(status: TcbStatus) -> bool {
+    !matches!(status, TcbStatus::UpToDate | TcbStatus::SwHardeningNeeded)
+}
+
+/// A verified value and when it was fetched.
+struct Cached<T> {
+    value: T,
+    fetched_at: Instant,
+}
+
+/// Fetches, caches and appraises Intel collateral. One is held by the TDX
+/// verifier; co-attestation holds its own over the same fetcher.
+pub struct IntelCollateral {
+    fetcher: Arc<dyn CollateralFetcher>,
+    documents: Mutex<HashMap<IntelDocument, Cached<IntelSignedDocument>>>,
+    crls: Mutex<HashMap<IntelCrl, Cached<Vec<u8>>>>,
+}
+
+impl IntelCollateral {
+    /// Appraise through `fetcher`, which is the air-gap-aware one in
+    /// production.
+    #[must_use]
+    pub fn new(fetcher: Arc<dyn CollateralFetcher>) -> Self {
+        Self {
+            fetcher,
+            documents: Mutex::new(HashMap::new()),
+            crls: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Intel's verdict for a quote whose PCK chain, QE report and signature
+    /// have **already** been verified - see the module note for the order.
+    ///
+    /// `td` is the TD report's TCB; `None` claims no TCB status (it was
+    /// SGX's, removed on 2026-10-02).
+    ///
+    /// # Errors
+    ///
+    /// [`AttestationError::QuoteVerificationFailed`] when the Quoting Enclave
+    /// or the TDX module is not the one Intel publishes. Every *absence* of a
+    /// verdict is `Ok(TcbStatus::Unknown)` instead, which the caller refuses.
+    pub async fn appraise(
+        &self,
+        tee: IntelTee,
+        section: &SignatureSection,
+        pck: &PckExtensions,
+        td: Option<&TdTcb>,
+        now: DateTime<Utc>,
+    ) -> Result<TcbStatus, AttestationError> {
+        Ok(self.appraise_with_detail(tee, section, pck, td, now).await?.0)
+    }
+
+    /// [`Self::appraise`], and what the verdict rests on (2026-10-02): the
+    /// matched level with its date and advisories, the TCB info document, the
+    /// TDX module and the QE verdict, for the Attestation Result's
+    /// `cpu_claims.intel_tcb`. The detail is `None` when the verdict rests on
+    /// no published level - revoked, unfetchable, unverifiable or unmatched -
+    /// and is read from the same document and the same match as the verdict.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::appraise`].
+    pub async fn appraise_with_detail(
+        &self,
+        tee: IntelTee,
+        section: &SignatureSection,
+        pck: &PckExtensions,
+        td: Option<&TdTcb>,
+        now: DateTime<Utc>,
+    ) -> Result<(TcbStatus, Option<occam_shared::types::IntelTcbClaims>), AttestationError> {
+        if self.revoked(section, pck, now).await {
+            return Ok((TcbStatus::Revoked, None));
+        }
+        let qe = self.qe_status(tee, section, now).await?;
+        let (platform, info) = self.platform_status(tee, pck, td, now).await?;
+        let status = intel_tcb::converge(qe, platform);
+        let detail = info.and_then(|info| intel_tcb::tcb_detail(&info, &pck.tcb, td, qe));
+        tracing::info!(
+            tee = tee.path(),
+            fmspc = %pck.fmspc_hex(),
+            qe_status = %qe,
+            platform_status = %platform,
+            tcb_status = %status,
+            "Intel collateral appraised"
+        );
+        Ok((status, detail))
+    }
+
+    /// The QE identity's verdict on the QE report.
+    async fn qe_status(
+        &self,
+        tee: IntelTee,
+        section: &SignatureSection,
+        now: DateTime<Utc>,
+    ) -> Result<TcbStatus, AttestationError> {
+        let document = IntelDocument::QeIdentity { tee };
+        let Some((signed, fetched)) = self.document(document).await else {
+            return Ok(TcbStatus::Unknown);
+        };
+        let identity = match intel_tcb::verified_qe_identity(
+            &signed.body,
+            &signed.issuer_chain,
+            now,
+        ) {
+            Ok(identity) => identity,
+            Err(e) => {
+                tracing::error!(error = %e, "Intel QE identity unusable: no QE status is claimed");
+                return Ok(TcbStatus::Unknown);
+            }
+        };
+        if fetched {
+            self.remember_document(document, signed);
+        }
+        intel_tcb::appraise_qe_identity(&identity, tee, &section.qe_report, now).map_err(refuse)
+    }
+
+    /// The TCB info's verdict on the platform, and for TDX on its module -
+    /// with the verified document it was read from, once it is known to be
+    /// this platform's, for the result's record.
+    async fn platform_status(
+        &self,
+        tee: IntelTee,
+        pck: &PckExtensions,
+        td: Option<&TdTcb>,
+        now: DateTime<Utc>,
+    ) -> Result<(TcbStatus, Option<intel_tcb::TcbInfo>), AttestationError> {
+        let document = IntelDocument::TcbInfo {
+            tee,
+            fmspc: pck.fmspc,
+        };
+        let Some((signed, fetched)) = self.document(document).await else {
+            return Ok((TcbStatus::Unknown, None));
+        };
+        let info = match intel_tcb::verified_tcb_info(&signed.body, &signed.issuer_chain, now) {
+            Ok(info) => info,
+            Err(e) => {
+                tracing::error!(error = %e, "Intel TCB info unusable: no TCB status is claimed");
+                return Ok((TcbStatus::Unknown, None));
+            }
+        };
+        if fetched {
+            self.remember_document(document, signed);
+        }
+
+        // Intel signed a document for *some* platform; it must be this one.
+        let pceid = format!("{:02x}{:02x}", pck.pceid[0], pck.pceid[1]);
+        if !info.fmspc.eq_ignore_ascii_case(&pck.fmspc_hex())
+            || !info.pce_id.eq_ignore_ascii_case(&pceid)
+        {
+            tracing::error!(
+                requested = %pck.fmspc_hex(),
+                served = %info.fmspc,
+                "Intel TCB info is for another platform: no TCB status is claimed"
+            );
+            return Ok((TcbStatus::Unknown, None));
+        }
+
+        let status = match (tee, td) {
+            (IntelTee::Tdx, Some(td)) => {
+                intel_tcb::check_tdx_module(&info, td).map_err(refuse)?;
+                intel_tcb::select_tdx_tcb_status(&info, &pck.tcb, td, now)
+            }
+            (IntelTee::Tdx, None) => {
+                tracing::error!("a TDX appraisal was asked for without a TD report");
+                return Ok((TcbStatus::Unknown, None));
+            }
+        };
+        Ok((status, Some(info)))
+    }
+
+    /// Whether Intel has revoked the PCK certificate, or the CA that issued it.
+    ///
+    /// Fail-open on anything that is not a positive revocation - see the
+    /// module note - and logged at `error` when a list could not be read.
+    async fn revoked(
+        &self,
+        section: &SignatureSection,
+        pck: &PckExtensions,
+        now: DateTime<Utc>,
+    ) -> bool {
+        let Some(leaf) = crate::chain::all_certs(&section.pck.leaf)
+            .into_iter()
+            .next()
+        else {
+            return false;
+        };
+        let Ok(leaf_issuer) = leaf.tbs_certificate.issuer.to_der() else {
+            return false;
+        };
+        // Candidates for the PCK CA: only certificates carrying the leaf's
+        // issuer name. The path to the pinned root has already been validated,
+        // so the real CA is among them.
+        let cas: Vec<Certificate> = crate::chain::all_certs(&section.pck.issuers)
+            .into_iter()
+            .filter(|c| {
+                c.tbs_certificate
+                    .subject
+                    .to_der()
+                    .is_ok_and(|s| s == leaf_issuer)
+            })
+            .collect();
+        let root: Vec<Certificate> = crate::chain::all_certs(crate::anchors::intel_root_pem());
+
+        if self.listed(IntelCrl::Pck(pck.ca), &cas, &leaf, now).await {
+            tracing::error!("Intel has revoked this PCK certificate");
+            return true;
+        }
+        for ca in &cas {
+            if self.listed(IntelCrl::Root, &root, ca, now).await {
+                tracing::error!("Intel has revoked the CA that issued this PCK certificate");
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether `subject` is on `crl`, signed by one of `issuers`.
+    async fn listed(
+        &self,
+        crl: IntelCrl,
+        issuers: &[Certificate],
+        subject: &Certificate,
+        now: DateTime<Utc>,
+    ) -> bool {
+        let cached = fresh(&self.crls, &crl, CRL_TTL);
+        let (der, fetched) = if let Some(der) = cached {
+            (der, false)
+        } else {
+            match self.fetcher.fetch_intel_crl(crl).await {
+                Ok(der) => (der, true),
+                Err(e) => {
+                    tracing::warn!(url = %crl.url(), error = %e, "Intel CRL could not be fetched - falling back to any cached list");
+                    let Some(der) = any(&self.crls, &crl) else {
+                        tracing::error!(url = %crl.url(), "no Intel CRL available - revocation NOT checked");
+                        return false;
+                    };
+                    (der, false)
+                }
+            }
+        };
+        match crate::crl::check_at(&der, issuers, subject, SystemTime::from(now)) {
+            Ok(verdict) => {
+                if fetched {
+                    remember(&self.crls, crl, der);
+                }
+                verdict == RevocationCheck::Revoked
+            }
+            Err(e) => {
+                tracing::error!(url = %crl.url(), error = %e, "Intel CRL unusable - revocation NOT checked");
+                false
+            }
+        }
+    }
+
+    /// A document, and whether it was fetched just now (and so is not cached
+    /// until it verifies). `None` when there is neither a fetch nor a copy.
+    async fn document(&self, document: IntelDocument) -> Option<(IntelSignedDocument, bool)> {
+        if let Some(signed) = fresh(&self.documents, &document, DOCUMENT_TTL) {
+            return Some((signed, false));
+        }
+        match self.fetcher.fetch_intel_document(document).await {
+            Ok(signed) => Some((signed, true)),
+            Err(e) => {
+                tracing::warn!(url = %document.url(), error = %e, "Intel PCS document could not be fetched - falling back to any cached copy");
+                let copy = any(&self.documents, &document);
+                if copy.is_none() {
+                    tracing::error!(url = %document.url(), "no copy of this Intel document: no verdict can be given");
+                }
+                copy.map(|signed| (signed, false))
+            }
+        }
+    }
+
+    fn remember_document(&self, document: IntelDocument, signed: IntelSignedDocument) {
+        remember(&self.documents, document, signed);
+    }
+}
+
+/// The cached value for `key` when it is younger than `ttl`.
+fn fresh<K: Eq + Hash, V: Clone>(
+    map: &Mutex<HashMap<K, Cached<V>>>,
+    key: &K,
+    ttl: Duration,
+) -> Option<V> {
+    map.lock()
+        .ok()?
+        .get(key)
+        .filter(|entry| entry.fetched_at.elapsed() <= ttl)
+        .map(|entry| entry.value.clone())
+}
+
+/// The cached value for `key` whatever its age - for when a fetch failed.
+fn any<K: Eq + Hash, V: Clone>(map: &Mutex<HashMap<K, Cached<V>>>, key: &K) -> Option<V> {
+    Some(map.lock().ok()?.get(key)?.value.clone())
+}
+
+fn remember<K: Eq + Hash, V>(map: &Mutex<HashMap<K, Cached<V>>>, key: K, value: V) {
+    if let Ok(mut map) = map.lock() {
+        map.insert(
+            key,
+            Cached {
+                value,
+                fetched_at: Instant::now(),
+            },
+        );
+    }
+}
+
+fn refuse(reason: &str) -> AttestationError {
+    AttestationError::QuoteVerificationFailed {
+        enclave_id: Uuid::nil(),
+        reason: reason.to_string(),
+    }
+}
+
+// =============================================================================
+// Test double
+// =============================================================================
+
+/// Serves the Intel collateral of one capture and nothing else.
+///
+/// Not a stub that invents a document: every byte it returns was served by
+/// Intel PCS, and is signed by Intel. A double that made up a TCB info would
+/// prove only that the verifier accepts whatever it is handed. Counts its
+/// calls so a test can see the cache working.
+#[cfg(test)]
+pub(crate) struct CapturedIntelCollateral {
+    pub(crate) calls: std::sync::atomic::AtomicUsize,
+    capture: Capture,
+}
+
+/// Which capture a [`CapturedIntelCollateral`] serves. Each is a directory of
+/// `tests/fixtures/intel/` with a manifest, and each document in it is current
+/// at one instant only, so the captures are never mixed.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+enum Capture {
+    /// `pcs/`, 2026-09-23: for the go-tdx-guest Sapphire Rapids quote.
+    SprE4,
+    /// `live/`, 2026-09-30: for the quote of a Xeon 6527P.
+    Gnr6527p,
+    /// `v5/`, 2026-10-06: for the two version-5 quotes, both from Emerald
+    /// Rapids platforms (FMSPC `90c06f000000`), published by others.
+    EmrV5,
+}
+
+#[cfg(test)]
+impl CapturedIntelCollateral {
+    /// The 2026-09-23 capture, for the go-tdx-guest quote.
+    pub(crate) const fn new() -> Self {
+        Self {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            capture: Capture::SprE4,
+        }
+    }
+
+    /// The 2026-09-30 capture, for `tests/fixtures/intel/live/`.
+    pub(crate) const fn gnr_6527p() -> Self {
+        Self {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            capture: Capture::Gnr6527p,
+        }
+    }
+
+    /// The 2026-10-06 capture, for the version-5 quotes in
+    /// `tests/fixtures/intel/v5/`.
+    pub(crate) const fn emr_v5() -> Self {
+        Self {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            capture: Capture::EmrV5,
+        }
+    }
+
+    /// When every document of the 2026-09-23 capture is current.
+    pub(crate) fn captured_at() -> DateTime<Utc> {
+        use chrono::TimeZone as _;
+        Utc.with_ymd_and_hms(2026, 9, 23, 6, 0, 0)
+            .single()
+            .expect("a real date")
+    }
+
+    /// When every document of the 2026-09-30 capture is current, and the PCK
+    /// certificate issued that morning is too.
+    pub(crate) fn gnr_6527p_captured_at() -> DateTime<Utc> {
+        use chrono::TimeZone as _;
+        Utc.with_ymd_and_hms(2026, 9, 30, 12, 0, 0)
+            .single()
+            .expect("a real date")
+    }
+
+    /// When every document of the 2026-10-06 capture is current: after the
+    /// last of them was issued (the PCK CRL, 16:27:51 UTC), before the first
+    /// `nextUpdate` (2026-11-05T16:04:11Z). Both PCK certificates are valid
+    /// then.
+    pub(crate) fn emr_v5_captured_at() -> DateTime<Utc> {
+        use chrono::TimeZone as _;
+        Utc.with_ymd_and_hms(2026, 10, 6, 17, 0, 0)
+            .single()
+            .expect("a real date")
+    }
+}
+
+#[cfg(test)]
+#[async_trait::async_trait]
+impl CollateralFetcher for CapturedIntelCollateral {
+    async fn fetch_intel_document(
+        &self,
+        document: IntelDocument,
+    ) -> Result<IntelSignedDocument, AttestationError> {
+        self.calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (body, issuer_chain): (&[u8], &[u8]) = match (self.capture, document) {
+            (
+                Capture::SprE4,
+                IntelDocument::TcbInfo {
+                    tee: IntelTee::Tdx,
+                    fmspc: [0x50, 0x80, 0x6f, 0, 0, 0],
+                },
+            ) => (
+                include_bytes!("../tests/fixtures/intel/pcs/tdx-tcb-info-50806f000000.json"),
+                include_bytes!(
+                    "../tests/fixtures/intel/pcs/tdx-tcb-info-50806f000000.issuer-chain.pem"
+                ),
+            ),
+            (Capture::SprE4, IntelDocument::QeIdentity { tee: IntelTee::Tdx }) => (
+                include_bytes!("../tests/fixtures/intel/pcs/tdx-qe-identity.json"),
+                include_bytes!("../tests/fixtures/intel/pcs/tdx-qe-identity.issuer-chain.pem"),
+            ),
+            (
+                Capture::Gnr6527p,
+                IntelDocument::TcbInfo {
+                    tee: IntelTee::Tdx,
+                    fmspc: [0x70, 0xa0, 0x6d, 0x07, 0, 0],
+                },
+            ) => (
+                include_bytes!("../tests/fixtures/intel/live/tdx-tcb-info-70a06d070000.json"),
+                include_bytes!(
+                    "../tests/fixtures/intel/live/tdx-tcb-info-70a06d070000.issuer-chain.pem"
+                ),
+            ),
+            (Capture::Gnr6527p, IntelDocument::QeIdentity { tee: IntelTee::Tdx }) => (
+                include_bytes!("../tests/fixtures/intel/live/tdx-qe-identity.json"),
+                include_bytes!("../tests/fixtures/intel/live/tdx-qe-identity.issuer-chain.pem"),
+            ),
+            (
+                Capture::EmrV5,
+                IntelDocument::TcbInfo {
+                    tee: IntelTee::Tdx,
+                    fmspc: [0x90, 0xc0, 0x6f, 0, 0, 0],
+                },
+            ) => (
+                include_bytes!("../tests/fixtures/intel/v5/tdx-tcb-info-90c06f000000.json"),
+                include_bytes!(
+                    "../tests/fixtures/intel/v5/tdx-tcb-info-90c06f000000.issuer-chain.pem"
+                ),
+            ),
+            (Capture::EmrV5, IntelDocument::QeIdentity { tee: IntelTee::Tdx }) => (
+                include_bytes!("../tests/fixtures/intel/v5/tdx-qe-identity.json"),
+                include_bytes!("../tests/fixtures/intel/v5/tdx-qe-identity.issuer-chain.pem"),
+            ),
+            (_, other) => {
+                return Err(AttestationError::Internal(anyhow::anyhow!(
+                    "nothing was captured for {}",
+                    other.url()
+                )))
+            }
+        };
+        Ok(IntelSignedDocument {
+            body: body.to_vec(),
+            issuer_chain: issuer_chain.to_vec(),
+        })
+    }
+
+    async fn fetch_intel_crl(&self, crl: IntelCrl) -> Result<Vec<u8>, AttestationError> {
+        self.calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        match (self.capture, crl) {
+            (Capture::SprE4, IntelCrl::Pck(crate::pck_ext::PckCa::Platform)) => {
+                Ok(include_bytes!("../tests/fixtures/intel/pcs/pck-platform-ca.crl").to_vec())
+            }
+            (Capture::Gnr6527p, IntelCrl::Pck(crate::pck_ext::PckCa::Platform)) => {
+                Ok(include_bytes!("../tests/fixtures/intel/live/pck-platform-ca.crl").to_vec())
+            }
+            (Capture::EmrV5, IntelCrl::Pck(crate::pck_ext::PckCa::Platform)) => {
+                Ok(include_bytes!("../tests/fixtures/intel/v5/pck-platform-ca.crl").to_vec())
+            }
+            // Intel served the same bytes on all three days; the manifests in
+            // `live/` and `v5/` say so rather than keeping more copies.
+            (_, IntelCrl::Root) => {
+                Ok(include_bytes!("../tests/fixtures/intel/pcs/intel-sgx-root-ca.crl").to_vec())
+            }
+            (_, IntelCrl::Pck(crate::pck_ext::PckCa::Processor)) => Err(
+                AttestationError::Internal(anyhow::anyhow!("no processor CA list was captured")),
+            ),
+        }
+    }
+
+    async fn fetch_vcek_amd(
+        &self,
+        _chip_id: &[u8],
+        _processor_model: &str,
+        _tcb_fields: &[u8; 8],
+    ) -> Result<crate::collateral_client::PckFetchResult, AttestationError> {
+        Err(AttestationError::Internal(anyhow::anyhow!(
+            "Intel collateral only"
+        )))
+    }
+
+    async fn fetch_vcek_crl(&self, _processor_model: &str) -> Result<Vec<u8>, AttestationError> {
+        Err(AttestationError::Internal(anyhow::anyhow!(
+            "Intel collateral only"
+        )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+
+    use super::*;
+    use crate::qe_cert_data::{parse_signature_section, Layout};
+
+    const QUOTE: &[u8] = include_bytes!("../tests/fixtures/intel/pcs/tdx-quote-v4-spr-e4.dat");
+
+    fn evidence() -> (SignatureSection, PckExtensions, TdTcb) {
+        let section = parse_signature_section(&QUOTE[48 + 584..], Layout::V4).expect("parses");
+        let pck = crate::pck_ext::from_leaf(&section.pck.leaf).expect("a real PCK");
+        let body = &QUOTE[48..48 + 584];
+        let td = TdTcb {
+            tee_tcb_svn: body[0..16].try_into().expect("16"),
+            tee_tcb_svn2: None,
+            mr_signer_seam: body[64..112].try_into().expect("48"),
+            seam_attributes: body[112..120].try_into().expect("8"),
+        };
+        (section, pck, td)
+    }
+
+    /// The real quote against the real collateral. Revocation is read and
+    /// clean, the QE is Intel's and current, and the platform is below every
+    /// level Intel publishes - so the verdict is `Unknown`, which is refused.
+    /// That is the correct answer for a 2023 platform, and every step on the
+    /// way to it ran against a document Intel signed.
+    #[tokio::test]
+    async fn the_real_quote_is_appraised_against_the_real_collateral() {
+        let fetcher = Arc::new(CapturedIntelCollateral::new());
+        let intel = IntelCollateral::new(Arc::clone(&fetcher) as Arc<dyn CollateralFetcher>);
+        let (section, pck, td) = evidence();
+        let now = CapturedIntelCollateral::captured_at();
+
+        assert!(
+            !intel.revoked(&section, &pck, now).await,
+            "the PCK is on no list"
+        );
+        assert_eq!(
+            intel
+                .qe_status(IntelTee::Tdx, &section, now)
+                .await
+                .expect("Intel's QE"),
+            TcbStatus::UpToDate
+        );
+        let status = intel
+            .appraise(IntelTee::Tdx, &section, &pck, Some(&td), now)
+            .await
+            .expect("no identity mismatch");
+        assert_eq!(status, TcbStatus::Unknown);
+        assert!(intel_tcb_status_is_refused(status));
+    }
+
+    #[tokio::test]
+    async fn verified_collateral_is_reused_and_not_refetched() {
+        let fetcher = Arc::new(CapturedIntelCollateral::new());
+        let intel = IntelCollateral::new(Arc::clone(&fetcher) as Arc<dyn CollateralFetcher>);
+        let (section, pck, td) = evidence();
+        let now = CapturedIntelCollateral::captured_at();
+
+        let _ = intel
+            .appraise(IntelTee::Tdx, &section, &pck, Some(&td), now)
+            .await;
+        let first = fetcher.calls.load(Ordering::Relaxed);
+        assert!(first >= 4, "two lists and two documents, got {first}");
+        let _ = intel
+            .appraise(IntelTee::Tdx, &section, &pck, Some(&td), now)
+            .await;
+        assert_eq!(
+            fetcher.calls.load(Ordering::Relaxed),
+            first,
+            "all four were cached"
+        );
+    }
+
+    /// Stale is stale: a month after capture the same collateral grades
+    /// nothing, and the cache does not paper over it.
+    #[tokio::test]
+    async fn stale_collateral_yields_no_verdict() {
+        use chrono::TimeZone as _;
+        let intel = IntelCollateral::new(Arc::new(CapturedIntelCollateral::new()));
+        let (section, _pck, _td) = evidence();
+        let later = Utc
+            .with_ymd_and_hms(2026, 11, 1, 0, 0, 0)
+            .single()
+            .expect("date");
+        assert_eq!(
+            intel
+                .qe_status(IntelTee::Tdx, &section, later)
+                .await
+                .expect("still Intel's QE"),
+            TcbStatus::Unknown
+        );
+    }
+
+    /// With every fetch blocked there is no verdict, and no error either: the
+    /// verifier refuses `Unknown`.
+    ///
+    /// Revocation fails open here, as designed and logged; the verdict does
+    /// not, because it has nothing to stand on.
+    #[tokio::test]
+    async fn no_collateral_is_no_verdict() {
+        let intel = IntelCollateral::new(Arc::new(crate::collateral_client::NopCollateralFetcher));
+        let (section, pck, td) = evidence();
+        let now = CapturedIntelCollateral::captured_at();
+        assert_eq!(
+            intel
+                .appraise(IntelTee::Tdx, &section, &pck, Some(&td), now)
+                .await
+                .expect("no error"),
+            TcbStatus::Unknown
+        );
+    }
+
+    #[test]
+    fn only_the_statuses_intel_calls_good_are_accepted() {
+        for accepted in [TcbStatus::UpToDate, TcbStatus::SwHardeningNeeded] {
+            assert!(!intel_tcb_status_is_refused(accepted));
+        }
+        for refused in [
+            TcbStatus::ConfigurationNeeded,
+            TcbStatus::ConfigurationAndSwHardeningNeeded,
+            TcbStatus::OutOfDate,
+            TcbStatus::Revoked,
+            TcbStatus::Unknown,
+            TcbStatus::NotPublished,
+        ] {
+            assert!(intel_tcb_status_is_refused(refused), "{refused:?}");
+        }
+    }
+}

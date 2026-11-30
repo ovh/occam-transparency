@@ -1,0 +1,35 @@
+#!/bin/sh
+set -e
+
+# Refuse to unpack on a guest booted through the measured initrd.
+#
+# There, the agent that runs is the copy inside SEV-SNP's MEASUREMENT: the
+# `local-bottom` hook of deployment/snp/build-measured-initrd.sh copies it over
+# /usr/bin/occam-agent at every boot, and writes /run/occam-measured-boot to
+# say so. Unpacking this package would overwrite that copy, and until the next
+# reboot the running agent would be the package's, not the measured one
+# (known-gaps 10). deployment/agent/install.sh refuses first; this is here so
+# that `dpkg -i` does not get round it.
+#
+# /run is a tmpfs initramfs-tools moves onto the real root, so the marker
+# means "this boot", not "this disk": the same disk booted normally installs.
+# The path is the one in the hook and in the installer;
+# tools/test-agent-install-refusal.sh checks the three agree.
+#
+# DPKG_ROOT is dpkg's own variable (set by `dpkg --root`), empty for an
+# install on the running system; the test sets it to a fake root.
+#
+# Only install and upgrade unpack files. abort-upgrade must still succeed, or
+# dpkg cannot roll back.
+case "$1" in
+    install|upgrade)
+        if [ -e "${DPKG_ROOT:-}/run/occam-measured-boot" ]; then
+            echo "occam-agent: this guest was booted through the measured initrd (/run/occam-measured-boot exists)." >&2
+            echo "occam-agent: installing would overwrite the measured agent at /usr/bin/occam-agent; refusing." >&2
+            echo "occam-agent: boot this disk without the measured kernel and initrd, install, then boot measured again." >&2
+            exit 1
+        fi
+        ;;
+esac
+
+exit 0

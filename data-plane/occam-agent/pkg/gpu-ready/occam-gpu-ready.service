@@ -1,0 +1,31 @@
+# oCCAM: sets the NVIDIA GPUs' ready state to accepting, as
+# root, when the agent asks (occam-gpu-ready.path). The control needs
+# CAP_SYS_ADMIN, which the agent never holds (the script's header cites the
+# driver's source). Two capabilities: CAP_SYS_ADMIN for the driver,
+# CAP_DAC_OVERRIDE to read the request in the agent's 0700 directory. The
+# agent reads NVML with CAP_DAC_OVERRIDE alone (observed), so
+# nvidia-smi is not given more.
+[Unit]
+Description=oCCAM: set the NVIDIA GPUs' ready state on the agent's request
+After=nvidia-persistenced.service
+# A refusal exits 1; without this, five in ten seconds would leave the unit
+# start-limited and every later request of the agent unanswered.
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/occam/occam-gpu-ready
+TimeoutStartSec=60
+RuntimeDirectory=occam-gpu-ready
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_OVERRIDE
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateNetwork=true
+StandardOutput=journal+console
+StandardError=journal+console
+SyslogIdentifier=occam-gpu-ready
+SyslogLevel=notice
