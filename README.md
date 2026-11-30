@@ -36,10 +36,10 @@ what the build reads.
 
 | | |
 |---|---|
-| oCCAM commit | `46c32ad4da3dc08c1afadd265585dcea3182cf7f` |
-| Commit time | 2026-11-30 11:04:47 UTC |
-| Decision-plane measurement | `2eca555ce4eb4e47c8c07d4c8401fff87c72cee76f0d287a2e728d945dab434b909b7ca3e960650c3557dcde89529282` |
-| Tag | `dp-2eca555ce4eb` |
+| oCCAM commit | `a8f036ef293f5f10bdab1f7911cc27c9e02f2d8b` |
+| Commit time | 2026-11-30 17:04:56 UTC |
+| Decision-plane measurement | `8a3868272fc6a071ef4ab5a6f848492c849e198e258b111a947c4f983b0afd2c1d61867a2d9bacf9c0224680d03a1297` |
+| Tag | `dp-8a3868272fc6` |
 | Rust toolchain | 1.100.0 |
 
 `MANIFEST.json` says the same in a form a program reads, with every file's SHA-256, size and mode
@@ -60,14 +60,14 @@ rebuild, Linux x86-64, git and Rust 1.100.0 by rustup
 
    ```bash
    occam-dp-bundle fetch --cp https://<the service> --out bundle
-   # or: occam-dp-bundle fetch --base-url <the bucket's address> --measurement 2eca555ce4eb4e47c8c07d4c8401fff87c72cee76f0d287a2e728d945dab434b909b7ca3e960650c3557dcde89529282 --out bundle
+   # or: occam-dp-bundle fetch --base-url <the bucket's address> --measurement 8a3868272fc6a071ef4ab5a6f848492c849e198e258b111a947c4f983b0afd2c1d61867a2d9bacf9c0224680d03a1297 --out bundle
    ```
 
 2. **The binaries inside that archive are the ones these sources build.** Extract them:
 
    ```bash
    git clone https://github.com/ovh/occam-transparency && cd occam-transparency
-   git checkout dp-2eca555ce4eb
+   git checkout dp-8a3868272fc6
    python3 deployment/snp/dp-archive.py extract ../bundle/<measurement>/initrd.img ../archive
    sha256sum ../archive/usr/bin/occam-api-gw ../archive/usr/bin/occam-verifier-svc ../archive/usr/bin/occam-policy-engine
    ```
@@ -89,7 +89,7 @@ rebuild, Linux x86-64, git and Rust 1.100.0 by rustup
    public, append-only log (RFC 9162 tree heads, signed by an offline release key whose key id you
    obtain outside oCCAM). Its predicate names `commit` and `decision_plane.measurement`: they must
    be this repository's `MANIFEST.json` `occam_commit` and `decision_plane_measurement`, and its tag
-   `dp-2eca555ce4eb` the measurement's first 12 hex characters.
+   `dp-8a3868272fc6` the measurement's first 12 hex characters.
 
    ```bash
    occam-release-log fetch --url <the log's address, the discovery document's release_log> --out release-log
@@ -105,6 +105,34 @@ rebuild, Linux x86-64, git and Rust 1.100.0 by rustup
    ./tools/verify-deb-reproducible.sh occam-agent_<version>_amd64.deb occam-agent_<version>_amd64.buildinfo
    ```
 
+5. **The firmware** the guests boot is the AmdSev OVMF named in the launch bundle's
+   `manifest.json` (its SHA-256). Its build is here: on Ubuntu 24.04 with the edk2 prerequisites,
+   an edk2 tree at the revision the published firmware names (`occam-firmware` in the SDK prints
+   it and its build recipe), then
+
+   ```bash
+   sudo OVMF_SRC=<the edk2 tree> ./deployment/snp/build-amdsev-ovmf.sh
+   sha256sum <the edk2 tree>/Build/AmdSev/RELEASE_*/FV/OVMF.fd
+   ```
+
+   It ends with `publishable: yes (RELEASE)` and writes `OVMF.fd.provenance` beside the firmware.
+   The bytes depend on the compiler and on the GRUB package the recipe names; whether two
+   machines give the same firmware has not been measured: report a difference (`SECURITY.md`).
+
+## Using `occam-verify` in your own Rust code
+
+`occam-verify` verifies an oCCAM Attestation Result and unwraps a released secret, independently
+of the service's code. It is not on crates.io; depend on it from this repository, at the tag of
+the version you rely on:
+
+```toml
+[dependencies]
+occam-verify = { git = "https://github.com/ovh/occam-transparency", tag = "dp-8a3868272fc6" }
+```
+
+Cargo resolves its dependencies afresh for your project; this repository's `Cargo.lock` is the
+one the service's binaries were built with.
+
 The customer guide explains what each check proves and what it does not:
 [Verify the decision plane](https://github.com/ovh/occam-sdk/blob/main/docs/attestation-service/how-to/verify-the-decision-plane.md).
 Each region also shows the record in service at `https://<the service>/transparency`.
@@ -119,6 +147,7 @@ Each region also shows the record in service at `https://<the service>/transpare
 | `control-plane/api-gw/static` | the two pages api-gw serves (`/demo`, `/transparency`) |
 | `data-plane/*`, `clients/occam-verify` | the agent and the other workspace members, which cargo reads to resolve the workspace |
 | `tools/`, `deployment/snp/dp-archive.py` | the build procedure, the agent package's assembler and verifier, the archive reader |
+| `deployment/snp/build-amdsev-ovmf.sh`, `tools/ovmf-hash-table.py` | the build of the AmdSev OVMF firmware the guests boot, and the check that it reserves the kernel hashes table |
 | `MANIFEST.json` | the oCCAM commit, the measurement and every file's SHA-256 |
 
 Only what those builds read: never the tests, the dashboard, the deployment scripts or their

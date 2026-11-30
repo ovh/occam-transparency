@@ -118,8 +118,8 @@ pub const PATH: &str = "/transparency";
 /// order they appear.
 pub const CSP: &str = concat!(
     "default-src 'none'; ",
-    "script-src 'sha256-Um+YJflaashw7Z11/UmDjTNiJnDskYYqjuoLuwiohXI=' ",
-    "'sha256-KOQkGWMvtmHe6FE/WCuGMskcpPLnXEMsmutHaiU9yzQ='; ",
+    "script-src 'sha256-dY7JyXx9v0XHejn/BF6wU78/97MohIV3JVmvEAhAuW4=' ",
+    "'sha256-z56navOSgBls9R4W2yADsWXSYO2JLUG5WNkW4PJJDrE='; ",
     "style-src 'sha256-hl95LW+4fcGXBP8Tiwhqs40YJ3tkIdZ8ReNd0DZxPP8=' ",
     "'sha256-2E9AhH4nSv8LYN2z4DnrFylZ01Yx7DD+XFcX9adMzgs='; ",
     "img-src data:; ",
@@ -588,7 +588,10 @@ mod tests {
         assert!(!page.split(['<', ' ', '\n']).any(|t| t.starts_with("on") && t.contains("=\"")), "an inline event handler");
         let allowed = ["http://www.w3.org/2000/svg", "https://&lt;domain&gt;", "https://<domain>", RELEASE_LOG_ORIGIN,
             // the release statement's type names (in-toto), never fetched
-            "https://in-toto.io/Statement/v1", "https://occam.ovhcloud.com/release-statement/v1"];
+            "https://in-toto.io/Statement/v1", "https://occam.ovhcloud.com/release-statement/v1",
+            // the two public repositories, named in the commands, never fetched;
+            // never the internal `github.com/ovh/occam` itself
+            "https://github.com/ovh/occam-sdk", "https://github.com/ovh/occam-transparency"];
         for (at, _) in page.match_indices("http") {
             let rest = &page[at..];
             if rest.starts_with("http://") || rest.starts_with("https://") {

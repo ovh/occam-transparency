@@ -72,7 +72,7 @@ pub const PATH: &str = "/demo";
 pub const CSP: &str = concat!(
     "default-src 'none'; ",
     "script-src 'sha256-S8tbYwZYoE6IsJ7D6aIH45r+tSlRQx8tFdfp0uaBPgM=' ",
-    "'sha256-i+1wOXwpZSu3MwAqhAHIobJN9ZjBddM8JmMbOlWlXMM='; ",
+    "'sha256-ihwCg028mD4l03BvKLVg3/iZxDo/hXNxbjLF+EPshbE='; ",
     "style-src 'sha256-6ka2Kg2x6ztT/cFi9LeKsw4ZM4ZcXEdanGD2a5dXuAo=' ",
     "'sha256-F4N+0fD8AXO5fJF5ZDkQLBJC7ooiFrZP8unKnZyfQzk='; ",
     "img-src data:; ",
@@ -341,7 +341,9 @@ mod tests {
             assert!(!page.contains(forbidden), "the page contains {forbidden:?}");
         }
         assert!(!page.split(['<', ' ', '\n']).any(|t| t.starts_with("on") && t.contains("=\"")), "an inline event handler");
-        let allowed = ["http://www.w3.org/2000/svg", service_origin(&page), "https://&lt;domain&gt;"];
+        // The SDK's public repository, named in the install commands, never
+        // fetched; never the internal `github.com/ovh/occam` itself.
+        let allowed = ["http://www.w3.org/2000/svg", service_origin(&page), "https://&lt;domain&gt;", "https://github.com/ovh/occam-sdk"];
         for (at, _) in page.match_indices("http") {
             let rest = &page[at..];
             if rest.starts_with("http://") || rest.starts_with("https://") {

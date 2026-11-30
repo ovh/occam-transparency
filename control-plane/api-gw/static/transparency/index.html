@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-Um+YJflaashw7Z11/UmDjTNiJnDskYYqjuoLuwiohXI=' 'sha256-KOQkGWMvtmHe6FE/WCuGMskcpPLnXEMsmutHaiU9yzQ='; style-src 'sha256-hl95LW+4fcGXBP8Tiwhqs40YJ3tkIdZ8ReNd0DZxPP8=' 'sha256-2E9AhH4nSv8LYN2z4DnrFylZ01Yx7DD+XFcX9adMzgs='; img-src data:; font-src data:; connect-src 'self' https://occam-storage-eu-west-gra.s3.gra.io.cloud.ovh.net; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-dY7JyXx9v0XHejn/BF6wU78/97MohIV3JVmvEAhAuW4=' 'sha256-z56navOSgBls9R4W2yADsWXSYO2JLUG5WNkW4PJJDrE='; style-src 'sha256-hl95LW+4fcGXBP8Tiwhqs40YJ3tkIdZ8ReNd0DZxPP8=' 'sha256-2E9AhH4nSv8LYN2z4DnrFylZ01Yx7DD+XFcX9adMzgs='; img-src data:; font-src data:; connect-src 'self' https://occam-storage-eu-west-gra.s3.gra.io.cloud.ovh.net; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <title>oCCAM · transparency</title>
 <style>
@@ -485,13 +485,14 @@ table.claims th { color: var(--ink-dim); font-weight: 600; background: var(--sur
   <div id="tp-build"></div>
 
   <h2 id="diy"><span class="en">5. Check it on your own machine</span><span class="fr">5. Le vérifier sur votre propre machine</span></h2>
-  <p class="muted"><span class="en">With the Python SDK (Python 3.11 or newer). The SDK is not on a public package index yet: OVHcloud provides its wheel on request, and the commands install that file, never a package of the same name from an index. The commands carry the values read above, or placeholders. None of them depends on this page.</span><span class="fr">Avec le SDK Python (Python 3.11 ou plus récent). Le SDK n'est pas encore sur un index public de paquets : OVHcloud fournit son wheel sur demande, et les commandes installent ce fichier, jamais un paquet du même nom pris sur un index. Les commandes portent les valeurs lues ci-dessus, ou des emplacements. Aucune ne dépend de cette page.</span></p>
+  <p class="muted"><span class="en">With the Python SDK (Python 3.11 or newer). The SDK is not on PyPI yet: the commands install it from its public repository, <code>github.com/ovh/occam-sdk</code>, never a package of the same name from an index. The commands carry the values read above, or placeholders. None of them depends on this page.</span><span class="fr">Avec le SDK Python (Python 3.11 ou plus récent). Le SDK n'est pas encore sur PyPI : les commandes l'installent depuis son dépôt public, <code>github.com/ovh/occam-sdk</code>, jamais un paquet du même nom pris sur un index. Les commandes portent les valeurs lues ci-dessus, ou des emplacements. Aucune ne dépend de cette page.</span></p>
   <div class="cmds">
   <div class="cmd-item">
   <h3><span class="en">The launch bundle and its measurement</span><span class="fr">Le lot de lancement et sa mesure</span></h3>
   <p><span class="en"><code>fetch</code> holds the bucket's manifest to the control plane's record, each file to the manifest's size and SHA-256, then recomputes the measurement with virtee's <code>sev-snp-measure</code>, not oCCAM's code, and requires your value.</span><span class="fr"><code>fetch</code> confronte le manifeste du seau à l'enregistrement du plan de contrôle, chaque fichier à la taille et au SHA-256 du manifeste, puis recalcule la mesure avec <code>sev-snp-measure</code> de virtee, pas le code d'oCCAM, et exige votre valeur.</span></p>
-  <pre class="cmd"><button class="copy" type="button">copy</button><span id="cmd-fetch"># occam-sdk is not on a public package index yet: OVHcloud provides its wheel on request
-pip install './occam_sdk-&lt;version&gt;-py3-none-any.whl[image]'
+  <pre class="cmd"><button class="copy" type="button">copy</button><span id="cmd-fetch"># occam-sdk is not on PyPI yet: install it from its public repository, github.com/ovh/occam-sdk
+git clone --branch occam-sdk-v1.1.0 https://github.com/ovh/occam-sdk
+python -m pip install './occam-sdk[image]'
 occam-dp-bundle fetch --cp https://&lt;domain&gt; --measurement &lt;measurement&gt; --out dp-bundle</span></pre>
   <p><span class="en">On a directory you already have, then the <code>sev-snp-measure</code> command alone:</span><span class="fr">Sur un répertoire que vous avez déjà, puis la commande <code>sev-snp-measure</code> seule :</span></p>
   <pre class="cmd"><button class="copy" type="button">copy</button><span id="cmd-verify">occam-dp-bundle verify dp-bundle/&lt;measurement&gt; --measurement &lt;measurement&gt;
@@ -509,8 +510,9 @@ for line in dp_bundle.verify(d, M):
   <div class="cmd-item">
   <h3><span class="en">The release log</span><span class="fr">Le journal des publications</span></h3>
   <p><span class="en">Fetch the key, compare its id with the one you obtained outside oCCAM, then fetch and verify the whole log under it (<code>occam-release-log</code>):</span><span class="fr">Récupérez la clé, comparez son identifiant à celui obtenu hors d'oCCAM, puis récupérez et vérifiez le journal entier sous cette clé (<code>occam-release-log</code>) :</span></p>
-  <pre class="cmd"><button class="copy" type="button">copy</button><span id="cmd-rl-fetch"># occam-sdk is not on a public package index yet: OVHcloud provides its wheel on request
-pip install ./occam_sdk-&lt;version&gt;-py3-none-any.whl</span></pre>
+  <pre class="cmd"><button class="copy" type="button">copy</button><span id="cmd-rl-fetch"># occam-sdk is not on PyPI yet: install it from its public repository, github.com/ovh/occam-sdk
+git clone --branch occam-sdk-v1.1.0 https://github.com/ovh/occam-sdk
+python -m pip install ./occam-sdk</span></pre>
   <p><span class="en">Your releasers then accept a measurement only from a logged statement at least DAYS old (<code>--min-statement-age</code>, state in <code>--release-log-state</code>):</span><span class="fr">Vos releasers n'acceptent alors une mesure que d'une déclaration journalisée âgée d'au moins DAYS jours (<code>--min-statement-age</code>, état dans <code>--release-log-state</code>) :</span></p>
   <pre class="cmd"><button class="copy" type="button">copy</button><span id="cmd-rl-releaser">occam-share-releaser</span></pre>
   <p><span class="en">A Relying Party takes the measurements to trust from the log (<code>occam.release_log.trusted_measurements</code>):</span><span class="fr">Un Relying Party prend les mesures à croire dans le journal (<code>occam.release_log.trusted_measurements</code>) :</span></p>
@@ -518,9 +520,14 @@ pip install ./occam_sdk-&lt;version&gt;-py3-none-any.whl</span></pre>
   </div>
   <div class="cmd-item">
   <h3><span class="en">The reproducible build</span><span class="fr">La construction reproductible</span></h3>
-  <p><span class="en">On Linux with GNU cpio 2.13 or newer and the oCCAM sources at that commit (not public yet: OVHcloud provides them on request): build the binaries from the commit, then <code>rebuild-from</code> repacks the bundle's archive around them and requires the published bytes back.</span><span class="fr">Sous Linux avec GNU cpio 2.13 ou plus récent et les sources d'oCCAM à ce commit (pas encore publiques : OVHcloud les fournit sur demande) : construisez les binaires depuis le commit, puis <code>rebuild-from</code> réempaquette l'archive du lot autour d'eux et exige les octets publiés.</span></p>
-  <pre class="cmd"><button class="copy" type="button">copy</button><span id="cmd-rebuild">python3 tools/build-dp-binaries.py --out bins --rev &lt;commit&gt;
-python3 tools/check-dp-reproducible.py rebuild-from dp-bundle/&lt;measurement&gt;/initrd.img --bins bins</span></pre>
+  <p><span class="en">On Linux x86-64 with git and Rust 1.100.0: the sources of each deployed version are public in <code>github.com/ovh/occam-transparency</code>, tagged <code>dp-</code> and the measurement's first 12 hex characters. Extract the three binaries from the bundle's archive, rebuild them from that tag, and compare their SHA-256; that repository's README says each step and what you still trust.</span><span class="fr">Sous Linux x86-64 avec git et Rust 1.100.0 : les sources de chaque version déployée sont publiques dans <code>github.com/ovh/occam-transparency</code>, étiquetées <code>dp-</code> et les 12 premiers caractères hexadécimaux de la mesure. Extrayez les trois binaires de l'archive du lot, reconstruisez-les depuis cette étiquette et comparez leurs SHA-256 ; le README de ce dépôt dit chaque étape et ce que vous croyez encore.</span></p>
+  <pre class="cmd"><button class="copy" type="button">copy</button><span id="cmd-rebuild">git clone https://github.com/ovh/occam-transparency &amp;&amp; cd occam-transparency
+git checkout dp-&lt;first 12 hex of the measurement&gt;
+python3 deployment/snp/dp-archive.py extract ../dp-bundle/&lt;measurement&gt;/initrd.img ../archive
+sha256sum ../archive/usr/bin/occam-api-gw ../archive/usr/bin/occam-verifier-svc ../archive/usr/bin/occam-policy-engine
+python3 tools/build-dp-binaries.py --repo . --rev HEAD --out ../rebuilt
+sha256sum ../rebuilt/occam-*
+# the three digests must be equal; MANIFEST.json's occam_commit must be &lt;commit&gt;</span></pre>
   </div>
   <div class="cmd-item">
   <h3><span class="en">The key that signed a result</span><span class="fr">La clé qui a signé un résultat</span></h3>
@@ -773,11 +780,18 @@ result = verify(token, jwks, VerifyOptions(issuer=ISSUER, audience=AUDIENCE, exp
   // The commands of section 5, for this origin and the measurement the visitor holds (or the one in
   // service, or a placeholder), the issuer the discovery document names.
   // occam-sdk is on no public package index (a name on PyPI resolves to nobody's package, or to a
-  // squatter's): the install line names the wheel OVHcloud hands over, never the index.
-  var SDK_INSTALL = "# occam-sdk is not on a public package index yet: OVHcloud provides its wheel on request\n"
-    + "pip install ./occam_sdk-<version>-py3-none-any.whl";
-  var SDK_INSTALL_IMAGE = "# occam-sdk is not on a public package index yet: OVHcloud provides its wheel on request\n"
-    + "pip install './occam_sdk-<version>-py3-none-any.whl[image]'";
+  // squatter's): the install line takes its public repository, github.com/ovh/occam-sdk, never the index.
+  var SDK_INSTALL = "# occam-sdk is not on PyPI yet: install it from its public repository, github.com/ovh/occam-sdk\n"
+    + "git clone --branch occam-sdk-v1.1.0 https://github.com/ovh/occam-sdk\npython -m pip install ./occam-sdk";
+  var SDK_INSTALL_IMAGE = "# occam-sdk is not on PyPI yet: install it from its public repository, github.com/ovh/occam-sdk\n"
+    + "git clone --branch occam-sdk-v1.1.0 https://github.com/ovh/occam-sdk\npython -m pip install './occam-sdk[image]'";
+  // The sources of each deployed decision plane: github.com/ovh/occam-transparency, one tag per
+  // deployed version, dp- and the measurement's first 12 hex (tools/export-transparency.py).
+  var TRANSPARENCY_REPO = "https://github.com/ovh/occam-transparency";
+  function transparencyTag(measurement) {
+    return typeof measurement === "string" && /^[0-9a-f]{96}$/.test(measurement) ? "dp-" + measurement.slice(0, 12)
+      : "dp-<first 12 hex of the measurement>";
+  }
   function commands(origin, measurement, issuer, commit) {
     var o = origin || "https://<domain>", m = measurement || "<measurement>", iss = issuer || o + "/api", c = commit || "<commit>";
     return {
@@ -790,7 +804,11 @@ result = verify(token, jwks, VerifyOptions(issuer=ISSUER, audience=AUDIENCE, exp
         + "AUDIENCE = \"<the audience your result names>\"\nkid = json.loads(base64.urlsafe_b64decode(token.split(\".\")[0] + \"==\"))[\"kid\"]\n"
         + "key = verify_signer_evidence(fetch_signer_evidence(ISSUER, kid),\n                             trusted_measurements=[\"" + m + "\"], expected_kid=kid)\n"
         + "jwks = json.dumps({\"keys\": [key.jwk]}).encode()\nresult = verify(token, jwks, VerifyOptions(issuer=ISSUER, audience=AUDIENCE, expected_nonce=None))",
-      rebuild: "python3 tools/build-dp-binaries.py --out bins --rev " + c + "\npython3 tools/check-dp-reproducible.py rebuild-from dp-bundle/" + m + "/initrd.img --bins bins"
+      rebuild: "git clone " + TRANSPARENCY_REPO + " && cd occam-transparency\ngit checkout " + transparencyTag(measurement) + "\n"
+        + "python3 deployment/snp/dp-archive.py extract ../dp-bundle/" + m + "/initrd.img ../archive\n"
+        + "sha256sum ../archive/usr/bin/occam-api-gw ../archive/usr/bin/occam-verifier-svc ../archive/usr/bin/occam-policy-engine\n"
+        + "python3 tools/build-dp-binaries.py --repo . --rev HEAD --out ../rebuilt\nsha256sum ../rebuilt/occam-*\n"
+        + "# the three digests must be equal; MANIFEST.json's occam_commit must be " + c
     };
   }
   // ── The release log (2026-10-31), read from the bucket the discovery document names and verified here ──
@@ -1241,7 +1259,7 @@ result = verify(token, jwks, VerifyOptions(issuer=ISSUER, audience=AUDIENCE, exp
     referenceFromFragment: referenceFromFragment, bundleRecord: bundleRecord, judgeBundle: judgeBundle,
     bundleCommand: bundleCommand, BUNDLE_FILES: BUNDLE_FILES, DEFAULT_LANG: DEFAULT_LANG, FOLDER_NOTE: FOLDER_NOTE, linkable: linkable,
     referenceOf: referenceOf, downloads: downloads, humanSize: humanSize, releaseLog: releaseLog,
-    resultSigner: resultSigner, commands: commands,
+    resultSigner: resultSigner, commands: commands, TRANSPARENCY_REPO: TRANSPARENCY_REPO, transparencyTag: transparencyTag,
     RELEASE_LOG_ORIGIN: RELEASE_LOG_ORIGIN, canonicalJson: canonicalJson, releaseKeyOf: releaseKeyOf,
     verifyStatement: verifyStatement, verifyHead: verifyHead, leafHash: leafHash, mth: mth,
     releaseLogBase: releaseLogBase, fetchReleaseLog: fetchReleaseLog, readReleaseLog: readReleaseLog,
@@ -1519,7 +1537,8 @@ result = verify(token, jwks, VerifyOptions(issuer=ISSUER, audience=AUDIENCE, exp
     var dl = el("dl", "kv"), arch = b.files.filter(function (f) { return f.name === "initrd.img"; })[0];
     kv(dl, "commit", "commit", hash(b.commit));
     if (arch) kv(dl, "archive (initrd.img), SHA-256", "archive (initrd.img), SHA-256", hash(arch.sha256));
-    kv(dl, "outils", "tools", "tools/build-dp-binaries.py, tools/check-dp-reproducible.py rebuild-from");
+    kv(dl, "sources", "sources", T.TRANSPARENCY_REPO + ", tag " + T.transparencyTag(b.measurement));
+    kv(dl, "outils", "tools", "tools/build-dp-binaries.py, deployment/snp/dp-archive.py extract");
     box.appendChild(dl);
   }
   function renderCommands(ref, b) {

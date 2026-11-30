@@ -1,6 +1,23 @@
 {
- "decision_plane_measurement": "2eca555ce4eb4e47c8c07d4c8401fff87c72cee76f0d287a2e728d945dab434b909b7ca3e960650c3557dcde89529282",
- "dp_binaries": null,
+ "decision_plane_measurement": "8a3868272fc6a071ef4ab5a6f848492c849e198e258b111a947c4f983b0afd2c1d61867a2d9bacf9c0224680d03a1297",
+ "dp_binaries": {
+  "binaries": {
+   "occam-api-gw": {
+    "sha256": "5287a60a17f373e6c194c523a0586335e4b6af9d159a3b4d21ee255628acbefa",
+    "size": 26831360
+   },
+   "occam-policy-engine": {
+    "sha256": "0406fe37713a880108404de6a451fa4d496ab661dd792ecdb5a2431065faa81d",
+    "size": 17149568
+   },
+   "occam-verifier-svc": {
+    "sha256": "4fd49741dbbdd7b15223eb0e88bccb0d221594752028ea7a4afed931fc56fe53",
+    "size": 19136568
+   }
+  },
+  "command": "cargo build --release --locked -p occam-api-gw -p occam-verifier-svc -p occam-policy-engine --target-dir /target",
+  "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)"
+ },
  "files": {
   ".gitattributes": {
    "mode": "644",
@@ -39,8 +56,8 @@
   },
   "README.md": {
    "mode": "644",
-   "sha256": "a9b76a6d8bd657b1251e081df253603a01917d100c36cbd9bbef4f20ad7fd740",
-   "size": 7306
+   "sha256": "b840bcf340e100e5f9ec63c214e316f007917281e3686c70acb64fe6fe133180",
+   "size": 8767
   },
   "SECURITY.md": {
    "mode": "644",
@@ -54,8 +71,8 @@
   },
   "clients/occam-verify/Cargo.toml": {
    "mode": "644",
-   "sha256": "81c8ad631ed213ac4157340e8e791fc29d27e9330bbe4c2ba4ebc37713377d3e",
-   "size": 4796
+   "sha256": "956f01b90232817d15be12316b218450c72df17062bd364e5d72ea3f8e6c559c",
+   "size": 4690
   },
   "clients/occam-verify/src/lib.rs": {
    "mode": "644",
@@ -199,8 +216,8 @@
   },
   "control-plane/api-gw/src/rest/demo_page.rs": {
    "mode": "644",
-   "sha256": "e5de1eb7ffa9ea6ded625837ff8e902644982ce09fd54e38984cefc0301199f7",
-   "size": 45116
+   "sha256": "197b082419124b578e4e7210a7888f6735936dcccdd900ef51afeeb2a4b7e7bd",
+   "size": 45299
   },
   "control-plane/api-gw/src/rest/dp_bundle.rs": {
    "mode": "644",
@@ -349,8 +366,8 @@
   },
   "control-plane/api-gw/src/rest/transparency_page.rs": {
    "mode": "644",
-   "sha256": "42040131fbe21ff58170c985273f117fc07336b754f9a963f780f6695ef32d51",
-   "size": 36673
+   "sha256": "38bd116197dedb6851df0c9f90f5712bbbf0ff29d134e40b5b6cd58b48aaf8b2",
+   "size": 36912
   },
   "control-plane/api-gw/src/rest/well_known.rs": {
    "mode": "644",
@@ -369,13 +386,13 @@
   },
   "control-plane/api-gw/static/demo/index.html": {
    "mode": "644",
-   "sha256": "21df5ce0f78e06ef81847543fa6e6a2621fa08ad375cb7ad4793e3b22280f81f",
-   "size": 1059055
+   "sha256": "c7309eb81d658d1dba81e9fdcb9643d98af70c9d37bc74a7ae32e1e7fcca3cd9",
+   "size": 1059799
   },
   "control-plane/api-gw/static/transparency/index.html": {
    "mode": "644",
-   "sha256": "b40c610c1bf111bdf38b183c62c5a9634cb805f2aa514f98ac086b8a4b13c4fe",
-   "size": 242702
+   "sha256": "b5d72786b09e098ddaee8a1b1110ecd38c0d680359065294ab650e20f1e9c1e4",
+   "size": 244604
   },
   "control-plane/audit-svc/Cargo.toml": {
    "mode": "644",
@@ -1402,6 +1419,11 @@
    "sha256": "c4e388778b4958660d41c5b03e700431dad39fcc2eeac5bd512f1ec6e06f18d7",
    "size": 34299
   },
+  "deployment/snp/build-amdsev-ovmf.sh": {
+   "mode": "755",
+   "sha256": "bad51d559a0e730801b6478c4370e5016d5f81b88c9e36a3a1ca03c371c461a6",
+   "size": 39041
+  },
   "deployment/snp/dp-archive.py": {
    "mode": "644",
    "sha256": "8fa411f74d297b4d629b87fd483e9833a9ee659663405e4fd098ed616d142061",
@@ -1422,6 +1444,11 @@
    "sha256": "a249d986fc649a18aefb4950a60ee03762cf87e90082995e32a6a9d6f3c67210",
    "size": 12123
   },
+  "tools/ovmf-hash-table.py": {
+   "mode": "755",
+   "sha256": "67dee4d0b8c83b5fb564e18b7f1dc1a7a70f812a4b03923231ba240985f4f36b",
+   "size": 7089
+  },
   "tools/verify-deb-reproducible.sh": {
    "mode": "755",
    "sha256": "d922dfd9caf7da948712c8f5328d21401c56c995ec69504664eaf18514803679",
@@ -1430,9 +1457,9 @@
  },
  "format": "occam-transparency/v1",
  "names_in_sources_accepted": false,
- "occam_commit": "46c32ad4da3dc08c1afadd265585dcea3182cf7f",
- "occam_tree": "aa87ba4506a3fc1f767746ca230fd9afa9129c06",
- "source_date_epoch": 1796036687,
+ "occam_commit": "a8f036ef293f5f10bdab1f7911cc27c9e02f2d8b",
+ "occam_tree": "fd72971891db3ee5e7dce0db5e2d1a58122bd4b1",
+ "source_date_epoch": 1796058296,
  "source_paths": [
   "Cargo.toml",
   "Cargo.lock",
@@ -1463,6 +1490,6 @@
   "control-plane/api-gw/static",
   "data-plane/occam-agent/pkg"
  ],
- "tag": "dp-2eca555ce4eb",
+ "tag": "dp-8a3868272fc6",
  "toolchain": "1.100.0"
 }

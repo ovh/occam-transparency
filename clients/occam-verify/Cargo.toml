@@ -17,11 +17,10 @@ license.workspace = true
 # what is inside the crate directory, so `../../LICENSE` would not travel with
 # the .crate and the archive would carry a licence name with no licence text.
 #
-# `repository` names oCCAM's one public repository (the SDK and the customer
-# documentation). This crate's source is not in it: it lives in the service's
-# internal repository (since 2026-11-29). Publishing the crate first needs its
-# source somewhere public, and this field then names that place.
-repository = "https://github.com/ovh/occam-sdk"
+# `repository` names the public repository that holds this crate's source:
+# occam-transparency, the sources of each deployed decision plane (one tag per
+# version), since 2026-11-30.
+repository = "https://github.com/ovh/occam-transparency"
 documentation = "https://docs.rs/occam-verify"
 readme = "README.md"
 keywords = ["attestation", "tee", "sev-snp", "eat", "jwt"]
