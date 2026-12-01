@@ -328,6 +328,7 @@ async fn signed_evaluate(
             pass: false,
             fail_reason: Some(reason),
             policy: None,
+            posture_compliance: None,
         })
     };
 
@@ -339,6 +340,7 @@ async fn signed_evaluate(
                 pass: false,
                 fail_reason: None,
                 policy: None,
+                posture_compliance: None,
             }));
         }
         // OKMS (2026-10-05) or the database (2026-10-06) did not answer: a
@@ -412,6 +414,7 @@ async fn signed_evaluate(
         pass: outcome.pass,
         fail_reason: outcome.fail_reason,
         policy: Some(claim),
+        posture_compliance: outcome.posture_compliance,
     }))
 }
 
@@ -1270,6 +1273,24 @@ mod tests {
         let request = PolicyEvaluationRequest { tcb_posture: Some(posture.clone()), ..composite_request(1, "GB110") };
         assert_eq!(result_of(&request).tcb_posture, Some(posture));
         assert_eq!(result_of(&composite_request(1, "GB110")).tcb_posture, None);
+    }
+
+    /// TCB-POSTURE P8b: the signed route answers the outcome of a report-only
+    /// posture requirement the evaluation computed, and the legacy route
+    /// answers the evaluation itself (`Json(outcome)`). Read in the source:
+    /// the signed route needs a database.
+    ///
+    /// To watch it fail: answer `posture_compliance: None` in the signed
+    /// route's last `SignedPolicyOutcome`.
+    #[test]
+    fn tcb_posture_p8b_the_signed_route_answers_the_report_outcome() {
+        let source = include_str!("main.rs").replace("\r\n", "\n");
+        let route = &source[source.find("\nasync fn signed_evaluate(").expect("the route")..];
+        let route = &route[..route.find("\n}\n").expect("its end")];
+        assert!(route.contains("        policy: Some(claim),\n        posture_compliance: outcome.posture_compliance,\n"));
+        let legacy = &source[source.find("\nasync fn evaluate_policy(").expect("the route")..];
+        let legacy = &legacy[..legacy.find("\n}\n").expect("its end")];
+        assert!(legacy.contains("Ok(Json(outcome))"));
     }
 
     /// B300-13b: a GPU part api-gw cannot have written is a 400 before

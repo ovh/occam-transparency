@@ -161,10 +161,11 @@ pub struct PolicyResponse {
     /// the text on `GET /policies/{id}` when the policy has one (lot K8S-5b).
     pub k8s_allowlist: Option<String>,
     /// What the policy requires of a result's TCB posture (TCB-POSTURE P8):
-    /// `none`, `current` or `advisories`.
+    /// `none`, `current`, `advisories`, or `report` (P8b: judged as
+    /// `current` or as the advisories named, recorded, never refusing).
     pub tcb_posture_required: String,
     /// The advisories each required `met`, sorted; `[]` unless
-    /// `tcb_posture_required` is `advisories`.
+    /// `tcb_posture_required` is `advisories`, or `report` naming some.
     pub tcb_posture_advisories: Vec<String>,
 }
 
@@ -312,15 +313,18 @@ pub struct CreatePolicyRequest {
     pub k8s_allowlist: Option<String>,
     /// What the policy requires of a result's TCB posture (TCB-POSTURE P8, a
     /// contract change): `none`, `current` (refuse a posture `behind` or
-    /// `unknown`, and a result without one) or `advisories` (refuse unless
-    /// each of `tcb_posture_advisories` is listed `met`). Absent on `POST`
+    /// `unknown`, and a result without one), `advisories` (refuse unless
+    /// each of `tcb_posture_advisories` is listed `met`) or `report` (P8b:
+    /// judged as `current`, or as the advisories when it names some, the
+    /// outcome recorded on the attestation record and never a refusal). Absent on `POST`
     /// means `none`; absent on `PUT` keeps the stored requirement. Read by
     /// `occam_shared::tcb_posture_requirement::TcbPostureRequirement::from_columns`,
     /// a 400 otherwise.
     #[serde(default)]
     pub tcb_posture_required: Option<String>,
     /// The advisories `tcb_posture_required: "advisories"` names, 1 to 32
-    /// ids of letters, digits, `.`, `_` and `-`; empty or absent otherwise.
+    /// ids of letters, digits, `.`, `_` and `-`; 0 to 32 under `report`;
+    /// empty or absent otherwise.
     /// Refused without `tcb_posture_required`.
     #[serde(default)]
     pub tcb_posture_advisories: Option<Vec<String>>,
@@ -2782,6 +2786,39 @@ mod tcb_posture_p8_tests {
     }
 }
 
+/// TCB-POSTURE P8b: `report` with or without advisories, read by the one
+/// reading.
+#[cfg(test)]
+mod tcb_posture_p8b_tests {
+    use super::*;
+    use occam_shared::tcb_posture_requirement::TcbPostureRequirement;
+
+    /// A body names `report` alone or with advisories (sorted); an id the
+    /// one reading refuses is a 400's reason, as under `advisories`.
+    ///
+    /// To watch it fail: drop the `MODE_REPORT` arm of `from_columns`.
+    #[test]
+    fn tcb_posture_p8b_a_body_writes_report() {
+        let body = |json: serde_json::Value| -> CreatePolicyRequest { serde_json::from_value(json).expect("a body") };
+        assert_eq!(
+            body(serde_json::json!({"name": "p", "tcb_posture_required": "report"})).posture_on_write(true),
+            Ok(Some(TcbPostureRequirement::Report(Vec::new())))
+        );
+        assert_eq!(
+            body(serde_json::json!({"name": "p", "tcb_posture_required": "report", "tcb_posture_advisories": ["B-2", "A-1"]}))
+                .posture_on_write(false),
+            Ok(Some(TcbPostureRequirement::Report(vec!["A-1".to_owned(), "B-2".to_owned()])))
+        );
+        for bad in [
+            serde_json::json!({"name": "p", "tcb_posture_required": "report", "tcb_posture_advisories": ["A 1"]}),
+            serde_json::json!({"name": "p", "tcb_posture_required": "report", "tcb_posture_advisories": ["A-1", "A-1"]}),
+            serde_json::json!({"name": "p", "tcb_posture_required": "Report"}),
+        ] {
+            assert!(body(bad.clone()).posture_on_write(true).is_err(), "{bad} admitted");
+        }
+    }
+}
+
 /// `tcb_policy` is refused at write with its reason (audit of 2026-10-03).
 #[cfg(test)]
 mod tcb_policy_tests {
@@ -3140,6 +3177,140 @@ mod pg_integration {
                 .expect("the allowlist checks"),
             tcb_posture: body.posture_on_write(stored.is_none()).expect("the posture requirement checks"),
         }
+    }
+
+    /// TCB-POSTURE P8b: `report` is stored with or without advisories; a
+    /// database converged under P8 (both CHECKs without `report`) is
+    /// converged again by replaying the schema, which then admits it and
+    /// still refuses advisories under `current`, and a second replay changes
+    /// nothing; `attestation_records.posture_compliance` holds an object and
+    /// refuses anything else.
+    ///
+    /// To watch it fail: drop the P8b block of the schema's converge, or
+    /// its `'report'` in either CHECK.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database: set OCCAM_TEST_DATABASE_URL"]
+    async fn pg_integration_tcb_posture_p8b_report_is_stored_converged_and_recorded() {
+        let (pool, schema) = fixture().await;
+        let tenant = a_tenant(&pool).await;
+        // The P8b part of the schema's convergence block, as a live database
+        // replays it: the fixture applies tables, indexes and added columns
+        // only (`schema_fixture::ddl`), never a `DO` block.
+        let replay = |pool: sqlx::PgPool| async move {
+            let start = SCHEMA
+                .find("    -- TCB-POSTURE P8b (2026-12-01): `report` admitted by both CHECKs.")
+                .expect("the P8b convergence");
+            let end = start + SCHEMA[start..].find("    -- Only the default moves.").expect("its end");
+            let block = format!("DO $$ BEGIN\n{}END $$", &SCHEMA[start..end]);
+            sqlx::query(sqlx::AssertSqlSafe(block)).execute(&pool).await.expect("the P8b convergence runs");
+        };
+        // A database as P8 left it: both CHECKs without `report`.
+        for stmt in [
+            "ALTER TABLE policies DROP CONSTRAINT policies_tcb_posture_required_mode",
+            "ALTER TABLE policies ADD CONSTRAINT policies_tcb_posture_required_mode \
+             CHECK (tcb_posture_required IN ('none', 'current', 'advisories'))",
+            "ALTER TABLE policies DROP CONSTRAINT policies_tcb_posture_check",
+            "ALTER TABLE policies ADD CONSTRAINT policies_tcb_posture_check \
+             CHECK ((tcb_posture_required = 'advisories') = (cardinality(tcb_posture_advisories) > 0))",
+        ] {
+            sqlx::query(stmt).execute(&pool).await.expect("the P8 form");
+        }
+        let post = serde_json::json!({
+            "name": "reported", "tee_types": ["SEV_SNP"], "tcb_posture_required": "report",
+        });
+        let insert = |pool: sqlx::PgPool, id: Uuid, body: serde_json::Value| async move {
+            let body: CreatePolicyRequest = serde_json::from_value(body).expect("a body");
+            insert_policy_row(&pool, NewPolicyRow {
+                id,
+                tenant_id: tenant,
+                body: &body,
+                columns: &columns(&body, None),
+                created_by: "test",
+                now: Utc::now(),
+            })
+            .await
+        };
+        let id = Uuid::new_v4();
+        let Err(refused) = insert(pool.clone(), id, post.clone()).await else {
+            panic!("the P8 CHECK admitted report");
+        };
+        assert!(refused.to_string().contains("policies_tcb_posture_required_mode"), "{refused}");
+
+        replay(pool.clone()).await;
+        let defs: Vec<(String,)> = sqlx::query_as(
+            "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'policies'::regclass \
+             AND conname IN ('policies_tcb_posture_required_mode', 'policies_tcb_posture_check') ORDER BY conname",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("the CHECKs read");
+        assert_eq!(defs.len(), 2);
+        assert!(defs.iter().all(|(d,)| d.contains("'report'")), "{defs:?}");
+        replay(pool.clone()).await;
+        let again: Vec<(String,)> = sqlx::query_as(
+            "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'policies'::regclass \
+             AND conname IN ('policies_tcb_posture_required_mode', 'policies_tcb_posture_check') ORDER BY conname",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("the CHECKs read");
+        assert_eq!(again, defs, "a second replay changed a CHECK");
+
+        insert(pool.clone(), id, post).await.expect("report stored");
+        let read = sqlx::query_as::<_, (String, Vec<String>)>(
+            "SELECT tcb_posture_required, tcb_posture_advisories FROM policies WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .expect("the columns read");
+        assert_eq!(read, ("report".to_owned(), Vec::new()));
+        let named = serde_json::json!({
+            "name": "reported-named", "tee_types": ["SEV_SNP"], "tcb_posture_required": "report",
+            "tcb_posture_advisories": ["AMD-SB-3059"],
+        });
+        insert(pool.clone(), Uuid::new_v4(), named).await.expect("report with advisories stored");
+        let refused = sqlx::query(
+            "UPDATE policies SET tcb_posture_required = 'current', tcb_posture_advisories = ARRAY['X'] WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .expect_err("advisories under current admitted");
+        assert!(refused.to_string().contains("policies_tcb_posture_check"), "{refused}");
+
+        p8b_record_column(&pool, tenant).await;
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE"))).execute(&pool).await.expect("drops the schema");
+    }
+
+    /// TCB-POSTURE P8b: `attestation_records.posture_compliance` holds an
+    /// object and refuses anything else.
+    async fn p8b_record_column(pool: &sqlx::PgPool, tenant: Uuid) {
+        let pool = pool.clone();
+        let enclave = Uuid::new_v4();
+        sqlx::query("INSERT INTO enclaves (id, tenant_id, node_id, region, tee_type) VALUES ($1, $2, 'n', 'eu-west-gra', 'SEV_SNP')")
+            .bind(enclave)
+            .bind(tenant)
+            .execute(&pool)
+            .await
+            .expect("an enclave");
+        let record = |pool: sqlx::PgPool, value: serde_json::Value| async move {
+            sqlx::query(
+                "INSERT INTO attestation_records (id, enclave_id, tenant_id, result, tcb_status, tee_type, \
+                 posture_compliance) VALUES ($1, $2, $3, 'pass', 'NotPublished', 'SEV_SNP', $4)",
+            )
+            .bind(Uuid::new_v4())
+            .bind(enclave)
+            .bind(tenant)
+            .bind(value)
+            .execute(&pool)
+            .await
+        };
+        record(pool.clone(), serde_json::json!({"mode": "report", "met": false, "reason": "x", "baseline_revision": 2}))
+            .await
+            .expect("an outcome stored");
+        let refused = record(pool.clone(), serde_json::json!("not met")).await.expect_err("a string stored");
+        assert!(refused.to_string().contains("attestation_records_posture_compliance_object"), "{refused}");
     }
 
     /// TCB-POSTURE P8: a `POST` stores the requirement given (`none` when

@@ -992,6 +992,7 @@ async fn attest_handler(
                         pass: outcome.pass,
                         policy_id,
                         fail_reason: outcome.fail_reason,
+                        posture_compliance: outcome.posture_compliance,
                     },
                 ));
                 signed_policy = outcome.policy;
@@ -1251,6 +1252,11 @@ async fn attest_handler(
         }
     }
     let tcb_posture_json = tcb_posture.as_ref().and_then(|p| serde_json::to_value(p).ok());
+    // TCB-POSTURE P8b: the outcome of the deciding policy's report-only
+    // posture requirement, as policy-engine judged it, kept on the record
+    // (never in the token, whose payload is frozen) and logged below.
+    let posture_compliance = recorded_compliance(policy.as_ref());
+    let posture_compliance_json = posture_compliance.as_ref().and_then(|c| serde_json::to_value(c).ok());
 
     // Appended as $15 rather than inserted in the middle: sqlx binds are
     // positional, and a column placed mid-statement silently shifts every
@@ -1266,8 +1272,8 @@ async fn attest_handler(
         "INSERT INTO attestation_records \
          (id, enclave_id, tenant_id, result, tcb_status, fail_reason, \
           quote_size, tee_type, attested_at, jwt, jwt_jti, jwt_expires_at, \
-          policy_id, policy_result, latency_ms, platform_id, tcb_posture) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)",
+          policy_id, policy_result, latency_ms, platform_id, tcb_posture, posture_compliance) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)",
     )
     .bind(attestation_id)
     .bind(req.enclave_id)
@@ -1286,6 +1292,9 @@ async fn attest_handler(
     .bind(latency_ms)
     .bind(&platform_id)
     .bind(tcb_posture_json)
+    // TCB-POSTURE P8b, appended last for the same reason: NULL unless the
+    // deciding policy reports its posture requirement.
+    .bind(posture_compliance_json)
     .execute(&mut *tx)
     .await;
 
@@ -1351,6 +1360,20 @@ async fn attest_handler(
         tcb_status = %tcb_status_str,
         "Attestation recorded"
     );
+    // TCB-POSTURE P8b: one WARN line per recorded attestation whose
+    // report-only posture requirement was not met; nothing when it was met,
+    // to keep the logs quiet (the record says it either way).
+    if let Some(line) = compliance_log_line(posture_compliance.as_ref()) {
+        tracing::warn!(
+            attestation_id = %attestation_id,
+            enclave_id = %req.enclave_id,
+            %tenant_id,
+            policy_id = ?record_policy_id,
+            baseline_revision = ?posture_compliance.as_ref().and_then(|c| c.baseline_revision),
+            reason = %line,
+            "attest: TCB posture requirement not met (report only, not refused)"
+        );
+    }
 
     // Recorded like any verdict above; answered 403 `OCCAM_ERR_017` instead
     // when the deciding policy is retired, so the agent can stop (A-017).
@@ -1368,6 +1391,30 @@ async fn attest_handler(
             }),
         ),
     )
+}
+
+/// The outcome of the deciding policy's report-only TCB posture requirement
+/// (TCB-POSTURE P8b): policy-engine's `posture_compliance`, as it answered,
+/// for `attestation_records.posture_compliance`. `None` without a deciding
+/// policy (a refusal before the policy, a type refused) and under any other
+/// requirement. Only a `report` outcome is kept: an engine answering
+/// another mode is not one this build reads.
+fn recorded_compliance(
+    policy: Option<&(Uuid, PolicyResult)>,
+) -> Option<occam_shared::tcb_posture_requirement::PostureCompliance> {
+    policy
+        .and_then(|(_, outcome)| outcome.posture_compliance.clone())
+        .filter(|c| c.mode == occam_shared::tcb_posture_requirement::MODE_REPORT)
+}
+
+/// The reason the WARN line of a report-only requirement not met carries
+/// (TCB-POSTURE P8b), `None` when there is no line to write: no outcome, or
+/// an outcome met.
+fn compliance_log_line(
+    compliance: Option<&occam_shared::tcb_posture_requirement::PostureCompliance>,
+) -> Option<String> {
+    let c = compliance.filter(|c| !c.met)?;
+    Some(c.reason.clone().unwrap_or_else(|| "(none given)".to_owned()))
 }
 
 /// Whether verifier-svc could not verify because NVIDIA's NRAS could not
@@ -1504,6 +1551,7 @@ fn decided_before_the_verifier(tee: TeeType) -> Option<(Uuid, PolicyResult)> {
             pass: false,
             policy_id: Uuid::nil(),
             fail_reason: Some(refusal_of_type),
+            posture_compliance: None,
         },
     ))
 }
@@ -1670,6 +1718,13 @@ const XWING_KEY_NOT_REGISTERED: &str =
 /// `no-policy`: a signed statement that the workload was checked, against
 /// nothing. The refusal carries the nil policy id, which the record writes as
 /// NULL, exactly like a signed set that selected no policy.
+#[allow(
+    clippy::result_large_err,
+    reason = "the Err is the verdict to record, built once per attestation and moved \
+              into `policy`; PolicyResult grew past the lint's 128 bytes with \
+              TCB-POSTURE P8b's posture_compliance, and boxing it would only add an \
+              allocation to the refusal path"
+)]
 fn unsigned_decision(bound: Option<Uuid>) -> Result<Uuid, (Uuid, PolicyResult)> {
     bound.ok_or_else(|| {
         (
@@ -1678,6 +1733,7 @@ fn unsigned_decision(bound: Option<Uuid>) -> Result<Uuid, (Uuid, PolicyResult)> 
                 pass: false,
                 policy_id: Uuid::nil(),
                 fail_reason: Some(NO_POLICY_REASON.to_owned()),
+                posture_compliance: None,
             },
         )
     })
@@ -2438,8 +2494,9 @@ mod tests {
         let around = &handler[change.saturating_sub(400)..change];
         assert!(around.contains("tenant_id: occam_shared::types::SYSTEM_TENANT_ID,"), "{around}");
         assert!(around.contains("posture_changed(previous.as_deref(), posture.verdict)"), "{around}");
-        assert!(handler.contains("latency_ms, platform_id, tcb_posture) \\"));
-        assert!(handler.contains("$14, $15, $16, $17)"));
+        // TCB-POSTURE P8b appended `posture_compliance` after them ($18).
+        assert!(handler.contains("latency_ms, platform_id, tcb_posture, posture_compliance) \\"));
+        assert!(handler.contains("$14, $15, $16, $17, $18)"));
         let binds = &handler[insert..];
         let latency = binds.find(".bind(latency_ms)").expect("latency");
         let pid = binds.find(".bind(&platform_id)").expect("the platform id bound");
@@ -2573,6 +2630,47 @@ mod tests {
         );
         answer["tcb_posture"] = serde_json::json!({ "verdict": "fine" });
         assert!(evaluation_request(&answer).expect("a request").tcb_posture.is_none());
+    }
+
+    /// TCB-POSTURE P8b: the record keeps the deciding policy's report
+    /// outcome as policy-engine answered it, and nothing without one; the
+    /// WARN line is written for a requirement not met only.
+    ///
+    /// To watch it fail: make `recorded_compliance` answer `None`, or
+    /// `compliance_log_line` answer for a met outcome.
+    #[test]
+    fn tcb_posture_p8b_the_record_keeps_the_report_outcome_and_warns_when_not_met() {
+        use occam_shared::tcb_posture_requirement::PostureCompliance;
+        let outcome = |met: bool| PostureCompliance {
+            mode: "report".to_owned(),
+            met,
+            reason: (!met).then(|| "TCB posture requirement not met: advisory AMD-SB-3059 is behind".to_owned()),
+            baseline_revision: Some(2),
+        };
+        let decided = |c: Option<PostureCompliance>| {
+            let id = Uuid::from_u128(7);
+            (id, PolicyResult { pass: true, policy_id: id, fail_reason: None, posture_compliance: c })
+        };
+        assert_eq!(recorded_compliance(None), None);
+        assert_eq!(recorded_compliance(Some(&decided(None))), None);
+        assert_eq!(recorded_compliance(Some(&decided(Some(outcome(false))))), Some(outcome(false)));
+        let mut other = outcome(false);
+        other.mode = "current".to_owned();
+        assert_eq!(recorded_compliance(Some(&decided(Some(other)))), None, "only a report outcome is kept");
+        assert_eq!(compliance_log_line(None), None);
+        assert_eq!(compliance_log_line(Some(&outcome(true))), None, "a met outcome writes no line");
+        let line = compliance_log_line(Some(&outcome(false))).expect("a line");
+        assert!(line.contains("AMD-SB-3059"), "{line}");
+        // The record's column is bound last, $18, after the posture.
+        let source = include_str!("attest.rs").replace("\r\n", "\n");
+        assert!(source.contains(
+            "latency_ms, platform_id, tcb_posture, posture_compliance) \\\n         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)"
+        ));
+        assert!(source.contains("    .bind(tcb_posture_json)\n    // TCB-POSTURE P8b, appended last"));
+        // The signed path keeps the outcome the signed route answered.
+        assert!(source.contains(
+            "fail_reason: outcome.fail_reason,\n                        posture_compliance: outcome.posture_compliance,"
+        ));
     }
 
     /// B300-13b: only an appraisal `composite_part` held is judged; a refused
@@ -3032,7 +3130,7 @@ mod retired_policy_tests {
     /// A verdict of policy `17`.
     fn verdict(pass: bool, fail_reason: Option<String>) -> (Uuid, PolicyResult) {
         let policy_id = Uuid::from_u128(17);
-        (policy_id, PolicyResult { pass, policy_id, fail_reason })
+        (policy_id, PolicyResult { pass, policy_id, fail_reason, posture_compliance: None })
     }
 
     /// The answer a recorded refusal got until 2026-10-05, as the handler
@@ -3067,7 +3165,7 @@ mod retired_policy_tests {
         let selection = occam_shared::policy_set::SelectError::Retired(vec!["prod".to_owned()]).to_string();
         let signed = (
             Uuid::nil(),
-            PolicyResult { pass: false, policy_id: Uuid::nil(), fail_reason: Some(selection.clone()) },
+            PolicyResult { pass: false, policy_id: Uuid::nil(), fail_reason: Some(selection.clone()), posture_compliance: None },
         );
         assert_eq!(retired_refusal(Some(&signed)), Some(selection.as_str()));
 
@@ -3122,7 +3220,7 @@ mod refusal_code_tests {
     /// A verdict of policy `17`.
     fn verdict(pass: bool, fail_reason: Option<&str>) -> (Uuid, PolicyResult) {
         let policy_id = Uuid::from_u128(17);
-        (policy_id, PolicyResult { pass, policy_id, fail_reason: fail_reason.map(str::to_owned) })
+        (policy_id, PolicyResult { pass, policy_id, fail_reason: fail_reason.map(str::to_owned), posture_compliance: None })
     }
 
     /// The verifier's answer to a quote it refused, as `answer_failed` writes it.
@@ -3411,7 +3509,7 @@ mod refused_tee_type_tests {
             gpu,
             policy: Some((
                 Uuid::from_u128(0x11),
-                PolicyResult { pass: true, policy_id: Uuid::from_u128(0x11), fail_reason: None },
+                PolicyResult { pass: true, policy_id: Uuid::from_u128(0x11), fail_reason: None, posture_compliance: None },
             )),
             signed_policy: None,
             encryption_key: None,
@@ -3964,7 +4062,7 @@ mod composite_bytes_tests {
             gpu: composite_part(TeeType::SevSnpWithNvidiaGpu, &answer, Some(&[0, 7])),
             policy: Some((
                 Uuid::from_u128(0x11),
-                PolicyResult { pass: true, policy_id: Uuid::from_u128(0x11), fail_reason: None },
+                PolicyResult { pass: true, policy_id: Uuid::from_u128(0x11), fail_reason: None, posture_compliance: None },
             )),
             signed_policy: Some(SignedPolicyClaim {
                 id: Uuid::from_u128(0x11),

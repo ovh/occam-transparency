@@ -49,6 +49,21 @@ const NEWEST_SQL: &str = "SELECT enclave_id, tenant_id, platform_id, tee_type, t
         ORDER BY ar.enclave_id, ar.attested_at DESC) newest \
      ORDER BY platform_id, attested_at DESC LIMIT $2";
 
+/// Enclaves enrolled or verified whose newest passing record carries the
+/// outcome of a report-only posture requirement (TCB-POSTURE P8b), by that
+/// outcome: `compliant` (met) or `non_compliant` (not met, recorded and not
+/// refused). An enclave whose newest pass carries none (no such policy, or a
+/// record of before) is not counted. The newest PASS, as
+/// `ENCLAVES_BY_POSTURE_SQL` reads it: a report outcome never refuses, so the
+/// record that carries it is a pass.
+pub const REPORT_COMPLIANCE_SQL: &str = "SELECT CASE WHEN (c.compliance->>'met') = 'true' \
+            THEN 'compliant' ELSE 'non_compliant' END, count(*) \
+     FROM enclaves e \
+     JOIN LATERAL (SELECT ar.posture_compliance AS compliance FROM attestation_records ar \
+                    WHERE ar.enclave_id = e.id AND ar.result = 'pass' \
+                    ORDER BY ar.attested_at DESC LIMIT 1) c ON TRUE \
+     WHERE e.status IN ('enrolled', 'verified') AND c.compliance IS NOT NULL GROUP BY 1";
+
 /// One enclave's newest record on a platform.
 #[derive(Debug, sqlx::FromRow)]
 struct NewestRow {
@@ -129,6 +144,11 @@ pub struct TcbPostureView {
     /// record (`current`, `behind`, `unknown`, `not_assessed`): the gauge
     /// `occam_enclaves_by_posture`'s statement.
     pub counts: BTreeMap<String, i64>,
+    /// Enclaves enrolled or verified under a report-only posture requirement,
+    /// by the outcome of their newest passing record (`compliant`,
+    /// `non_compliant`; TCB-POSTURE P8b): [`REPORT_COMPLIANCE_SQL`]. Both
+    /// keys always present.
+    pub report_compliance: BTreeMap<String, i64>,
 }
 
 /// The routes, under `/api/v1`.
@@ -232,6 +252,10 @@ async fn view(State(state): State<AppState>, identity: axum::Extension<AuthIdent
         Ok(c) => c,
         Err(e) => return crate::rest::read_unavailable("TCB posture counts", &e),
     };
+    let compliance: Vec<(String, i64)> = match sqlx::query_as(REPORT_COMPLIANCE_SQL).fetch_all(&state.db).await {
+        Ok(c) => c,
+        Err(e) => return crate::rest::read_unavailable("TCB posture report outcomes", &e),
+    };
     let view = TcbPostureView {
         baseline: crate::rest::well_known::tcb_baseline_document(),
         snp_tcb_floor: crate::rest::well_known::snp_tcb_floor_of(std::env::var("OCCAM_SNP_MIN_TCB").ok().as_deref()),
@@ -239,6 +263,7 @@ async fn view(State(state): State<AppState>, identity: axum::Extension<AuthIdent
         truncated,
         platforms: platforms_of(rows),
         counts: counts_of(counts),
+        report_compliance: report_compliance_of(compliance),
     };
     (StatusCode::OK, Json(view)).into_response()
 }
@@ -253,10 +278,30 @@ fn counts_of(read: Vec<(String, i64)>) -> BTreeMap<String, i64> {
     out
 }
 
+/// The two report outcomes, both present (0 when none).
+fn report_compliance_of(read: Vec<(String, i64)>) -> BTreeMap<String, i64> {
+    let mut out: BTreeMap<String, i64> =
+        ["compliant", "non_compliant"].into_iter().map(|k| (k.to_owned(), 0)).collect();
+    for (outcome, n) in read {
+        out.insert(outcome, n);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::middleware::auth::ActorKind;
+
+    /// TCB-POSTURE P8b: both report outcomes are counted, 0 when the
+    /// database has none.
+    #[test]
+    fn tcb_posture_p8b_the_report_counts_name_both_outcomes() {
+        let got = report_compliance_of(vec![("non_compliant".to_owned(), 2)]);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got["non_compliant"], 2);
+        assert_eq!(got["compliant"], 0);
+    }
 
     fn posture(verdict: &str, generation: Option<&str>, behind: &[&str]) -> serde_json::Value {
         let advisories: Vec<serde_json::Value> = behind
@@ -546,6 +591,85 @@ mod pg_integration {
         ];
         if platforms != want {
             return Err(format!("platform counts: {platforms:?}"));
+        }
+        Ok(())
+    }
+
+    /// TCB-POSTURE P8b: the cockpit's count reads each live enclave's newest
+    /// PASS and counts it by its report outcome; an enclave whose newest pass
+    /// carries none, a revoked one and an older outcome do not count.
+    ///
+    /// To watch it fail: drop `AND ar.result = 'pass'` from
+    /// `REPORT_COMPLIANCE_SQL`.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database: set OCCAM_TEST_DATABASE_URL"]
+    async fn pg_integration_tcb_posture_p8b_the_report_counts_read_the_newest_pass() {
+        let url = std::env::var("OCCAM_TEST_DATABASE_URL")
+            .expect("OCCAM_TEST_DATABASE_URL: this test was asked for and has no database");
+        let pool = PgPoolOptions::new().max_connections(1).connect(&url).await.expect("connects");
+        let mut conn = pool.acquire().await.expect("a connection");
+        let scratch = format!("occam_tcbp8b_it_{}", Uuid::new_v4().simple());
+        run(&mut conn, &format!("CREATE SCHEMA {scratch}")).await;
+        run(&mut conn, &format!("SET search_path TO {scratch}")).await;
+        let outcome = report_counts(&mut conn).await;
+        run(&mut conn, "RESET search_path").await;
+        run(&mut conn, &format!("DROP SCHEMA {scratch} CASCADE")).await;
+        outcome.expect("the report counts read the newest pass");
+    }
+
+    async fn report_counts(conn: &mut sqlx::PgConnection) -> Result<(), String> {
+        run(conn, "CREATE TABLE enclaves (id UUID PRIMARY KEY, status TEXT NOT NULL)").await;
+        run(
+            conn,
+            "CREATE TABLE attestation_records (id UUID PRIMARY KEY, enclave_id UUID NOT NULL, \
+             result TEXT NOT NULL, attested_at TIMESTAMPTZ NOT NULL, posture_compliance JSONB)",
+        )
+        .await;
+        let not_met = serde_json::json!({"mode": "report", "met": false, "reason": "x", "baseline_revision": 2});
+        let met = serde_json::json!({"mode": "report", "met": true, "reason": null, "baseline_revision": 2});
+        let [e1, e2, e3, e4, e5] = [1, 2, 3, 4, 5].map(Uuid::from_u128);
+        for (e, status) in [(e1, "verified"), (e2, "verified"), (e3, "enrolled"), (e4, "revoked"), (e5, "verified")] {
+            sqlx::query("INSERT INTO enclaves (id, status) VALUES ($1, $2)")
+                .bind(e)
+                .bind(status)
+                .execute(&mut *conn)
+                .await
+                .map_err(|e| format!("enclave: {e}"))?;
+        }
+        // (enclave, result, seconds ago, outcome): e1 met before, not met
+        // now; e2 not met then a later refusal (its newest pass still
+        // counts); e3 met; e4 revoked; e5 not met before, none now.
+        let rows = [
+            (e1, "pass", 120, Some(met.clone())),
+            (e1, "pass", 10, Some(not_met.clone())),
+            (e2, "pass", 60, Some(not_met.clone())),
+            (e2, "fail", 5, Some(met.clone())),
+            (e3, "pass", 30, Some(met)),
+            (e4, "pass", 30, Some(not_met.clone())),
+            (e5, "pass", 90, Some(not_met)),
+            (e5, "pass", 20, None),
+        ];
+        for (e, result, ago, c) in rows {
+            sqlx::query(
+                "INSERT INTO attestation_records (id, enclave_id, result, attested_at, posture_compliance) \
+                 VALUES ($1, $2, $3, NOW() - make_interval(secs => $4), $5)",
+            )
+            .bind(Uuid::new_v4())
+            .bind(e)
+            .bind(result)
+            .bind(f64::from(ago))
+            .bind(c)
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| format!("record: {e}"))?;
+        }
+        let mut got: Vec<(String, i64)> = sqlx::query_as(REPORT_COMPLIANCE_SQL)
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(|e| format!("report counts: {e}"))?;
+        got.sort();
+        if got != vec![("compliant".to_owned(), 1), ("non_compliant".to_owned(), 2)] {
+            return Err(format!("report counts: {got:?}"));
         }
         Ok(())
     }

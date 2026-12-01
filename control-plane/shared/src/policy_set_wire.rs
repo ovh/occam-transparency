@@ -93,7 +93,7 @@ pub struct PolicyWire {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TcbPostureWire {
-    /// `current` or `advisories` (`none` is the key absent).
+    /// `current`, `advisories` or `report` (P8b; `none` is the key absent).
     pub mode: String,
     /// The advisories named, empty unless `advisories`.
     pub advisories: Vec<String>,
@@ -377,6 +377,29 @@ mod tests {
             serde_json::from_value::<SignedSetWire>(v)
         };
         assert!(unknown.expect_err("an unknown key").to_string().contains("unknown field"));
+    }
+
+    /// TCB-POSTURE P8b: a `report` requirement travels as `{mode: "report",
+    /// advisories}`, with or without advisories, and reads back as the
+    /// policy signed it.
+    ///
+    /// To watch it fail: drop the `MODE_REPORT` arm of `from_columns`.
+    #[test]
+    fn tcb_posture_p8b_a_report_requirement_travels() {
+        let mut bare = policy("prod", 0xAB);
+        bare.tcb_posture = TcbPostureRequirement::Report(Vec::new());
+        let mut named = policy("canary", 0xCD);
+        named.tcb_posture = TcbPostureRequirement::Report(vec!["AMD-SB-3059".to_owned()]);
+        let policies = vec![bare, named];
+        let wire = SignedSetWire::of(TENANT, 3, &[4; 65], &[1; 64], &policies);
+        let value = serde_json::to_value(&wire).expect("serialises");
+        assert_eq!(value["policies"][0]["tcb_posture"], serde_json::json!({"mode": "report", "advisories": []}));
+        assert_eq!(
+            value["policies"][1]["tcb_posture"],
+            serde_json::json!({"mode": "report", "advisories": ["AMD-SB-3059"]})
+        );
+        let read: SignedSetWire = serde_json::from_value(value).expect("reads");
+        assert_eq!(read.into_parts().expect("decodes").policies, policies);
     }
 
     /// K8S-5b: what api-gw writes is what the agent reads back, every field of

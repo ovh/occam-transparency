@@ -79,6 +79,12 @@ pub struct ListParams {
     /// and parsed here, so that a value that is not a UUID is this service's
     /// 400 `OCCAM_ERR_014`, not the query extractor's.
     pub enclave_id: Option<String>,
+    /// Records by the outcome of a report-only TCB posture requirement
+    /// (TCB-POSTURE P8b): `non_compliant` (judged and not met, never a
+    /// refusal for that) or `compliant` (judged and met). A record without
+    /// an outcome (no such requirement, a record of before) matches
+    /// neither. Anything else is a 400.
+    pub posture_compliance: Option<String>,
 }
 
 /// Default page size.
@@ -160,6 +166,13 @@ pub struct AttestationResponse {
     /// refusal by the verifier, a record of before). The platform id the
     /// record also keeps is the operator's and is not listed here.
     pub tcb_posture: Option<occam_shared::tcb_baseline::TcbPosture>,
+    /// The outcome of the deciding policy's report-only TCB posture
+    /// requirement (TCB-POSTURE P8b): `{mode: "report", met, reason,
+    /// baseline_revision}`, as policy-engine judged it. Never a refusal: a
+    /// record that passed with `met: false` is non-compliant and recorded,
+    /// not refused. Present and `null` without one (no such requirement, a
+    /// record of before). Not in the signed result token.
+    pub posture_compliance: Option<occam_shared::tcb_posture_requirement::PostureCompliance>,
 }
 
 /// JWT response for a specific attestation.
@@ -245,7 +258,10 @@ macro_rules! code_of_record {
 /// the TEE type, `$6` the result, `$7` a refusal code, which only a failed
 /// record has (`fail_code::of_record`), `$8` a posture verdict and `$9` a
 /// bulletin or advisory the posture names `behind` (TCB-POSTURE P3; a record
-/// without a posture matches neither), `$10` an enclave id (P3b). Bound by
+/// without a posture matches neither), `$10` an enclave id (P3b), `$11` a
+/// report-only posture outcome, `false` for non-compliant and `true` for
+/// compliant (P8b; a record without one matches neither; `false` is the
+/// predicate of `idx_attestations_posture_non_compliant`). Bound by
 /// [`listing_binds`].
 macro_rules! listing_predicate {
     () => {
@@ -260,7 +276,8 @@ macro_rules! listing_predicate {
                AND ($8::text IS NULL OR ar.tcb_posture->>'verdict' = $8) \
                AND ($9::text IS NULL OR ar.tcb_posture->'advisories' @> \
                     jsonb_build_array(jsonb_build_object('id', $9::text, 'status', 'behind'))) \
-               AND ($10::uuid IS NULL OR ar.enclave_id = $10) "
+               AND ($10::uuid IS NULL OR ar.enclave_id = $10) \
+               AND ($11::text IS NULL OR (ar.posture_compliance->>'met') = $11) "
         )
     };
 }
@@ -276,18 +293,18 @@ const LISTING_COUNT_SQL: &str = concat!(
 );
 
 /// The listing's page: [`LISTING_WHERE`], the order [`order_column`] chose,
-/// `$11` rows from row `$12`.
+/// `$12` rows from row `$13`.
 fn page_sql(order_column: &str, direction: &str) -> String {
     format!(
         "SELECT ar.id, ar.enclave_id, ar.tenant_id, ar.tee_type, \
          (ar.result = 'pass') AS passed, \
          ar.tcb_status, ar.policy_id, ar.attested_at AS created_at, \
-         ar.latency_ms, ar.fail_reason, ar.tcb_posture, \
+         ar.latency_ms, ar.fail_reason, ar.tcb_posture, ar.posture_compliance, \
          e.node_id AS enclave_name, e.region \
          FROM attestation_records ar \
          LEFT JOIN enclaves e ON e.id = ar.enclave_id \
          {LISTING_WHERE} ORDER BY {order_column} {direction} NULLS LAST, ar.id \
-         LIMIT $11 OFFSET $12"
+         LIMIT $12 OFFSET $13"
     )
 }
 
@@ -308,6 +325,9 @@ struct ListingFilters {
     advisory: Option<String>,
     /// One enclave's records (P3b).
     enclave_id: Option<Uuid>,
+    /// A report-only posture outcome (P8b): `Some(false)` non-compliant,
+    /// `Some(true)` compliant.
+    posture_met: Option<bool>,
 }
 
 /// Trim, drop the empties, canonicalise what the database spells its own
@@ -359,6 +379,17 @@ fn listing_filters(params: &ListParams) -> Result<ListingFilters, String> {
         .filter(|s| !s.is_empty())
         .map(|text| Uuid::parse_str(text).map_err(|_| "enclave_id must be a UUID".to_owned()))
         .transpose()?;
+    let posture_met = params
+        .posture_compliance
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|text| match text {
+            "non_compliant" => Ok(false),
+            "compliant" => Ok(true),
+            _ => Err("posture_compliance must be one of: non_compliant, compliant".to_owned()),
+        })
+        .transpose()?;
     Ok(ListingFilters {
         // `search` matches the enclave's node_id - the name the table shows.
         search: params
@@ -388,6 +419,7 @@ fn listing_filters(params: &ListParams) -> Result<ListingFilters, String> {
         tcb_posture,
         advisory,
         enclave_id,
+        posture_met,
     })
 }
 
@@ -397,7 +429,7 @@ fn unknown_fail_code() -> String {
     format!("fail_code must be one of: {}", codes.join(", "))
 }
 
-/// The listing's first ten binds, in the one order [`LISTING_COUNT_SQL`]
+/// The listing's first eleven binds, in the one order [`LISTING_COUNT_SQL`]
 /// and [`page_sql`] number them: the rules, the scope, then the filters.
 ///
 /// One function for both statements and for the database test, so a bind
@@ -419,6 +451,7 @@ fn listing_binds<'q, O>(
         .bind(filters.tcb_posture.map(PostureVerdict::as_str))
         .bind(&filters.advisory)
         .bind(filters.enclave_id)
+        .bind(filters.posture_met.map(|met| if met { "true" } else { "false" }))
 }
 
 /// `GET /attestations` - list attestation records for the authenticated tenant.
@@ -518,7 +551,7 @@ async fn get_attestation(
         "SELECT ar.id, ar.enclave_id, ar.tenant_id, ar.tee_type, \
          (ar.result = 'pass') AS passed, \
          ar.tcb_status, ar.policy_id, ar.attested_at AS created_at, \
-         ar.latency_ms, ar.fail_reason, ar.tcb_posture, \
+         ar.latency_ms, ar.fail_reason, ar.tcb_posture, ar.posture_compliance, \
          e.node_id AS enclave_name, e.region \
          FROM attestation_records ar \
          LEFT JOIN enclaves e ON e.id = ar.enclave_id \
@@ -876,6 +909,9 @@ struct AttestationRow {
     /// The stored posture (TCB-POSTURE P3); a value that does not read as
     /// one is listed as none.
     tcb_posture: Option<sqlx::types::Json<serde_json::Value>>,
+    /// The stored report-only posture outcome (P8b); a value that does not
+    /// read as one is listed as none.
+    posture_compliance: Option<sqlx::types::Json<serde_json::Value>>,
 }
 
 impl AttestationRow {
@@ -901,6 +937,7 @@ impl AttestationRow {
             fail_reason: row.fail_reason,
             fail_code,
             tcb_posture: row.tcb_posture.and_then(|v| serde_json::from_value(v.0).ok()),
+            posture_compliance: row.posture_compliance.and_then(|v| serde_json::from_value(v.0).ok()),
         }
     }
 }
@@ -1024,6 +1061,7 @@ mod response_tests {
             latency_ms: Some(180),
             fail_reason: fail_reason.map(str::to_owned),
             tcb_posture: None,
+            posture_compliance: None,
         };
         let failed = respond(row(false, Some(REASON)));
         assert!(!failed.passed);
@@ -1076,6 +1114,30 @@ mod response_tests {
             latency_ms: Some(180),
             fail_reason: fail_reason.map(str::to_owned),
             tcb_posture: None,
+            posture_compliance: None,
+        }
+    }
+
+    /// TCB-POSTURE P8b: the stored report outcome reaches the record as
+    /// stored, a pass with `met: false` included; one that does not read,
+    /// and none, give `null` (present, not omitted).
+    ///
+    /// To watch it fail: list `posture_compliance: None` in `into_response`.
+    #[test]
+    fn tcb_posture_p8b_an_attestation_record_carries_its_report_outcome() {
+        let stored = serde_json::json!({ "mode": "report", "met": false,
+            "reason": "TCB posture requirement not met: advisory AMD-SB-3059 is behind", "baseline_revision": 2 });
+        let with = |c: Option<serde_json::Value>| AttestationRow {
+            posture_compliance: c.map(sqlx::types::Json),
+            ..record(true, None)
+        };
+        let json = serde_json::to_value(respond(with(Some(stored.clone())))).unwrap();
+        assert_eq!(json["posture_compliance"], stored);
+        assert_eq!(json["passed"], serde_json::json!(true), "non-compliant, recorded, not refused");
+        assert!(json["fail_code"].is_null());
+        for none in [None, Some(serde_json::json!({ "met": "no" }))] {
+            let json = serde_json::to_value(respond(with(none))).unwrap();
+            assert!(json.get("posture_compliance").is_some_and(serde_json::Value::is_null), "{json}");
         }
     }
 
@@ -1187,6 +1249,25 @@ mod listing_tests {
         );
     }
 
+    /// TCB-POSTURE P8b: `?posture_compliance=` names `non_compliant` or
+    /// `compliant`, trimmed, or is refused; absent or empty, it filters
+    /// nothing.
+    #[test]
+    fn tcb_posture_p8b_a_listing_names_a_posture_compliance_or_is_refused() {
+        let ask = |v: Option<&str>| -> ListParams {
+            serde_json::from_value(serde_json::json!({ "posture_compliance": v })).expect("the listing's parameters")
+        };
+        assert_eq!(listing_filters(&ask(Some(" non_compliant "))).expect("a value").posture_met, Some(false));
+        assert_eq!(listing_filters(&ask(Some("compliant"))).expect("a value").posture_met, Some(true));
+        for nothing in [None, Some(""), Some("  ")] {
+            assert_eq!(listing_filters(&ask(nothing)).expect("none").posture_met, None);
+        }
+        for refused in ["noncompliant", "Non_Compliant", "false", "met"] {
+            let why = listing_filters(&ask(Some(refused))).expect_err("not a value");
+            assert!(why.contains("non_compliant, compliant"), "{why}");
+        }
+    }
+
     /// TCB-POSTURE P3b: `?enclave_id=` names a UUID, trimmed, or is refused;
     /// absent or empty, it filters nothing.
     #[test]
@@ -1215,8 +1296,12 @@ mod listing_tests {
         assert!(LISTING_COUNT_SQL.ends_with(LISTING_WHERE), "{LISTING_COUNT_SQL}");
         let page = page_sql("ar.attested_at", "DESC");
         assert!(page.contains(LISTING_WHERE), "{page}");
-        assert!(page.ends_with("LIMIT $11 OFFSET $12"), "{page}");
+        assert!(page.ends_with("LIMIT $12 OFFSET $13"), "{page}");
         assert!(LISTING_WHERE.contains("AND ($10::uuid IS NULL OR ar.enclave_id = $10)"), "{LISTING_WHERE}");
+        assert!(
+            LISTING_WHERE.contains("AND ($11::text IS NULL OR (ar.posture_compliance->>'met') = $11)"),
+            "{LISTING_WHERE}"
+        );
         for needed in [
             "AND ($7::text IS NULL OR (ar.result = 'fail' AND COALESCE(",
             "FROM unnest($1::text[], $2::text[]) WITH ORDINALITY AS r(prefix, code, ord)",
@@ -1331,7 +1416,7 @@ mod pg_integration {
             "CREATE TABLE attestation_records (id UUID PRIMARY KEY, enclave_id UUID NOT NULL, \
              tenant_id UUID NOT NULL, result TEXT NOT NULL, tcb_status TEXT NOT NULL, \
              fail_reason TEXT, tee_type TEXT NOT NULL, policy_id UUID, latency_ms INTEGER, \
-             attested_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), tcb_posture JSONB)",
+             attested_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), tcb_posture JSONB, posture_compliance JSONB)",
         )
         .await;
         let outcome = exercise(&mut conn).await;
@@ -1360,6 +1445,31 @@ mod pg_integration {
             .execute(&mut *conn)
             .await
             .map_err(|e| format!("posture record: {e}"))?;
+        }
+        Ok(tenant)
+    }
+
+    /// TCB-POSTURE P8b: a fourth tenant's four passes, two non-compliant,
+    /// one compliant, one without an outcome; the tenant.
+    async fn compliance_records(conn: &mut sqlx::PgConnection, enclave: Uuid) -> Result<Uuid, String> {
+        let tenant = Uuid::new_v4();
+        let not_met = serde_json::json!({"mode": "report", "met": false,
+            "reason": "TCB posture requirement not met: advisory AMD-SB-3059 is behind", "baseline_revision": 2});
+        let met = serde_json::json!({"mode": "report", "met": true, "reason": null, "baseline_revision": 2});
+        // Two not met and one met, so that a filter selecting the other
+        // outcome counts otherwise (the watch case MISSED with one of each).
+        for compliance in [Some(not_met.clone()), Some(not_met), Some(met), None] {
+            sqlx::query(
+                "INSERT INTO attestation_records (id, enclave_id, tenant_id, result, tcb_status, \
+                 tee_type, posture_compliance) VALUES ($1, $2, $3, 'pass', 'NotPublished', 'SEV_SNP', $4)",
+            )
+            .bind(Uuid::new_v4())
+            .bind(enclave)
+            .bind(tenant)
+            .bind(compliance)
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| format!("compliance record: {e}"))?;
         }
         Ok(tenant)
     }
@@ -1415,6 +1525,7 @@ mod pg_integration {
         }
         let tenant_c = posture_records(&mut *conn, enclave).await?;
         let other = other_enclave_record(&mut *conn, tenant_b).await?;
+        let tenant_d = compliance_records(&mut *conn, enclave).await?;
         let filters = |result: Option<&str>, search: Option<&str>, code: Option<FailCode>| ListingFilters {
             search: search.map(str::to_owned),
             tee_type: search.map(|_| "SEV_SNP".to_owned()),
@@ -1423,6 +1534,7 @@ mod pg_integration {
             tcb_posture: None,
             advisory: None,
             enclave_id: None,
+            posture_met: None,
         };
         let posture = |verdict: Option<PostureVerdict>, advisory: Option<&str>| ListingFilters {
             tcb_posture: verdict,
@@ -1451,6 +1563,12 @@ mod pg_integration {
             (Some(tenant_c), ListingFilters { enclave_id: Some(enclave), ..filters(None, None, None) }, 3),
             (None, ListingFilters { enclave_id: Some(other), ..filters(None, None, None) }, 1),
             (Some(tenant_a), ListingFilters { enclave_id: Some(other), ..filters(None, None, None) }, 0),
+            // P8b: the report outcome; a record without one matches neither.
+            (Some(tenant_d), filters(None, None, None), 4),
+            (Some(tenant_d), ListingFilters { posture_met: Some(false), ..filters(None, None, None) }, 2),
+            (Some(tenant_d), ListingFilters { posture_met: Some(true), ..filters(None, None, None) }, 1),
+            (Some(tenant_d), ListingFilters { posture_met: Some(false), ..filters(Some("fail"), None, None) }, 0),
+            (Some(tenant_c), ListingFilters { posture_met: Some(false), ..filters(None, None, None) }, 0),
         ];
         let rules = sql_rules();
         let page = page_sql("ar.attested_at", "DESC");

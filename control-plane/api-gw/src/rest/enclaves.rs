@@ -274,6 +274,11 @@ pub struct HistoryEntry {
     /// `GET /attestations` carries it: null on a refusal by the verifier and
     /// on a record of before (TCB-POSTURE P3b). Warn only.
     pub tcb_posture: Option<occam_shared::tcb_baseline::TcbPosture>,
+    /// The outcome of the deciding policy's report-only TCB posture
+    /// requirement (`attestation_records.posture_compliance`, TCB-POSTURE
+    /// P8b), as `GET /attestations` carries it: null without one. Never a
+    /// refusal.
+    pub posture_compliance: Option<occam_shared::tcb_posture_requirement::PostureCompliance>,
 }
 
 /// Register enclave routes.
@@ -1325,7 +1330,7 @@ async fn enclave_history(
     let result: Result<Vec<HistoryRow>, _> = sqlx::query_as(
         "SELECT id, enclave_id, \
          (result = 'pass') AS passed, \
-         tcb_status, attested_at AS created_at, latency_ms, fail_reason, tcb_posture \
+         tcb_status, attested_at AS created_at, latency_ms, fail_reason, tcb_posture, posture_compliance \
          FROM attestation_records \
          WHERE enclave_id = $1 AND ($4::uuid IS NULL OR tenant_id = $4) \
          ORDER BY attested_at DESC \
@@ -1452,6 +1457,7 @@ struct HistoryRow {
     latency_ms: Option<i32>,
     fail_reason: Option<String>,
     tcb_posture: Option<sqlx::types::Json<serde_json::Value>>,
+    posture_compliance: Option<sqlx::types::Json<serde_json::Value>>,
 }
 
 /// A stored posture, read; `None` when absent or when it does not read as
@@ -1483,6 +1489,8 @@ impl From<HistoryRow> for HistoryEntry {
             fail_reason: row.fail_reason,
             fail_code,
             tcb_posture: posture_of(row.tcb_posture),
+            // TCB-POSTURE P8b: as stored; one that does not read is none.
+            posture_compliance: row.posture_compliance.and_then(|v| serde_json::from_value(v.0).ok()),
         }
     }
 }
@@ -1794,6 +1802,7 @@ mod history_tests {
             latency_ms,
             fail_reason: None,
             tcb_posture: None,
+            posture_compliance: None,
         };
         assert_eq!(HistoryEntry::from(row(Some(42))).latency_ms, Some(42));
         assert_eq!(HistoryEntry::from(row(None)).latency_ms, None);
@@ -1814,6 +1823,7 @@ mod history_tests {
             latency_ms: Some(7),
             fail_reason: fail_reason.map(str::to_owned),
             tcb_posture: None,
+            posture_compliance: None,
         };
         let failed = HistoryEntry::from(row(false, Some(REASON)));
         assert_eq!(failed.status, "failure");
@@ -1840,6 +1850,7 @@ mod history_tests {
             latency_ms: Some(7),
             fail_reason: fail_reason.map(str::to_owned),
             tcb_posture: None,
+            posture_compliance: None,
         };
         let tcb = HistoryEntry::from(row(false, Some("TCB status not acceptable per policy")));
         assert_eq!(tcb.fail_code, Some(FailCode::TcbStatusNotAccepted));
@@ -2289,6 +2300,7 @@ mod posture_tests {
                 latency_ms: None,
                 fail_reason: None,
                 tcb_posture: p.map(sqlx::types::Json),
+                posture_compliance: None,
             })
         };
         let current = serde_json::json!({"baseline": null, "level": "intel_tcb_level",

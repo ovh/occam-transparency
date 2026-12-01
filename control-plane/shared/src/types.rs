@@ -593,6 +593,13 @@ pub struct PolicyResult {
     pub policy_id: Uuid,
     /// Raison d'echec (generique, sans details internes).
     pub fail_reason: Option<String>,
+    /// The outcome of the policy's report-only TCB posture requirement
+    /// (TCB-POSTURE P8b, `tcb_posture_requirement::compliance`): met or not
+    /// and why, never a refusal. `None` under every other requirement.
+    /// Absent from the wire when `None`, so an answer without one keeps its
+    /// bytes, and an answer without the key reads as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub posture_compliance: Option<crate::tcb_posture_requirement::PostureCompliance>,
 }
 
 /// The signed policy a result was decided under - the `policy` claim.
@@ -640,6 +647,10 @@ pub struct SignedPolicyOutcome {
     pub fail_reason: Option<String>,
     /// The policy that decided, when one did.
     pub policy: Option<SignedPolicyClaim>,
+    /// The deciding policy's report-only posture outcome (TCB-POSTURE P8b),
+    /// as [`PolicyResult::posture_compliance`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub posture_compliance: Option<crate::tcb_posture_requirement::PostureCompliance>,
 }
 
 /// Requete heartbeat.

@@ -444,6 +444,7 @@ impl<K: KmsClient> PolicyStore<K> {
                 pass: false,
                 policy_id,
                 fail_reason: Some("TEE type not allowed by policy".to_owned()),
+                posture_compliance: None,
             });
         }
 
@@ -463,6 +464,7 @@ impl<K: KmsClient> PolicyStore<K> {
                 fail_reason: Some(
                     "Policy has neither MRENCLAVE nor MRSIGNER whitelist (fail-closed)".to_owned(),
                 ),
+                posture_compliance: None,
             });
         }
 
@@ -471,6 +473,7 @@ impl<K: KmsClient> PolicyStore<K> {
                 pass: false,
                 policy_id,
                 fail_reason: Some("MRENCLAVE not in whitelist".to_owned()),
+                posture_compliance: None,
             });
         }
 
@@ -483,6 +486,7 @@ impl<K: KmsClient> PolicyStore<K> {
                 pass: false,
                 policy_id,
                 fail_reason: Some("MRSIGNER not in whitelist".to_owned()),
+                posture_compliance: None,
             });
         }
 
@@ -493,6 +497,7 @@ impl<K: KmsClient> PolicyStore<K> {
                     pass: false,
                     policy_id,
                     fail_reason: Some("ISV SVN below minimum required".to_owned()),
+                    posture_compliance: None,
                 });
             }
         }
@@ -503,6 +508,7 @@ impl<K: KmsClient> PolicyStore<K> {
                 pass: false,
                 policy_id,
                 fail_reason: Some("TCB status not acceptable per policy".to_owned()),
+                posture_compliance: None,
             });
         }
 
@@ -515,6 +521,7 @@ impl<K: KmsClient> PolicyStore<K> {
                     pass: false,
                     policy_id,
                     fail_reason: gpu_result.fail_reason,
+                    posture_compliance: None,
                 });
             }
         }
@@ -532,6 +539,7 @@ impl<K: KmsClient> PolicyStore<K> {
                 pass: false,
                 policy_id,
                 fail_reason: Some(reason),
+                posture_compliance: None,
             });
         }
 
@@ -539,6 +547,7 @@ impl<K: KmsClient> PolicyStore<K> {
             pass: true,
             policy_id,
             fail_reason: None,
+            posture_compliance: None,
         })
     }
 

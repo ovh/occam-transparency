@@ -76,7 +76,9 @@
 //!                                             not `none` (TCB-POSTURE P8): mode
 //!                                             0x01 `current` (n = 0), 0x02
 //!                                             named advisories (n >= 1, sorted
-//!                                             by their bytes, deduplicated)
+//!                                             by their bytes, deduplicated),
+//!                                             0x03 `report` (P8b: n >= 0, the
+//!                                             ids as under 0x02)
 //!
 //! set      = tenant_id (16) ‖ epoch (i64 BE) ‖ count (u32 BE) ‖ policy…
 //!                                                         sorted by name
@@ -154,7 +156,9 @@
 //! A policy may require the platform's firmware posture
 //! (`cpu_claims.tcb_posture`) to be `current`, or each of a list of named
 //! advisories to be `met` ([`crate::tcb_posture_requirement`], the spec's
-//! section 4.2, a contract change for the user to accept). It is the trailer
+//! section 4.2), or ask for the same judgement to be reported and never
+//! enforced (`report`, the mode byte `0x03`, P8b). A contract change, the
+//! user's decision of 2026-12-01, for the three modes together. It is the trailer
 //! `0xFE 0x07`, after every other, `0x06` included: a mode byte, then a count
 //! (u32 BE) and each id as `u16 BE len ‖ bytes`, sorted by their bytes and
 //! deduplicated. The ids' lengths are known before their bytes and the count
@@ -423,6 +427,11 @@ pub const TCB_POSTURE_MODE_CURRENT: u8 = 0x01;
 /// The mode byte of the posture trailer for named advisories.
 pub const TCB_POSTURE_MODE_ADVISORIES: u8 = 0x02;
 
+/// The mode byte of the posture trailer for `report` (TCB-POSTURE P8b): the
+/// judgement of `current` (n = 0) or of the advisories named, recorded and
+/// never refusing.
+pub const TCB_POSTURE_MODE_REPORT: u8 = 0x03;
+
 /// One policy, encoded as the format above says.
 ///
 /// # Errors
@@ -494,6 +503,7 @@ pub fn encode_policy(p: &SignablePolicy) -> Result<Vec<u8>, PolicySetError> {
         TcbPostureRequirement::None => None,
         TcbPostureRequirement::Current => Some(TCB_POSTURE_MODE_CURRENT),
         TcbPostureRequirement::Advisories(_) => Some(TCB_POSTURE_MODE_ADVISORIES),
+        TcbPostureRequirement::Report(_) => Some(TCB_POSTURE_MODE_REPORT),
     };
     if let Some(mode) = mode {
         let mut ids: Vec<&str> = p.tcb_posture.advisories().iter().map(String::as_str).collect();
@@ -1376,13 +1386,64 @@ mod tests {
         }
     }
 
+    /// TCB-POSTURE P8b: `report` is the mode byte `0x03` under the same
+    /// layout, with no advisory (n = 0) or the named ones sorted and
+    /// deduplicated; its digests are the independent vectors, and it differs
+    /// from `current` by that byte alone.
+    ///
+    /// To watch it fail: write `TCB_POSTURE_MODE_CURRENT` for `Report` in
+    /// `encode_policy`.
+    #[test]
+    fn tcb_posture_p8b_report_is_the_mode_byte_0x03() {
+        let plain = encode_policy(&policy("prod", 0xAB)).unwrap();
+        let report = with_posture(policy("prod", 0xAB), "report", &[]);
+        let encoded = encode_policy(&report).unwrap();
+        assert_eq!(&encoded[..plain.len()], &plain[..], "the trailer is appended, nothing moves");
+        assert_eq!(hex(&encoded[plain.len()..]), KNOWN_POSTURE_REPORT_TRAILER_HEX);
+        assert_eq!(hex(&policy_digest(&report).unwrap()), KNOWN_DIGEST_PROD_POSTURE_REPORT_HEX);
+        let mut named = policy("prod", 0xAB);
+        named.tcb_posture = TcbPostureRequirement::Report(vec![
+            "INTEL-SA-01036".to_owned(),
+            "AMD-SB-3059".to_owned(),
+            "INTEL-SA-01036".to_owned(),
+        ]);
+        let encoded = encode_policy(&named).unwrap();
+        assert_eq!(hex(&encoded[plain.len()..]), KNOWN_POSTURE_REPORT_ADVISORIES_TRAILER_HEX);
+        assert_eq!(hex(&policy_digest(&named).unwrap()), KNOWN_DIGEST_PROD_POSTURE_REPORT_ADVISORIES_HEX);
+        assert_eq!(TCB_POSTURE_MODE_REPORT, 0x03);
+        // The P8 vectors did not move.
+        assert_eq!(
+            hex(&policy_digest(&with_posture(policy("prod", 0xAB), "current", &[])).unwrap()),
+            KNOWN_DIGEST_PROD_POSTURE_CURRENT_HEX
+        );
+    }
+
+    /// TCB-POSTURE P8b: moving a policy from refusing to reporting, or back,
+    /// breaks the tenant's signature, as every other change does.
+    #[test]
+    fn tcb_posture_p8b_switching_report_and_enforce_breaks_the_signature() {
+        let k = key();
+        let set = vec![with_posture(policy("prod", 0xAB), "report", &[]), policy("canary", 0xCD)];
+        let sig: Signature = k.sign(&set_signing_input(TENANT, 7, &set).unwrap());
+        assert!(verify_set(&sec1(&k), TENANT, 7, &set, &sig.to_bytes()).is_ok());
+        for changed in [
+            vec![with_posture(policy("prod", 0xAB), "current", &[]), policy("canary", 0xCD)],
+            vec![with_posture(policy("prod", 0xAB), "report", &["AMD-SB-3059"]), policy("canary", 0xCD)],
+            vec![policy("prod", 0xAB), policy("canary", 0xCD)],
+        ] {
+            assert_eq!(
+                verify_set(&sec1(&k), TENANT, 7, &changed, &sig.to_bytes()),
+                Err(PolicySetError::SignatureMismatch)
+            );
+        }
+    }
+
     // Computed on 2026-11-30 by `python tools/testdata/tcb-posture-trailer-vectors.py`,
     // written from the format above with hashlib and struct only, sharing no
     // code with this module nor with occam.tenant_signing, whose tests carry
     // the same constants (`--check` compares all three).
     const KNOWN_POSTURE_CURRENT_TRAILER_HEX: &str = "fe070100000000";
-    const KNOWN_POSTURE_ADVISORIES_TRAILER_HEX: &str =
-        "fe070200000002000b414d442d53422d33303539000e494e54454c2d53412d3031303336";
+    const KNOWN_POSTURE_ADVISORIES_TRAILER_HEX: &str = "fe070200000002000b414d442d53422d33303539000e494e54454c2d53412d3031303336";
     const KNOWN_DIGEST_PROD_POSTURE_CURRENT_HEX: &str = "47dbe1d56626752886dedc4327af90160544543fd78b2df18ad6cea01323a561";
     const KNOWN_DIGEST_PROD_POSTURE_ADVISORIES_HEX: &str = "29715b450094a96ff948e441494721989e22415d8555303f3d76220b2f4e0aa1";
     const KNOWN_DIGEST_HGX_ALL_K8S_POSTURE_HEX: &str = "55895c37d4cf97fa240a121da84f0dbca73ca589d0d49ce5f91d658d5b951712";
@@ -1395,6 +1456,11 @@ mod tests {
         "abababababababababababababababababababababababababababababababababab000000000000000000087374616e",
         "646172640000000e100000384000fe070100000000",
     );
+    // P8b, computed on 2026-12-01 by the same script.
+    const KNOWN_POSTURE_REPORT_TRAILER_HEX: &str = "fe070300000000";
+    const KNOWN_POSTURE_REPORT_ADVISORIES_TRAILER_HEX: &str = "fe070300000002000b414d442d53422d33303539000e494e54454c2d53412d3031303336";
+    const KNOWN_DIGEST_PROD_POSTURE_REPORT_HEX: &str = "90972689937d39fade8ccf0d905af3e5728969ea03756b2e4111cbb5126a6ad5";
+    const KNOWN_DIGEST_PROD_POSTURE_REPORT_ADVISORIES_HEX: &str = "9ce7b1876e707f7a45007f023697ac3514738fd231768bacae0380e195411f9b";
 
     // Computed on 2026-10-17 by `python tools/testdata/k8s-allowlist-trailer-vectors.py`,
     // written from the format above with hashlib, struct and json only, sharing

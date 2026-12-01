@@ -694,9 +694,29 @@ impl PgPolicyStore {
     }
 
     /// The one evaluation: `rules` against `result`, whichever path read the
-    /// rules. TEE type, then the whitelists, the ISV SVN, the TCB, the GPU
-    /// part, and the measured root last.
+    /// rules ([`Self::verdict`]), and the outcome of a report-only posture
+    /// requirement beside it (TCB-POSTURE P8b): `tcb_posture_requirement::
+    /// compliance`, the judgement `refusal` makes for an enforcing one,
+    /// attached to every answer, a pass or a refusal for another reason
+    /// alike, and never turned into a refusal. `None` under any other
+    /// requirement.
     async fn judge(
+        &self,
+        tenant_id: Uuid,
+        policy_id: Uuid,
+        rules: &PolicyRules,
+        result: &VerificationResult,
+    ) -> Result<PolicyResult, PolicyError> {
+        let mut outcome = self.verdict(tenant_id, policy_id, rules, result).await?;
+        outcome.posture_compliance =
+            occam_shared::tcb_posture_requirement::compliance(&rules.tcb_posture, result.tcb_posture.as_ref());
+        Ok(outcome)
+    }
+
+    /// The verdict of `rules` on `result`: TEE type, then the whitelists, the
+    /// ISV SVN, the TCB, the posture requirement when it enforces, the GPU
+    /// part, and the measured root last.
+    async fn verdict(
         &self,
         tenant_id: Uuid,
         policy_id: Uuid,
@@ -708,6 +728,7 @@ impl PgPolicyStore {
                 pass: false,
                 policy_id,
                 fail_reason: Some("TEE type not allowed by policy".to_owned()),
+                posture_compliance: None,
             });
         }
 
@@ -726,6 +747,7 @@ impl PgPolicyStore {
                 fail_reason: Some(
                     "policy identifies no permitted measurement or signer".to_owned(),
                 ),
+                posture_compliance: None,
             });
         }
 
@@ -738,6 +760,7 @@ impl PgPolicyStore {
                 pass: false,
                 policy_id,
                 fail_reason: Some("MRENCLAVE not in whitelist".to_owned()),
+                posture_compliance: None,
             });
         }
 
@@ -746,6 +769,7 @@ impl PgPolicyStore {
                 pass: false,
                 policy_id,
                 fail_reason: Some("MRSIGNER not in whitelist".to_owned()),
+                posture_compliance: None,
             });
         }
 
@@ -759,6 +783,7 @@ impl PgPolicyStore {
                     pass: false,
                     policy_id,
                     fail_reason: Some("Policy has a negative minimum ISV SVN".to_owned()),
+                    posture_compliance: None,
                 });
             }
             if i32::from(result.isvsvn) < min {
@@ -766,6 +791,7 @@ impl PgPolicyStore {
                     pass: false,
                     policy_id,
                     fail_reason: Some("ISV SVN below minimum required".to_owned()),
+                    posture_compliance: None,
                 });
             }
         }
@@ -775,12 +801,15 @@ impl PgPolicyStore {
                 pass: false,
                 policy_id,
                 fail_reason: Some("TCB status not acceptable per policy".to_owned()),
+                posture_compliance: None,
             });
         }
 
         // The posture requirement (TCB-POSTURE P8), after the TCB status it
-        // refines: `tcb_posture_requirement::refusal`, the one judgement,
-        // reads nothing under `none`, so no existing policy changes verdict.
+        // refines: `tcb_posture_requirement::refusal`, the one judgement's
+        // refusal, reads nothing under `none` and refuses nothing under
+        // `report` (P8b: `judge` records that one), so no existing policy
+        // changes verdict.
         if let Some(reason) =
             occam_shared::tcb_posture_requirement::refusal(&rules.tcb_posture, result.tcb_posture.as_ref())
         {
@@ -788,6 +817,7 @@ impl PgPolicyStore {
                 pass: false,
                 policy_id,
                 fail_reason: Some(reason),
+                posture_compliance: None,
             });
         }
 
@@ -798,6 +828,7 @@ impl PgPolicyStore {
                     pass: false,
                     policy_id,
                     fail_reason: gpu_result.fail_reason,
+                    posture_compliance: None,
                 });
             }
         }
@@ -818,6 +849,7 @@ impl PgPolicyStore {
             pass: true,
             policy_id,
             fail_reason: None,
+            posture_compliance: None,
         })
     }
 
@@ -1272,6 +1304,7 @@ fn measured_root_result<E: std::fmt::Display>(
         pass: false,
         policy_id,
         fail_reason: Some(reason),
+        posture_compliance: None,
     })
 }
 
@@ -1302,6 +1335,7 @@ fn retired_result(
         pass: false,
         policy_id,
         fail_reason: Some(reason),
+        posture_compliance: None,
     })
 }
 
@@ -1793,6 +1827,56 @@ mod tests {
             }
         }
         assert_eq!(rules_of_signable(&with(named.clone())).expect("read").tcb_posture, named);
+    }
+
+    /// TCB-POSTURE P8b: a signed `report` requirement never refuses: every
+    /// posture `current` or the named advisories would refuse passes, and the
+    /// answer carries the outcome (met or not, the same sentence the
+    /// enforcing requirement refuses with), on a refusal for another reason
+    /// too; an enforcing requirement and `none` carry none.
+    ///
+    /// To watch it fail: drop the `compliance` line of `judge`, or judge
+    /// `Report` with `refusal`'s enforcement.
+    #[tokio::test]
+    async fn tcb_posture_p8b_a_report_requirement_passes_and_records() {
+        use occam_shared::tcb_baseline::{AdvisoryStatus as S, PostureVerdict as V};
+        use occam_shared::tcb_posture_requirement::TcbPostureRequirement as R;
+        let with = |req: R| {
+            let mut signed = s_evalrow_signed("standard");
+            signed.tcb_posture = req;
+            signed
+        };
+        let result_with = |posture: Option<occam_shared::tcb_baseline::TcbPosture>| {
+            let mut result = s_evalrow_result(occam_shared::TcbStatus::NotPublished);
+            result.tcb_posture = posture;
+            result
+        };
+        let behind = Some(p8_posture(V::Behind, &[("AMD-SB-3059", S::Behind)]));
+        let current = Some(p8_posture(V::Current, &[("AMD-SB-3059", S::Met)]));
+        for (reported, enforced) in [
+            (R::Report(Vec::new()), R::Current),
+            (R::Report(vec!["AMD-SB-3059".to_owned()]), R::Advisories(vec!["AMD-SB-3059".to_owned()])),
+        ] {
+            for posture in [behind.clone(), current.clone(), Some(p8_posture(V::Unknown, &[])), None] {
+                let enforcing = s_evalrow_judge(&with(enforced.clone()), &result_with(posture.clone())).await;
+                let outcome = s_evalrow_judge(&with(reported.clone()), &result_with(posture.clone())).await;
+                assert!(outcome.pass, "{reported:?} refused {posture:?}: {:?}", outcome.fail_reason);
+                assert_eq!(outcome.fail_reason, None);
+                let recorded = outcome.posture_compliance.expect("report records an outcome");
+                assert_eq!(recorded.met, enforcing.pass, "{reported:?} on {posture:?}");
+                assert_eq!(recorded.reason, enforcing.fail_reason, "the enforcing refusal's sentence");
+                assert_eq!(enforcing.posture_compliance, None, "an enforcing requirement records none");
+            }
+        }
+        let refused = {
+            let mut result = result_with(behind.clone());
+            result.tee_type = TeeType::Tdx;
+            s_evalrow_judge(&with(R::Report(Vec::new())), &result).await
+        };
+        assert!(!refused.pass, "another rule still refuses");
+        assert!(refused.posture_compliance.is_some_and(|c| !c.met), "and the outcome rides with the refusal");
+        let none = s_evalrow_judge(&with(R::None), &result_with(behind)).await;
+        assert!(none.pass && none.posture_compliance.is_none());
     }
 
     /// TCB-POSTURE P8: the row path reads the two columns through the one
