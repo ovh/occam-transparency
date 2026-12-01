@@ -118,10 +118,10 @@ pub const PATH: &str = "/transparency";
 /// order they appear.
 pub const CSP: &str = concat!(
     "default-src 'none'; ",
-    "script-src 'sha256-dY7JyXx9v0XHejn/BF6wU78/97MohIV3JVmvEAhAuW4=' ",
-    "'sha256-z56navOSgBls9R4W2yADsWXSYO2JLUG5WNkW4PJJDrE='; ",
+    "script-src 'sha256-Qa6m9tGghKPBeBlV4y04ZcQ6L6uHNjeNombCFz88Euk=' ",
+    "'sha256-BBpIh3w/rRZOElssky4HQ+5DzNcI26ZnqhHhPxb/AYU='; ",
     "style-src 'sha256-hl95LW+4fcGXBP8Tiwhqs40YJ3tkIdZ8ReNd0DZxPP8=' ",
-    "'sha256-2E9AhH4nSv8LYN2z4DnrFylZ01Yx7DD+XFcX9adMzgs='; ",
+    "'sha256-NlqvCMWRKIzgmJBXvBOoAbqcuim0zSGnCSS9GWvPF3o='; ",
     "img-src data:; ",
     "font-src data:; ",
     "connect-src 'self' https://occam-storage-eu-west-gra.s3.gra.io.cloud.ovh.net; ",
@@ -660,6 +660,32 @@ mod tests {
             assert!(svg[node..].starts_with(&format!("data-state=\"{state}\"")), "{label} is not {state}");
         }
         assert!(svg.contains("/.well-known/decision-plane-bundle") && svg.contains("/.well-known/signer-evidence"));
+    }
+
+    /// The discovery document the page's bulletins section is tested and
+    /// rendered on (`demo-tests/fixtures/discovery-tcb-baseline-r2.json`,
+    /// TCB-POSTURE Q12) is this build's: its `tcb_baseline` is
+    /// `tcb_baseline_document()` value for value (the embedded baseline,
+    /// revision 2, with its right firmware), its `snp_tcb_floor` the one
+    /// `snp_tcb_floor_of` writes for its configured text, and each guest's
+    /// posture a `TcbPosture` read and written back unchanged. A baseline
+    /// revision fails this test until the fixture is written again.
+    #[test]
+    fn the_bulletins_fixture_is_the_discovery_documents_shape() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/demo-tests/fixtures/discovery-tcb-baseline-r2.json");
+        let doc: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap_or_else(|e| panic!("{path}: {e}"))).expect("the fixture is JSON");
+        assert_eq!(doc["tcb_baseline"], crate::rest::well_known::tcb_baseline_document(), "the fixture's tcb_baseline");
+        let configured = doc["snp_tcb_floor"]["configured"].as_str().expect("a configured floor");
+        assert_eq!(doc["snp_tcb_floor"], crate::rest::well_known::snp_tcb_floor_of(Some(configured)), "the fixture's snp_tcb_floor");
+        let guests = doc["decision_plane_tcb_posture"]["guests"].as_array().expect("guests");
+        assert_eq!(guests.len(), 2, "the fixture's two guests");
+        for g in guests {
+            let p: occam_shared::tcb_baseline::TcbPosture =
+                serde_json::from_value(g["tcb_posture"].clone()).expect("a guest's posture is a TcbPosture");
+            assert_eq!(serde_json::to_value(&p).expect("serialises"), g["tcb_posture"], "a guest's posture written back");
+            assert_eq!(p.baseline.as_ref().map(|b| b.digest.as_str()), doc["tcb_baseline"]["digest"].as_str(), "judged against the fixture's baseline");
+        }
     }
 
     #[tokio::test]

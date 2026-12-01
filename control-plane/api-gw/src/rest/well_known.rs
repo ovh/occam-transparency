@@ -215,6 +215,12 @@ use crate::jwt::{EAT_PROFILE_PATH, EAT_PROFILE_V1_PATH, EAT_PROFILE_V3_PATH};
 /// separates them, and says so in a field a machine can read.
 async fn attestation_service_metadata(State(state): State<crate::AppState>) -> impl IntoResponse {
     let base = state.issuer.trim_end_matches('/');
+    // Each decision-plane guest's posture (TCB-POSTURE P3b): `None` in
+    // `okms` mode, read nothing then.
+    let guests = state
+        .result_signer
+        .guest_postures(&state.db, &state.http_client, &state.verifier_svc_url)
+        .await;
     let body = serde_json::json!({
         "name": "oCCAM Attestation Service",
         "version": env!("CARGO_PKG_VERSION"),
@@ -316,6 +322,17 @@ async fn attestation_service_metadata(State(state): State<crate::AppState>) -> i
         // applies (2026-10-06). Per result it is `exp - iat`.
         "result_lifetime": result_lifetime(),
 
+        // TCB-POSTURE (2026-11-30, P2; keys added, none changed): the
+        // SEV-SNP floor this process reads (X, the one that refuses; null
+        // when unset), and the bulletin baseline results are judged against
+        // (Y, warn only), with its "right firmware" rows per generation.
+        "snp_tcb_floor": snp_tcb_floor_of(std::env::var("OCCAM_SNP_MIN_TCB").ok().as_deref()),
+        "tcb_baseline": tcb_baseline_document(),
+        // The decision plane's own posture beside them (TCB-POSTURE P3b; a
+        // key added): each live guest's SEV-SNP report judged against that
+        // baseline, `null` in `okms` mode.
+        "decision_plane_tcb_posture": decision_plane_posture_document(guests.as_deref()),
+
         // Named so a reader does not have to infer it from the split above.
         "caveats": caveats(state.result_signer.mode()),
         "documentation": "https://github.com/ovh/occam-sdk"
@@ -329,6 +346,87 @@ async fn attestation_service_metadata(State(state): State<crate::AppState>) -> i
         ],
         serde_json::to_string_pretty(&body).unwrap_or_default(),
     )
+}
+
+/// The discovery document's `snp_tcb_floor` (TCB-POSTURE P2): the
+/// `OCCAM_SNP_MIN_TCB` this process reads, as the verifier beside it reads
+/// it (one parser, `occam_shared::tcb_baseline::parse_floor`). `null` when
+/// unset or empty (no floor: nothing refused for its TCB beyond the report's
+/// own consistency); else the text configured and its components, these
+/// `null` when the text does not parse, which the verifier treats as a floor
+/// nothing meets. The pods read the chart's `minSnpTcb`; a decision-plane
+/// guest the value measured into its archive.
+#[must_use]
+pub fn snp_tcb_floor_of(raw: Option<&str>) -> serde_json::Value {
+    let Some(raw) = raw.map(str::trim).filter(|r| !r.is_empty()) else {
+        return serde_json::Value::Null;
+    };
+    serde_json::json!({
+        "configured": raw,
+        "components": occam_shared::tcb_baseline::parse_floor(raw),
+        "held_to": ["committed", "launch", "signing"],
+        "unusable_when_components_null": "a floor that does not parse refuses every SEV_SNP attestation"
+    })
+}
+
+/// The discovery document's `decision_plane_tcb_posture` (TCB-POSTURE
+/// P3b): each live decision-plane guest's firmware posture, this guest
+/// first, as `verifier-svc` computed it when it verified the guest's report
+/// (`crate::result_signer::GuestPosture`); `null` in `okms` mode, where no
+/// guest signs the results. Warn only: the floor (`snp_tcb_floor`) is what
+/// refuses, a guest's report included, since a report below it gets no
+/// collateral and so no evidence document.
+#[must_use]
+pub fn decision_plane_posture_document(guests: Option<&[crate::result_signer::GuestPosture]>) -> serde_json::Value {
+    let Some(guests) = guests else {
+        return serde_json::Value::Null;
+    };
+    serde_json::json!({
+        "guests": guests,
+        "judged_against": "tcb_baseline",
+        "floor": "snp_tcb_floor",
+        "decides": "nothing: a warning; snp_tcb_floor refuses a guest's report as it refuses any SEV_SNP report",
+        "note": "the operator's reading of each guest's report; a Relying Party recomputes it from the guest's signer evidence and the published baseline"
+    })
+}
+
+/// The discovery document's `tcb_baseline` (TCB-POSTURE P2): the bulletin
+/// baseline embedded in this build, the one `cpu_claims.tcb_posture` names
+/// by revision and digest, with its entries and its "right firmware" row per
+/// generation (section 10 of the specification). `null` if it did not load,
+/// which a test refuses.
+#[must_use]
+pub fn tcb_baseline_document() -> serde_json::Value {
+    let Some(b) = occam_shared::tcb_baseline::embedded() else {
+        return serde_json::Value::Null;
+    };
+    serde_json::json!({
+        "schema": b.schema,
+        "revision": b.revision,
+        "issued": b.issued,
+        "digest": b.digest,
+        "amd": b.amd,
+        "intel_advisories_of_interest": b.intel_advisories_of_interest,
+        "right_firmware": b.right_firmware(),
+        "decides": "nothing: a result's tcb_posture is a warning; snp_tcb_floor is what refuses",
+        "note": "oCCAM's curated baseline, not AMD's word: AMD publishes no TCB status. A generation a bulletin gives no value for is judged unknown, never current"
+    })
+}
+
+/// What a profile says of `cpu_claims.tcb_posture` (TCB-POSTURE, 2026-11-30),
+/// in v2 and v3 alike.
+pub fn tcb_posture_description() -> serde_json::Value {
+    serde_json::json!({
+        "claim": "cpu_claims.tcb_posture",
+        "presence": "optional: absent (never null) from a result whose verifier computed none, every result issued before the field among them",
+        "decides": "nothing: a warning; no result is refused for it, and tcb_status keeps its meaning (NotPublished on SEV_SNP)",
+        "baseline": "{revision, digest}: the bulletin baseline it was judged against, the SHA-256 of its bytes; the discovery document's tcb_baseline publishes the one in service; null when none loaded",
+        "generation": "SEV_SNP only: Milan, Genoa or Turin, from the report's CPUID; absent when unknown",
+        "level": "lowest_of_committed_launch_signing (SEV_SNP: the component-wise minimum of snp_tcb.committed, launch and signing; lowest_of_committed_launch without signing) or intel_tcb_level (TDX: Intel's matched level)",
+        "verdict": "current: every bulletin gives a value for this generation and each is met; behind: at least one is not; unknown: no bulletin, one without a value for this generation, an unknown generation or no baseline, never current for lack of data. TDX: current when Intel's status is UpToDate, else behind",
+        "advisories": "SEV_SNP: one per bulletin of the baseline, {id, status met|behind|no_value, missing: the components required and not met, with the value required}; TDX: one per advisory Intel lists for the matched level, {id, status behind, of_interest: true when the baseline names it}",
+        "meaning": "compliance with oCCAM's baseline, never AMD's or Intel's word on the platform"
+    })
 }
 
 /// What the discovery document says this deployment does NOT guarantee.
@@ -694,6 +792,7 @@ pub fn eat_profile_v3_document(base: &str, result_signer: &str) -> serde_json::V
             "items": gpu_claim_items()
         },
         "gpu_verification": gpu_verification(),
+        "tcb_posture": tcb_posture_description(),
         "revocation": {
             "uri": format!("{base}/.well-known/revocations/{{jti}}"),
             "note": "the token lifetime is also the revocation window: a Relying Party that \
@@ -755,6 +854,10 @@ async fn eat_profile(State(state): State<crate::AppState>) -> impl IntoResponse 
         // What v2 changed, 2026-09-28, built above so this object stays small.
         "measurement": measurement,
         "supersedes": format!("{base}{EAT_PROFILE_V1_PATH}"),
+        // TCB-POSTURE (2026-11-30): a key added to cpu_claims, described
+        // here; no new profile version (the rule `signing` and `intel_tcb`
+        // were added under).
+        "tcb_posture": tcb_posture_description(),
         // The bounds and the default (2026-10-06), where `token_lifetime_secs:
         // 3600` stood: a literal that read as every result's lifetime.
         "result_lifetime": result_lifetime(),

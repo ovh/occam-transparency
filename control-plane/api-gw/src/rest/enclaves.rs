@@ -70,6 +70,12 @@ pub struct ListParams {
     /// or that has no policy (ENCLAVE-PAGE, 2026-11-28). Any other value is
     /// refused 400.
     pub key_mode: Option<String>,
+    /// The verdict of the enclave's newest PASSING record's `tcb_posture`
+    /// (TCB-POSTURE P3b): `current`, `behind`, `unknown`, or `not_assessed`
+    /// for an enclave whose newest pass carries none (or that never
+    /// passed), the one rule of the gauge `occam_enclaves_by_posture`
+    /// ([`NEWEST_PASS_POSTURE_JOIN`]). Any other value is refused 400.
+    pub tcb_posture: Option<String>,
     /// Column to order by. An unrecognised name falls back to `created_at`.
     pub sort_by: Option<String>,
     /// `asc`, or descending for anything else.
@@ -138,6 +144,13 @@ pub struct EnclaveResponse {
     /// secrets stored under it, not attested**: `rest::key_custody`, read
     /// when listed, a label for a person and never a fact a decision rests on.
     pub key_custody: KeyCustody,
+    /// The firmware posture of the enclave's newest PASSING record
+    /// (`attestation_records.tcb_posture`, the result's
+    /// `cpu_claims.tcb_posture` as verifier-svc computed it), null when it
+    /// never passed or its newest pass carries none (TCB-POSTURE P3b). Warn
+    /// only; read from the stored record and recomputed nowhere: the record
+    /// the gauge `occam_enclaves_by_posture` counts.
+    pub tcb_posture: Option<occam_shared::tcb_baseline::TcbPosture>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -257,6 +270,10 @@ pub struct HistoryEntry {
     /// `GET /attestations`: `None` when it passed, `unclassified` for a
     /// refusal recorded with no reason or with one no rule names.
     pub fail_code: Option<FailCode>,
+    /// The record's firmware posture (`attestation_records.tcb_posture`), as
+    /// `GET /attestations` carries it: null on a refusal by the verifier and
+    /// on a record of before (TCB-POSTURE P3b). Warn only.
+    pub tcb_posture: Option<occam_shared::tcb_baseline::TcbPosture>,
 }
 
 /// Register enclave routes.
@@ -319,6 +336,47 @@ fn key_mode_predicate(n: u8) -> String {
     format!("(${n}::text IS NULL OR (${n} = 'undeclared' AND {mode} IS NULL) OR {mode} = ${n})")
 }
 
+/// The `tcb_posture` filter's values: the three verdicts and
+/// `not_assessed`, the gauge's word for an enclave whose newest pass carries
+/// no posture.
+pub const POSTURE_FILTERS: [&str; 4] = ["current", "behind", "unknown", "not_assessed"];
+
+/// The `tcb_posture` filter, trimmed, or the 400's message.
+///
+/// `None` for an absent or empty value: no filter. The case is the API's:
+/// `Behind` is refused, as `GET /attestations?tcb_posture=` refuses it.
+///
+/// # Errors
+///
+/// A value that is none of [`POSTURE_FILTERS`].
+pub fn posture_filter(raw: Option<&str>) -> Result<Option<&'static str>, String> {
+    let Some(value) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    POSTURE_FILTERS
+        .into_iter()
+        .find(|v| *v == value)
+        .map(Some)
+        .ok_or_else(|| format!("tcb_posture {value:?}: current, behind, unknown or not_assessed"))
+}
+
+/// The enclave's newest PASSING record's posture, as `pp.tcb_posture`
+/// (TCB-POSTURE P3b): the record `occam_shared::metrics`'s
+/// `ENCLAVES_BY_POSTURE_SQL` reads for the gauge and the cockpit's counts,
+/// by the same `WHERE` and `ORDER BY` (a test holds the two together), so
+/// that a count and the list it links to select the same record.
+pub const NEWEST_PASS_POSTURE_JOIN: &str = "LEFT JOIN LATERAL (\
+     SELECT r.tcb_posture FROM attestation_records r \
+      WHERE r.enclave_id = e.id AND r.result = 'pass' \
+      ORDER BY r.attested_at DESC LIMIT 1) pp ON TRUE";
+
+/// The SQL predicate of the `tcb_posture` filter bound as `$n`, on
+/// [`NEWEST_PASS_POSTURE_JOIN`]: the gauge's `COALESCE(verdict,
+/// 'not_assessed')`.
+pub fn posture_predicate(n: u8) -> String {
+    format!("(${n}::text IS NULL OR COALESCE(pp.tcb_posture->>'verdict', 'not_assessed') = ${n})")
+}
+
 /// Trim, drop the empties, and canonicalise what the database spells its own
 /// way.
 ///
@@ -367,16 +425,19 @@ async fn count_enclaves(
     tee_type: Option<&str>,
     status: Option<&str>,
     key_mode: Option<&'static str>,
+    posture: Option<&'static str>,
 ) -> (i64,) {
     let count_sql = format!(
         "SELECT COUNT(*) FROM enclaves e \
          LEFT JOIN attestation_records ar ON ar.id = e.last_attestation_id \
+         {NEWEST_PASS_POSTURE_JOIN} \
          WHERE ($1::uuid IS NULL OR e.tenant_id = $1) \
            AND ($2::text IS NULL OR e.node_id ILIKE $2) \
            AND ($3::text IS NULL OR e.tee_type = $3) \
            AND ($4::text IS NULL OR e.status = $4) \
-           AND {}",
-        key_mode_predicate(5)
+           AND {} AND {}",
+        key_mode_predicate(5),
+        posture_predicate(6)
     );
     sqlx::query_as(sqlx::AssertSqlSafe(&*count_sql))
         .bind(scope)
@@ -384,6 +445,7 @@ async fn count_enclaves(
         .bind(tee_type)
         .bind(status)
         .bind(key_mode)
+        .bind(posture)
         .fetch_one(&state.db)
         .await
         .unwrap_or((0,))
@@ -429,15 +491,18 @@ async fn list_enclaves(
         tee_type,
         status,
     } = normalise_filters(&params);
-    let key_mode = match key_mode_filter(params.key_mode.as_deref()) {
-        Ok(m) => m,
+    let (key_mode, posture) = match key_mode_filter(params.key_mode.as_deref())
+        .and_then(|m| posture_filter(params.tcb_posture.as_deref()).map(|p| (m, p)))
+    {
+        Ok(both) => both,
         Err(message) => {
             return error_response(StatusCode::BAD_REQUEST, OccamErrorCode::ValidationFailed, &message)
         }
     };
 
     let total =
-        count_enclaves(&state, scope, search.as_deref(), tee_type.as_deref(), status.as_deref(), key_mode).await;
+        count_enclaves(&state, scope, search.as_deref(), tee_type.as_deref(), status.as_deref(), key_mode, posture)
+            .await;
 
     // SECURITY: an ORDER BY cannot be a bound parameter, so the column is
     // chosen from a fixed set and never interpolated from the request. An
@@ -468,10 +533,12 @@ async fn list_enclaves(
          p.name AS policy_name, \
          ar.policy_id AS evaluated_policy_id, \
          pe.name AS evaluated_policy_name, \
-         lp.jwt AS passed_jwt \
+         lp.jwt AS passed_jwt, \
+         pp.tcb_posture AS passed_posture \
          FROM enclaves e \
          LEFT JOIN attestation_records ar ON ar.id = e.last_attestation_id \
          {NEWEST_PASS_JOIN} \
+         {NEWEST_PASS_POSTURE_JOIN} \
          LEFT JOIN policies p ON p.id = e.policy_id \
          LEFT JOIN policies pe ON pe.id = ar.policy_id \
          WHERE ($1::uuid IS NULL OR e.tenant_id = $1) \
@@ -479,9 +546,11 @@ async fn list_enclaves(
            AND ($5::text IS NULL OR e.tee_type = $5) \
            AND ($6::text IS NULL OR e.status = $6) \
            AND {key_mode_sql} \
+           AND {posture_sql} \
          ORDER BY {order_column} {direction} NULLS LAST, e.id \
          LIMIT $2 OFFSET $3",
-        key_mode_sql = key_mode_predicate(7)
+        key_mode_sql = key_mode_predicate(7),
+        posture_sql = posture_predicate(8)
     );
 
     let result: Result<Vec<EnclaveRow>, _> = sqlx::query_as(sqlx::AssertSqlSafe(&*list_sql))
@@ -492,6 +561,7 @@ async fn list_enclaves(
         .bind(&tee_type)
         .bind(&status)
         .bind(key_mode)
+        .bind(posture)
         .fetch_all(&state.db)
         .await;
 
@@ -554,10 +624,12 @@ async fn get_enclave(
          p.name AS policy_name, \
          ar.policy_id AS evaluated_policy_id, \
          pe.name AS evaluated_policy_name, \
-         lp.jwt AS passed_jwt \
+         lp.jwt AS passed_jwt, \
+         pp.tcb_posture AS passed_posture \
          FROM enclaves e \
          LEFT JOIN attestation_records ar ON ar.id = e.last_attestation_id \
          {NEWEST_PASS_JOIN} \
+         {NEWEST_PASS_POSTURE_JOIN} \
          LEFT JOIN policies p ON p.id = e.policy_id \
          LEFT JOIN policies pe ON pe.id = ar.policy_id \
          WHERE e.id = $1 AND ($2::uuid IS NULL OR e.tenant_id = $2)"
@@ -1253,7 +1325,7 @@ async fn enclave_history(
     let result: Result<Vec<HistoryRow>, _> = sqlx::query_as(
         "SELECT id, enclave_id, \
          (result = 'pass') AS passed, \
-         tcb_status, attested_at AS created_at, latency_ms, fail_reason \
+         tcb_status, attested_at AS created_at, latency_ms, fail_reason, tcb_posture \
          FROM attestation_records \
          WHERE enclave_id = $1 AND ($4::uuid IS NULL OR tenant_id = $4) \
          ORDER BY attested_at DESC \
@@ -1316,6 +1388,8 @@ struct EnclaveRow {
     evaluated_policy_id: Option<Uuid>,
     evaluated_policy_name: Option<String>,
     passed_jwt: Option<String>,
+    /// [`NEWEST_PASS_POSTURE_JOIN`]'s record's posture.
+    passed_posture: Option<sqlx::types::Json<serde_json::Value>>,
 }
 
 /// The responses of `rows`, each with its derived role, the tenants' k8s
@@ -1361,6 +1435,7 @@ impl EnclaveRow {
             evaluated_policy_id: row.evaluated_policy_id,
             evaluated_policy_name: row.evaluated_policy_name,
             measurement: row.passed_jwt.as_deref().and_then(result_measurement),
+            tcb_posture: posture_of(row.passed_posture),
             created_at: row.created_at,
             updated_at: row.updated_at,
         }
@@ -1376,6 +1451,15 @@ struct HistoryRow {
     created_at: DateTime<Utc>,
     latency_ms: Option<i32>,
     fail_reason: Option<String>,
+    tcb_posture: Option<sqlx::types::Json<serde_json::Value>>,
+}
+
+/// A stored posture, read; `None` when absent or when it does not read as
+/// one (a record is never refused for its warning).
+fn posture_of(
+    stored: Option<sqlx::types::Json<serde_json::Value>>,
+) -> Option<occam_shared::tcb_baseline::TcbPosture> {
+    stored.and_then(|v| serde_json::from_value(v.0).ok())
 }
 
 impl From<HistoryRow> for HistoryEntry {
@@ -1398,6 +1482,7 @@ impl From<HistoryRow> for HistoryEntry {
             latency_ms: row.latency_ms.map(i64::from),
             fail_reason: row.fail_reason,
             fail_code,
+            tcb_posture: posture_of(row.tcb_posture),
         }
     }
 }
@@ -1687,7 +1772,9 @@ mod key_mode_filter_tests {
         // Read with its whitespace folded, so that neither the indentation nor a
         // checkout's line endings are part of what is held.
         let flat = source.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(flat.contains("LEFT JOIN attestation_records ar ON ar.id = e.last_attestation_id \\ WHERE ($1::uuid IS NULL"));
+        assert!(flat.contains(
+            "LEFT JOIN attestation_records ar ON ar.id = e.last_attestation_id \\ {NEWEST_PASS_POSTURE_JOIN} \\ WHERE ($1::uuid IS NULL"
+        ));
     }
 }
 
@@ -1706,6 +1793,7 @@ mod history_tests {
             created_at: chrono::Utc::now(),
             latency_ms,
             fail_reason: None,
+            tcb_posture: None,
         };
         assert_eq!(HistoryEntry::from(row(Some(42))).latency_ms, Some(42));
         assert_eq!(HistoryEntry::from(row(None)).latency_ms, None);
@@ -1725,6 +1813,7 @@ mod history_tests {
             created_at: chrono::Utc::now(),
             latency_ms: Some(7),
             fail_reason: fail_reason.map(str::to_owned),
+            tcb_posture: None,
         };
         let failed = HistoryEntry::from(row(false, Some(REASON)));
         assert_eq!(failed.status, "failure");
@@ -1750,6 +1839,7 @@ mod history_tests {
             created_at: chrono::Utc::now(),
             latency_ms: Some(7),
             fail_reason: fail_reason.map(str::to_owned),
+            tcb_posture: None,
         };
         let tcb = HistoryEntry::from(row(false, Some("TCB status not acceptable per policy")));
         assert_eq!(tcb.fail_code, Some(FailCode::TcbStatusNotAccepted));
@@ -1912,6 +2002,7 @@ mod role_tests {
             evaluated_policy_id: None,
             evaluated_policy_name: None,
             passed_jwt: None,
+            passed_posture: None,
         }
     }
 
@@ -2096,5 +2187,119 @@ mod polleak_tests {
         assert_eq!(ask(policy_of[1], None).await.0, StatusCode::BAD_REQUEST, "the administrator's view");
         pool.close().await;
         let _ = sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE IF EXISTS {name}"))).execute(&admin).await;
+    }
+}
+
+/// TCB-POSTURE P3b: the listing's posture, read from the newest passing
+/// record the gauge counts, and its `tcb_posture` filter.
+#[cfg(test)]
+mod posture_tests {
+    use super::*;
+
+    /// The four values exactly, trimmed; empty is no filter; anything else
+    /// refused with the values named.
+    #[test]
+    fn the_posture_filter_takes_four_values_and_refuses_the_rest() {
+        assert_eq!(posture_filter(None), Ok(None));
+        assert_eq!(posture_filter(Some("  ")), Ok(None));
+        for value in POSTURE_FILTERS {
+            assert_eq!(posture_filter(Some(value)), Ok(Some(value)));
+            assert_eq!(posture_filter(Some(&format!(" {value} "))), Ok(Some(value)));
+        }
+        for bad in ["Behind", "vulnerable", "current,behind", "none"] {
+            let message = posture_filter(Some(bad)).expect_err("refused");
+            assert!(message.contains("not_assessed") && message.contains(bad), "{message}");
+        }
+        assert_eq!(&POSTURE_FILTERS[..3], &["current", "behind", "unknown"]);
+    }
+
+    /// The join reads the record the gauge reads: its `WHERE` and its
+    /// `ORDER BY`, aliases aside; the predicate the gauge's `COALESCE`.
+    #[test]
+    fn the_join_reads_the_record_the_gauge_counts() {
+        let gauge = occam_shared::metrics::ENCLAVES_BY_POSTURE_SQL.replace("ar.", "r.");
+        let gauge = gauge.split_whitespace().collect::<Vec<_>>().join(" ");
+        let join = NEWEST_PASS_POSTURE_JOIN.split_whitespace().collect::<Vec<_>>().join(" ");
+        let core = "WHERE r.enclave_id = e.id AND r.result = 'pass' ORDER BY r.attested_at DESC LIMIT 1)";
+        assert!(gauge.contains(core), "{gauge}");
+        assert!(join.contains(core), "{join}");
+        assert!(gauge.contains("COALESCE(p.verdict, 'not_assessed')"), "{gauge}");
+        assert!(gauge.contains("r.tcb_posture->>'verdict' AS verdict"), "{gauge}");
+        let p = posture_predicate(8);
+        assert_eq!(p, "($8::text IS NULL OR COALESCE(pp.tcb_posture->>'verdict', 'not_assessed') = $8)");
+        let source = include_str!("enclaves.rs");
+        let production = source.split("mod posture_tests").next().unwrap_or_default();
+        assert!(production.contains("posture_predicate(6)") && production.contains("posture_predicate(8)"));
+        assert_eq!(production.matches("pp.tcb_posture AS passed_posture").count(), 2, "the listing and the detail");
+    }
+
+    fn row(passed_posture: Option<serde_json::Value>) -> EnclaveRow {
+        EnclaveRow {
+            id: Uuid::from_u128(1),
+            tenant_id: Uuid::from_u128(2),
+            node_id: "node-1".to_owned(),
+            region: "eu-west-gra".to_owned(),
+            tee_type: "SEV_SNP".to_owned(),
+            status: "verified".to_owned(),
+            last_attestation_at: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            policy_id: None,
+            tcb_status: None,
+            policy_name: None,
+            evaluated_policy_id: None,
+            evaluated_policy_name: None,
+            passed_jwt: None,
+            passed_posture: passed_posture.map(sqlx::types::Json),
+        }
+    }
+
+    /// The stored posture reaches the response, present and null when none,
+    /// and a stored value that does not read is null, never a refusal.
+    #[test]
+    fn the_response_carries_the_newest_pass_posture() {
+        let behind = serde_json::json!({"baseline": null, "generation": "Turin",
+            "level": "lowest_of_committed_launch_signing", "verdict": "behind",
+            "advisories": [{"id": "AMD-SB-3059", "status": "behind", "missing": {"snp": 8}}]});
+        let none = row(None).into_response(&K8sJoins::default(), &KeyCustodies::default());
+        assert!(none.tcb_posture.is_none());
+        let json = serde_json::to_value(&none).expect("json");
+        assert!(json.get("tcb_posture").is_some_and(serde_json::Value::is_null), "{json}");
+        let got = row(Some(behind.clone())).into_response(&K8sJoins::default(), &KeyCustodies::default());
+        let p = got.tcb_posture.expect("a posture");
+        assert_eq!(p.verdict, occam_shared::tcb_baseline::PostureVerdict::Behind);
+        assert_eq!(serde_json::to_value(&p).expect("json"), behind);
+        let junk = row(Some(serde_json::json!({"verdict": "vulnerable"})))
+            .into_response(&K8sJoins::default(), &KeyCustodies::default());
+        assert!(junk.tcb_posture.is_none());
+    }
+
+    /// A history entry carries its record's posture, present and null on a
+    /// record without one.
+    #[test]
+    fn a_history_entry_carries_its_posture() {
+        let at = Utc::now();
+        let entry = |p: Option<serde_json::Value>| {
+            HistoryEntry::from(HistoryRow {
+                id: Uuid::nil(),
+                enclave_id: Uuid::nil(),
+                passed: true,
+                tcb_status: "NotPublished".to_owned(),
+                created_at: at,
+                latency_ms: None,
+                fail_reason: None,
+                tcb_posture: p.map(sqlx::types::Json),
+            })
+        };
+        let current = serde_json::json!({"baseline": null, "level": "intel_tcb_level",
+            "verdict": "current", "advisories": []});
+        assert_eq!(
+            entry(Some(current)).tcb_posture.map(|p| p.verdict),
+            Some(occam_shared::tcb_baseline::PostureVerdict::Current)
+        );
+        let json = serde_json::to_value(entry(None)).expect("json");
+        assert!(json.get("tcb_posture").is_some_and(serde_json::Value::is_null), "{json}");
+        let source = include_str!("enclaves.rs");
+        assert!(source.contains("latency_ms, fail_reason, tcb_posture \\"), "the history reads the column");
     }
 }

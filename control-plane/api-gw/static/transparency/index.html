@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-dY7JyXx9v0XHejn/BF6wU78/97MohIV3JVmvEAhAuW4=' 'sha256-z56navOSgBls9R4W2yADsWXSYO2JLUG5WNkW4PJJDrE='; style-src 'sha256-hl95LW+4fcGXBP8Tiwhqs40YJ3tkIdZ8ReNd0DZxPP8=' 'sha256-2E9AhH4nSv8LYN2z4DnrFylZ01Yx7DD+XFcX9adMzgs='; img-src data:; font-src data:; connect-src 'self' https://occam-storage-eu-west-gra.s3.gra.io.cloud.ovh.net; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-Qa6m9tGghKPBeBlV4y04ZcQ6L6uHNjeNombCFz88Euk=' 'sha256-BBpIh3w/rRZOElssky4HQ+5DzNcI26ZnqhHhPxb/AYU='; style-src 'sha256-hl95LW+4fcGXBP8Tiwhqs40YJ3tkIdZ8ReNd0DZxPP8=' 'sha256-NlqvCMWRKIzgmJBXvBOoAbqcuim0zSGnCSS9GWvPF3o='; img-src data:; font-src data:; connect-src 'self' https://occam-storage-eu-west-gra.s3.gra.io.cloud.ovh.net; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <title>oCCAM · transparency</title>
 <style>
@@ -328,6 +328,15 @@ table.proofs .pv-n { color: var(--bad); background: var(--bad-bg); }
 table.proofs .pv-p { color: var(--warn); background: var(--warn-bg); }
 table.proofs .pv-why { font-size: .85rem; color: var(--ink-dim); }
 table.claims th { color: var(--ink-dim); font-weight: 600; background: var(--surface-2); }
+/* the security bulletins (TCB-POSTURE Q12): one table per bulletin and the right firmware per generation, each scrolled inside its box on a phone */
+.bl-entry { margin: 16px 0 6px; }
+.tp h4, .bl-entry h4 { font: 600 1rem/1.3 var(--sans); margin: 14px 0 4px; }
+table.bl { width: 100%; min-width: 560px; border-collapse: collapse; font-size: .88rem; }
+table.bl th, table.bl td { padding: 8px 12px; border-bottom: 1px solid var(--line); vertical-align: top; text-align: left; overflow-wrap: anywhere; }
+table.bl tbody tr:last-child th, table.bl tbody tr:last-child td { border-bottom: 0; }
+table.bl thead th { color: var(--ink-dim); font-weight: 600; background: var(--surface-2); white-space: nowrap; overflow-wrap: normal; }
+table.bl tbody th { font-weight: 600; }
+.na { color: var(--ink-dim); font-style: italic; }
 @media (max-width: 640px) {
   dl.kv { grid-template-columns: minmax(0, 1fr); }
   dl.kv dt { margin-top: 6px; }
@@ -469,6 +478,10 @@ table.claims th { color: var(--ink-dim); font-weight: 600; background: var(--sur
   <div id="tp-record"></div>
   <h3><span class="en">The discovery document</span><span class="fr">Le document de découverte</span></h3>
   <div id="tp-discovery"><p class="muted"><span class="en">Reading...</span><span class="fr">Lecture...</span></p></div>
+  <h3 id="bulletins"><span class="en">Security bulletins and the firmware to run</span><span class="fr">Bulletins de sécurité et micrologiciel à faire tourner</span></h3>
+  <p class="muted"><span class="en">Read by your browser from the discovery document's </span><span class="fr">Lu par votre navigateur dans le </span><code>tcb_baseline</code><span class="en">: the vendors' security bulletins oCCAM's baseline holds, and per AMD generation the firmware that meets them. oCCAM's reading of the bulletins, not AMD's or Intel's word. It refuses nothing: a result below it is marked behind, and the floor X is what refuses.</span><span class="fr"> du document de découverte : les bulletins de sécurité des fabricants que tient le référentiel d'oCCAM, et par génération AMD le micrologiciel qui les satisfait. La lecture des bulletins par oCCAM, pas la parole d'AMD ou d'Intel. Il ne refuse rien : un résultat en dessous est marqué en retard, et c'est le plancher X qui refuse.</span></p>
+  <div class="state" id="bl-state" data-state="pending" aria-live="polite"><span class="en">Reading the discovery document...</span><span class="fr">Lecture du document de découverte...</span></div>
+  <div id="tp-bulletins"></div>
 
   <h2 id="log"><span class="en">3. The release log</span><span class="fr">3. Le journal des publications</span></h2>
   <p class="muted"><span class="en">Read from the bucket and verified in your browser as the SDK's <code>occam.release_log</code> does: each statement's and each head's ECDSA P-256 signature, each payload its canonical JSON, each head's root recomputed (RFC 9162). The key is read from the same bucket: what makes it the release key is its id, which you obtain outside this service and type below.</span><span class="fr">Lu dans le seau et vérifié dans votre navigateur comme le fait <code>occam.release_log</code> du SDK : la signature ECDSA P-256 de chaque déclaration et de chaque tête, chaque contenu en JSON canonique, la racine de chaque tête recalculée (RFC 9162). La clé est lue dans le même seau : ce qui en fait la clé de publication, c'est son identifiant, que vous obtenez hors de ce service et saisissez ci-dessous.</span></p>
@@ -776,6 +789,271 @@ result = verify(token, jwks, VerifyOptions(issuer=ISSUER, audience=AUDIENCE, exp
   function resultSigner(json) {
     var m = isObject(json) ? json.result_signer : null;
     return m === "tee" || m === "okms" ? m : null;
+  }
+  // The decision plane's own firmware posture beside the floor X (TCB-POSTURE P3b): the discovery
+  // document's snp_tcb_floor (what refuses) and decision_plane_tcb_posture (each live guest's SEV-SNP
+  // report judged against tcb_baseline, warn only). The service's reading: a visitor recomputes it from
+  // the guest's signer evidence and the published baseline. guests null: none published (okms, or an
+  // older service).
+  function dpPosture(json) {
+    var o = isObject(json) ? json : {};
+    var floor = isObject(o.snp_tcb_floor) && typeof o.snp_tcb_floor.configured === "string" ? o.snp_tcb_floor.configured : null;
+    var revision = isObject(o.tcb_baseline) && typeof o.tcb_baseline.revision === "number" ? o.tcb_baseline.revision : null;
+    var d = o.decision_plane_tcb_posture, guests = null;
+    if (isObject(d) && Array.isArray(d.guests)) {
+      guests = [];
+      d.guests.forEach(function (g) {
+        if (!isObject(g) || typeof g.kid !== "string") return;
+        var p = isObject(g.tcb_posture) ? g.tcb_posture : null;
+        var verdict = p && (p.verdict === "current" || p.verdict === "behind" || p.verdict === "unknown") ? p.verdict : null;
+        var behind = p && Array.isArray(p.advisories) ? p.advisories.filter(function (a) {
+          return isObject(a) && a.status === "behind" && typeof a.id === "string";
+        }).map(function (a) { return a.id; }) : [];
+        guests.push({ kid: g.kid, thisGuest: g.this_guest === true, verdict: verdict, behind: behind,
+          generation: p && typeof p.generation === "string" ? p.generation : null });
+      });
+    }
+    return { floor: floor, baselineRevision: revision, guests: guests };
+  }
+  // The security bulletins of the baseline and the firmware each generation must run (TCB-POSTURE Q12,
+  // 2026-11-30, the user's decision: public, and rock solid): read from the discovery document's
+  // tcb_baseline (rest::well_known::tcb_baseline_document), never a copy kept in this page. Strict: a key
+  // the page does not know is ignored, a value it cannot read is "not available" (na), never guessed, and
+  // the whole section says why when the baseline itself cannot be read. Every value reaches the page as
+  // text (textContent); a source becomes a link only when it is an https address on amd.com or intel.com
+  // (VENDOR_URL), else it is shown as text.
+  var BL_GENERATIONS = ["Milan", "Genoa", "Turin"];
+  var BL_COMPONENTS = ["fmc", "bl", "tee", "snp", "ucode"];
+  var BL_SCHEMA = "occam-tcb-baseline/v1";
+  var BL_MAX = { entries: 64, cves: 32, names: 16, ids: 64, summary: 400, source: 300, rows: 8 };
+  // A vendor's own page: https, a host that is amd.com or intel.com or one of their subdomains (lower case,
+  // no port, no user), a path of URL characters, nothing after it (no query, no fragment).
+  var VENDOR_URL = /^https:\/\/(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*(?:amd|intel)\.com(?:\/[A-Za-z0-9._~%!$&()*+,;=:@\/-]*)?$/;
+  // Characters a published text may not carry: C0 and C1 controls, DEL, the bidirectional controls, the
+  // zero-width characters and the line and paragraph separators (a text that reorders or hides itself).
+  var BL_UNSAFE = /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/;
+  function blHas(o, k) { return Object.prototype.hasOwnProperty.call(o, k); }
+  function blText(v, max) {
+    return typeof v === "string" && v.length > 0 && v.length <= max && !BL_UNSAFE.test(v) && v.trim() === v ? v : null;
+  }
+  // YYYY-MM-DD, a real day of the calendar.
+  function blDate(v) {
+    var m = typeof v === "string" ? /^(\d{4})-(\d{2})-(\d{2})$/.exec(v) : null;
+    if (!m) return null;
+    var d = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3]));
+    return d.getUTCFullYear() === +m[1] && d.getUTCMonth() === +m[2] - 1 && d.getUTCDate() === +m[3] ? v : null;
+  }
+  function vendorLink(v) {
+    return typeof v === "string" && v.length <= BL_MAX.source && VENDOR_URL.test(v) && linkable(v) ? v : null;
+  }
+  // A firmware's name (a PI package, a SEV version): {kind: "value", value}, {kind: "none"} for null, else na.
+  function blName(v) {
+    if (v === null) return { kind: "none" };
+    return typeof v === "string" && /^[A-Za-z0-9][A-Za-z0-9 ._()+-]{0,63}$/.test(v) && !/ {2}| $/.test(v)
+      ? { kind: "value", value: v } : { kind: "na" };
+  }
+  // TCB components: {kind: "value", parts: [[name, n], ...]} in the order fmc bl tee snp ucode, {kind:
+  // "none"} for null (no value given), else na: not an object, a component that is not an integer of 0 to
+  // 255, or none at all. A key that is no component is ignored.
+  function blComponents(v) {
+    if (v === null) return { kind: "none" };
+    if (!isObject(v)) return { kind: "na" };
+    var parts = [];
+    for (var i = 0; i < BL_COMPONENTS.length; i++) {
+      var c = BL_COMPONENTS[i];
+      if (!blHas(v, c)) continue;
+      var n = v[c];
+      if (typeof n !== "number" || Math.floor(n) !== n || n < 0 || n > 255) return { kind: "na" };
+      parts.push([c, n]);
+    }
+    return parts.length ? { kind: "value", parts: parts } : { kind: "na" };
+  }
+  function componentsText(c) {
+    return c.parts.map(function (p) { return p[0] + " >= " + p[1]; }).join(", ");
+  }
+  // A list of identifiers: every item matching re, at most max, each once; null (na) otherwise.
+  function blIds(v, re, max) {
+    if (!Array.isArray(v) || v.length > max) return null;
+    var out = [];
+    for (var i = 0; i < v.length; i++) {
+      if (typeof v[i] !== "string" || !re.test(v[i])) return null;
+      if (out.indexOf(v[i]) < 0) out.push(v[i]);
+    }
+    return out;
+  }
+  function blNames(v) {
+    if (!Array.isArray(v) || v.length > BL_MAX.names) return null;
+    var out = [];
+    for (var i = 0; i < v.length; i++) {
+      var n = blName(v[i]);
+      if (n.kind !== "value") return null;
+      out.push(n.value);
+    }
+    return out;
+  }
+  var BULLETIN_ID = /^AMD-SB-[0-9]{1,7}$/, CVE_ID = /^CVE-[0-9]{4}-[0-9]{4,8}$/, INTEL_ID = /^INTEL-SA-[0-9]{1,8}$/;
+  // One bulletin, or null when it has no readable id (then it is counted, never shown half-read).
+  function bulletinEntry(e) {
+    if (!isObject(e) || typeof e.id !== "string" || !BULLETIN_ID.test(e.id)) return null;
+    var fixed = null;
+    if (isObject(e.fixed)) {
+      fixed = [];
+      BL_GENERATIONS.forEach(function (g) {
+        if (!blHas(e.fixed, g)) return;
+        var f = e.fixed[g];
+        fixed.push(isObject(f) ? { generation: g, firmware: blName(blHas(f, "firmware") ? f.firmware : undefined),
+          sevFirmware: blName(blHas(f, "sev_firmware") ? f.sev_firmware : undefined), min: blComponents(blHas(f, "min") ? f.min : undefined) }
+          : { generation: g, firmware: { kind: "na" }, sevFirmware: { kind: "na" }, min: { kind: "na" } });
+      });
+    }
+    var src = typeof e.source === "string" ? e.source : null;
+    return {
+      id: e.id,
+      cves: blIds(e.cves, CVE_ID, BL_MAX.cves),
+      published: e.published === null ? { kind: "none" } : blDate(e.published) ? { kind: "value", value: e.published } : { kind: "na" },
+      summary: blText(e.summary, BL_MAX.summary),
+      source: { href: vendorLink(src), text: blText(src, BL_MAX.source) },
+      fixed: fixed
+    };
+  }
+  function firmwareRow(r) {
+    if (!isObject(r) || BL_GENERATIONS.indexOf(r.generation) < 0) return null;
+    return { generation: r.generation, min: blComponents(blHas(r, "min") ? r.min : undefined),
+      firmware: blNames(r.firmware), sevFirmware: blNames(r.sev_firmware),
+      bulletins: blIds(r.bulletins, BULLETIN_ID, BL_MAX.ids), withoutValue: blIds(r.bulletins_without_value, BULLETIN_ID, BL_MAX.ids) };
+  }
+  function unavailable(state, fr, en) { return { state: state, fr: fr, en: en }; }
+  // The discovery document's tcb_baseline, read: state "ok" with what can be shown, else "unread" (the
+  // document not read), "absent" (no key: an older service), "unloaded" (null: the service's own baseline
+  // did not load) or "malformed" (named by the key that is not what the service writes).
+  function bulletins(status, json) {
+    var why = status === "ERR" ? " (network error)." : typeof status === "number" ? " (HTTP " + status + ")." : ".";
+    var whyFr = status === "ERR" ? " (erreur réseau)." : typeof status === "number" ? " (HTTP " + status + ")." : ".";
+    if (status !== 200 || !isObject(json)) return unavailable("unread",
+      "Les bulletins ne sont pas disponibles : le document de découverte n'a pas été lu" + whyFr,
+      "The bulletins are not available: the discovery document was not read" + why);
+    if (!blHas(json, "tcb_baseline")) return unavailable("absent",
+      "Les bulletins ne sont pas disponibles : ce service ne publie aucun tcb_baseline.",
+      "The bulletins are not available: this service publishes no tcb_baseline.");
+    var b = json.tcb_baseline;
+    if (b === null) return unavailable("unloaded",
+      "Les bulletins ne sont pas disponibles : tcb_baseline est null, le référentiel du service ne s'est pas chargé.",
+      "The bulletins are not available: tcb_baseline is null, the service's baseline did not load.");
+    var bad = function (key) {
+      return unavailable("malformed", "Les bulletins ne sont pas disponibles : tcb_baseline n'est pas lisible (" + key + ").",
+        "The bulletins are not available: tcb_baseline cannot be read (" + key + ").");
+    };
+    if (!isObject(b)) return bad("tcb_baseline");
+    if (b.schema !== BL_SCHEMA) return bad("schema");
+    if (typeof b.revision !== "number" || Math.floor(b.revision) !== b.revision || b.revision < 1 || b.revision > 4294967295) return bad("revision");
+    if (!blDate(b.issued)) return bad("issued");
+    if (typeof b.digest !== "string" || !/^[0-9a-f]{64}$/.test(b.digest)) return bad("digest");
+    if (!Array.isArray(b.amd) || b.amd.length > BL_MAX.entries) return bad("amd");
+    var entries = [], dropped = 0;
+    b.amd.forEach(function (e) {
+      var r = bulletinEntry(e);
+      if (!r || entries.some(function (x) { return x.id === r.id; })) dropped++;
+      else entries.push(r);
+    });
+    var rows = null, rowsDropped = 0;
+    if (Array.isArray(b.right_firmware) && b.right_firmware.length <= BL_MAX.rows) {
+      rows = [];
+      b.right_firmware.forEach(function (r) {
+        var row = firmwareRow(r);
+        if (!row || rows.some(function (x) { return x.generation === row.generation; })) rowsDropped++;
+        else rows.push(row);
+      });
+    }
+    return { state: "ok", revision: b.revision, issued: b.issued, digest: b.digest, entries: entries, dropped: dropped,
+      rightFirmware: rows, rowsDropped: rowsDropped,
+      intel: blIds(b.intel_advisories_of_interest, INTEL_ID, BL_MAX.ids) };
+  }
+  // How the baseline relates to the floor X and to the decision plane's own posture, said only from what the
+  // document carries: lines of {tone: "warn" | "info", fr, en}. The floor refuses; the baseline warns. Where
+  // the decision plane's guests are behind a bulletin, the line names the bulletin, how many guests, and the
+  // firmware the baseline names for their generation; whether a BIOS carrying it is available for the hosts
+  // is not in the document, and the line says that the document does not say it.
+  function bulletinRelation(json, bl) {
+    var o = isObject(json) ? json : {}, lines = [];
+    var say = function (tone, fr, en) { lines.push({ tone: tone, fr: fr, en: en }); };
+    // the floor X
+    var f = o.snp_tcb_floor, floor = null;
+    if (!blHas(o, "snp_tcb_floor")) say("info", "Le document de découverte ne nomme aucun snp_tcb_floor : le plancher X n'est pas connu ici.",
+      "The discovery document names no snp_tcb_floor: the floor X is not known here.");
+    else if (f === null) say("info", "Aucun plancher SEV-SNP (X) n'est configuré : rien n'est refusé pour son TCB. Ce référentiel ne refuse rien non plus : un résultat en dessous est marqué en retard.",
+      "No SEV-SNP floor (X) is configured: nothing is refused for its TCB. This baseline refuses nothing either: a result below it is marked behind.");
+    else if (!isObject(f) || blText(f.configured, 64) === null) say("warn", "snp_tcb_floor n'est pas lisible.", "snp_tcb_floor cannot be read.");
+    else if (f.components === null) say("warn", "Le plancher configuré ne s'analyse pas : selon le document, toute attestation SEV-SNP est alors refusée.",
+      "The floor configured does not parse: as the document says, every SEV-SNP attestation is then refused.");
+    else {
+      var fc = blComponents(f.components);
+      if (fc.kind !== "value") say("warn", "Les composants du plancher ne sont pas lisibles.", "The floor's components cannot be read.");
+      else {
+        floor = {}; fc.parts.forEach(function (p) { floor[p[0]] = p[1]; });
+        say("info", "Le plancher X (" + f.configured + ") refuse un rapport en dessous de lui. Ce référentiel ne refuse rien : un résultat sous son minimum est accepté et marqué en retard.",
+          "The floor X (" + f.configured + ") refuses a report below it. This baseline refuses nothing: a result below its minimum is accepted and marked behind.");
+      }
+    }
+    if (floor && bl.state === "ok" && bl.rightFirmware) bl.rightFirmware.forEach(function (r) {
+      if (r.min.kind !== "value") return;
+      var above = r.min.parts.filter(function (p) { return !blHas(floor, p[0]) || floor[p[0]] < p[1]; });
+      if (!above.length) { say("info", r.generation + " : le plancher X exige déjà ce que demande le référentiel.", r.generation + ": the floor X already requires what the baseline asks."); return; }
+      var asks = function (none) {
+        return above.map(function (p) { return p[0] + " >= " + p[1] + " (X: " + (blHas(floor, p[0]) ? p[0] + " >= " + floor[p[0]] : none) + ")"; }).join(", ");
+      };
+      say("info", r.generation + " : le référentiel demande " + asks("non contraint") + " ; une plateforme " + r.generation + " entre les deux est acceptée et marquée en retard.",
+        r.generation + ": the baseline asks " + asks("not constrained") + "; a " + r.generation + " platform between the two is accepted and marked behind.");
+    });
+    // the decision plane's own guests (dpPosture's reading, the same guests in the same order)
+    var dp = dpPosture(o);
+    if (!dp.guests) {
+      say("info", "La posture du plan de décision lui-même n'est pas publiée ici (résultats signés par OKMS, ou service plus ancien).",
+        "The decision plane's own posture is not published here (results signed by OKMS, or an older service).");
+      return lines;
+    }
+    if (!dp.guests.length) { say("info", "Aucune posture d'invité du plan de décision n'est publiée.", "No decision-plane guest's posture is published."); return lines; }
+    var n = dp.guests.length, groups = {}, order = [], unknown = 0, none = 0, current = 0, unnamed = 0, otherRevision = 0;
+    var raw = o.decision_plane_tcb_posture.guests.filter(function (g) { return isObject(g) && typeof g.kid === "string"; });
+    dp.guests.forEach(function (g, i) {
+      var p = isObject(raw[i].tcb_posture) ? raw[i].tcb_posture : null;
+      if (p && isObject(p.baseline) && typeof p.baseline.revision === "number" && bl.state === "ok" && p.baseline.revision !== bl.revision) otherRevision++;
+      if (g.verdict === "current") current++;
+      else if (g.verdict === "unknown") unknown++;
+      else if (g.verdict === null) none++;
+      else {
+        var ids = g.behind.filter(function (id) { return BULLETIN_ID.test(id); });
+        if (!ids.length) unnamed++;
+        ids.forEach(function (id) {
+          var key = id + "|" + (g.generation || "");
+          if (!blHas(groups, key)) { groups[key] = { id: id, generation: g.generation, count: 0 }; order.push(key); }
+          groups[key].count++;
+        });
+      }
+    });
+    order.forEach(function (key) {
+      var gr = groups[key], gen = BL_GENERATIONS.indexOf(gr.generation) >= 0 ? gr.generation : null;
+      var entry = bl.state === "ok" ? bl.entries.filter(function (e) { return e.id === gr.id; })[0] : null;
+      var fix = entry && entry.fixed && gen ? entry.fixed.filter(function (x) { return x.generation === gen; })[0] : null;
+      var head = "Le plan de décision tourne sur une plateforme en retard sur " + gr.id + (gen ? " (" + gen + ")" : " (génération inconnue)") + " : " + gr.count + " invité(s) sur " + n + ".";
+      var headEn = "The decision plane runs on a platform behind " + gr.id + (gen ? " (" + gen + ")" : " (generation not known)") + ": " + gr.count + " of " + n + " guest(s).";
+      var names = [];
+      if (fix && fix.firmware.kind === "value") names.push("PI " + fix.firmware.value);
+      if (fix && fix.sevFirmware.kind === "value") names.push(fix.sevFirmware.value);
+      if (fix && fix.min.kind === "value") names.push("TCB " + componentsText(fix.min));
+      var tail = names.length ? " Le correctif que le référentiel nomme pour " + gen + " : " + names.join(", ") + "." : " Le référentiel publié ne nomme aucun correctif lisible pour cette génération.";
+      var tailEn = names.length ? " The fix the baseline names for " + gen + ": " + names.join(", ") + "." : " The published baseline names no readable fix for this generation.";
+      say("warn", head + tail + " Qu'un BIOS qui le porte soit disponible pour ces hôtes, ce document ne le dit pas.",
+        headEn + tailEn + " Whether a BIOS carrying it is available for these hosts, this document does not say.");
+    });
+    if (unnamed) say("warn", unnamed + " invité(s) sur " + n + " en retard, sans bulletin lisible nommé.", unnamed + " of " + n + " guest(s) behind, no readable bulletin named.");
+    if (unknown) say("info", unknown + " invité(s) sur " + n + " : posture inconnue, les données ne permettent pas de dire à jour.",
+      unknown + " of " + n + " guest(s): posture unknown, the data does not allow saying current.");
+    if (none) say("info", none + " invité(s) sur " + n + " : aucune posture calculée.", none + " of " + n + " guest(s): no posture computed.");
+    if (current === n) say("info", "Chaque invité publié du plan de décision est à jour au regard du référentiel.",
+      "Every published decision-plane guest is current against the baseline.");
+    if (otherRevision) say("info", otherRevision + " invité(s) jugé(s) contre une autre révision du référentiel que celle affichée.",
+      otherRevision + " guest(s) judged against another baseline revision than the one shown.");
+    return lines;
   }
   // The commands of section 5, for this origin and the measurement the visitor holds (or the one in
   // service, or a placeholder), the issuer the discovery document names.
@@ -1259,14 +1537,15 @@ result = verify(token, jwks, VerifyOptions(issuer=ISSUER, audience=AUDIENCE, exp
     referenceFromFragment: referenceFromFragment, bundleRecord: bundleRecord, judgeBundle: judgeBundle,
     bundleCommand: bundleCommand, BUNDLE_FILES: BUNDLE_FILES, DEFAULT_LANG: DEFAULT_LANG, FOLDER_NOTE: FOLDER_NOTE, linkable: linkable,
     referenceOf: referenceOf, downloads: downloads, humanSize: humanSize, releaseLog: releaseLog,
-    resultSigner: resultSigner, commands: commands, TRANSPARENCY_REPO: TRANSPARENCY_REPO, transparencyTag: transparencyTag,
+    resultSigner: resultSigner, dpPosture: dpPosture, commands: commands, TRANSPARENCY_REPO: TRANSPARENCY_REPO, transparencyTag: transparencyTag,
     RELEASE_LOG_ORIGIN: RELEASE_LOG_ORIGIN, canonicalJson: canonicalJson, releaseKeyOf: releaseKeyOf,
     verifyStatement: verifyStatement, verifyHead: verifyHead, leafHash: leafHash, mth: mth,
     releaseLogBase: releaseLogBase, fetchReleaseLog: fetchReleaseLog, readReleaseLog: readReleaseLog,
     judgeReleaseLog: judgeReleaseLog, entriesNaming: entriesNaming, isRetired: isRetired, releaseLogFiles: releaseLogFiles,
     releaseLogCommands: releaseLogCommands, judgeNewestBundle: judgeNewestBundle, copyOf: copyOf,
     serviceOf: serviceOf, regionOf: regionOf, judgeCopyBundle: judgeCopyBundle, releaseLogSource: releaseLogSource,
-    newerCopy: newerCopy
+    newerCopy: newerCopy, bulletins: bulletins, bulletinRelation: bulletinRelation, vendorLink: vendorLink,
+    componentsText: componentsText
   };
 })(typeof window !== "undefined" ? window : globalThis);
 </script>
@@ -1570,8 +1849,139 @@ result = verify(token, jwks, VerifyOptions(issuer=ISSUER, audience=AUDIENCE, exp
       box.appendChild(link(here + "/transparency/" + newer + "/index.html", newer.slice(0, 16) + "..."));
     }
   }
+  // Each decision-plane guest's posture, the serving guest first (T.dpPosture), against the baseline
+  // revision the document names.
+  function dpPostureLine(dp) {
+    var s = el("span");
+    if (!dp.guests) {
+      s.appendChild(bi("non publiée (résultats signés par OKMS, ou service plus ancien)", "not published (results signed by OKMS, or an older service)"));
+      return s;
+    }
+    var words = { current: ["à jour", "current"], behind: ["en retard", "behind"], unknown: ["inconnue", "unknown"] };
+    dp.guests.forEach(function (g, i) {
+      var line = el("div", null);
+      line.setAttribute("data-dp-guest", g.kid);
+      line.appendChild(code(g.kid.slice(0, 12) + "..."));
+      line.appendChild(document.createTextNode(" "));
+      var w = g.verdict ? words[g.verdict] : ["non calculée", "not computed"];
+      line.appendChild(bi(w[0], w[1]));
+      if (g.behind.length) line.appendChild(document.createTextNode(" (" + g.behind.join(", ") + ")"));
+      if (g.generation) line.appendChild(document.createTextNode(" - " + g.generation));
+      if (g.thisGuest) { line.appendChild(document.createTextNode(" ")); line.appendChild(bi("[cette instance]", "[this guest]")); }
+      s.appendChild(line);
+      if (i === dp.guests.length - 1 && dp.baselineRevision !== null) {
+        var note = el("div", "muted");
+        note.appendChild(bi("référentiel des bulletins, révision " + dp.baselineRevision, "bulletin baseline revision " + dp.baselineRevision));
+        s.appendChild(note);
+      }
+    });
+    return s;
+  }
+  // The security bulletins (T.bulletins, T.bulletinRelation): every value as text, a source linked only when
+  // T.vendorLink admits it, "not available" for what cannot be read, the section's state said when the
+  // baseline itself cannot be.
+  function na() { var s = el("span", "na"); s.appendChild(bi("non disponible", "not available")); return s; }
+  function kindOf(v, noneFr, noneEn) {
+    if (v.kind === "value") return code(v.parts ? T.componentsText(v) : v.value);
+    if (v.kind === "none") { var s = el("span", "na"); s.appendChild(bi(noneFr, noneEn)); return s; }
+    return na();
+  }
+  function listOf(items, emptyFr, emptyEn) {
+    if (!items) return na();
+    if (!items.length) { var s = el("span", "na"); s.appendChild(bi(emptyFr, emptyEn)); return s; }
+    return code(items.join(", "));
+  }
+  function blTable(head, rows) {
+    var wrap = el("div", "proofs-wrap"), t = el("table", "bl"), th = el("thead"), tr = el("tr");
+    head.forEach(function (h) { var c = el("th"); c.appendChild(bi(h[0], h[1])); tr.appendChild(c); });
+    th.appendChild(tr); t.appendChild(th);
+    var tb = el("tbody");
+    rows.forEach(function (cells) {
+      var r = el("tr");
+      cells.forEach(function (v, i) { var c = el(i ? "td" : "th"); c.appendChild(typeof v === "string" ? document.createTextNode(v) : v); r.appendChild(c); });
+      tb.appendChild(r);
+    });
+    t.appendChild(tb); wrap.appendChild(t);
+    return wrap;
+  }
+  function renderBulletins() {
+    var st = $("bl-state"), box = $("tp-bulletins");
+    box.textContent = ""; st.textContent = "";
+    if (copyM) {
+      st.setAttribute("data-state", "await");
+      st.appendChild(bi("Une copie ne lit aucun document du service : les bulletins se lisent sur la page en direct.", "A copy reads no document of the service: the bulletins are read on the live page."));
+      return;
+    }
+    var bl = T.bulletins(discovery.status, discovery.json);
+    if (bl.state !== "ok") { st.setAttribute("data-state", "unknown"); st.appendChild(bi(bl.fr, bl.en)); return; }
+    st.setAttribute("data-state", "await");
+    st.appendChild(bi("Référentiel des bulletins, révision " + bl.revision + " du " + bl.issued + " : " + bl.entries.length + " bulletin(s) AMD.",
+      "Bulletin baseline revision " + bl.revision + " of " + bl.issued + ": " + bl.entries.length + " AMD bulletin(s)."));
+    var dl = el("dl", "kv");
+    kv(dl, "révision", "revision", String(bl.revision));
+    kv(dl, "émis le", "issued", bl.issued);
+    kv(dl, "empreinte (SHA-256 de ses octets)", "digest (SHA-256 of its bytes)", hash(bl.digest));
+    box.appendChild(dl);
+    // one box per tone in a row: the informative lines together, each warning in its own amber box
+    var last = null;
+    T.bulletinRelation(discovery.json, bl).forEach(function (line) {
+      if (!last || line.tone === "warn" || last.getAttribute("data-bl-relation") !== line.tone) {
+        last = el("div", "state"); last.setAttribute("data-state", line.tone === "warn" ? "operator" : "await");
+        last.setAttribute("data-bl-relation", line.tone); box.appendChild(last);
+      }
+      var row = el("div"); row.appendChild(bi(line.fr, line.en)); last.appendChild(row);
+    });
+    bl.entries.forEach(function (e) {
+      var sec = el("div", "bl-entry"); sec.setAttribute("data-bulletin", e.id);
+      var h = el("h4");
+      if (e.source.href) { var a = el("a", null, e.id); a.href = e.source.href; a.rel = "noopener noreferrer"; a.target = "_blank"; h.appendChild(a); }
+      else h.appendChild(document.createTextNode(e.id));
+      sec.appendChild(h);
+      var d = el("dl", "kv");
+      kv(d, "CVE", "CVEs", listOf(e.cves, "aucun nommé", "none named"));
+      kv(d, "publié le", "published", kindOf(e.published, "date non indiquée", "date not stated"));
+      kv(d, "résumé", "summary", e.summary !== null ? el("span", null, e.summary) : na());
+      var src = el("span");
+      if (e.source.href) { var sa = el("a", null, e.source.href); sa.href = e.source.href; sa.rel = "noopener noreferrer"; sa.target = "_blank"; src.appendChild(sa); }
+      else if (e.source.text !== null) {
+        src.appendChild(code(e.source.text)); src.appendChild(document.createTextNode(" "));
+        var why = el("span", "muted"); why.appendChild(bi("(pas un lien : seule une adresse https sur amd.com ou intel.com en devient un)", "(not a link: only an https address on amd.com or intel.com becomes one)"));
+        src.appendChild(why);
+      } else src.appendChild(na());
+      kv(d, "source", "source", src);
+      sec.appendChild(d);
+      if (!e.fixed) sec.appendChild(na());
+      else if (!e.fixed.length) { var p = el("p", "muted"); p.appendChild(bi("Ce bulletin ne nomme aucune génération.", "This bulletin names no generation.")); sec.appendChild(p); }
+      else sec.appendChild(blTable([["Génération", "Generation"], ["Micrologiciel PI", "PI firmware"], ["Micrologiciel SEV", "SEV firmware"], ["TCB minimum", "TCB minimum"]],
+        e.fixed.map(function (f) {
+          return [f.generation, kindOf(f.firmware, "non indiqué", "not stated"), kindOf(f.sevFirmware, "non indiqué", "not stated"),
+            kindOf(f.min, "aucune valeur donnée", "no value given")];
+        })));
+      box.appendChild(sec);
+    });
+    if (bl.dropped) { var dp = el("p", "muted"); dp.appendChild(bi(bl.dropped + " bulletin(s) non affiché(s) : illisible(s) ou répété(s).", bl.dropped + " bulletin(s) not shown: unreadable or repeated.")); box.appendChild(dp); }
+    var h4 = el("h4"); h4.appendChild(bi("Le bon micrologiciel, par génération", "The right firmware, per generation")); box.appendChild(h4);
+    if (!bl.rightFirmware) box.appendChild(na());
+    else {
+      box.appendChild(blTable([["Génération", "Generation"], ["Micrologiciel PI", "PI firmware"], ["Micrologiciel SEV", "SEV firmware"], ["TCB minimum", "TCB minimum"],
+        ["Bulletins", "Bulletins"], ["Sans valeur pour elle", "Without a value for it"]],
+        bl.rightFirmware.map(function (r) {
+          return [r.generation, listOf(r.firmware, "aucun nommé", "none named"), listOf(r.sevFirmware, "aucun nommé", "none named"),
+            kindOf(r.min, "aucune valeur", "no value"), listOf(r.bulletins, "aucun", "none"), listOf(r.withoutValue, "aucun", "none")];
+        })));
+      var rn = el("p", "muted");
+      rn.appendChild(bi("oCCAM n'ordonne pas les versions PI : la plus récente, c'est à AMD de la dire. Une génération sans valeur dans un bulletin est jugée inconnue, jamais à jour.",
+        "oCCAM does not order PI versions: the newest is AMD's to say. A generation a bulletin gives no value for is judged unknown, never current."));
+      box.appendChild(rn);
+      if (bl.rowsDropped) { var rd = el("p", "muted"); rd.appendChild(bi(bl.rowsDropped + " ligne(s) non affichée(s) : illisible(s) ou répétée(s).", bl.rowsDropped + " row(s) not shown: unreadable or repeated.")); box.appendChild(rd); }
+    }
+    var il = el("dl", "kv");
+    kv(il, "avis Intel retenus", "Intel advisories of interest", listOf(bl.intel, "aucun nommé", "none named"));
+    box.appendChild(il);
+  }
   function renderDiscovery() {
     renderWhere();
+    renderBulletins();
     var box = $("tp-discovery"); box.textContent = "";
     if (copyM) {
       var cp = el("p", "muted");
@@ -1587,6 +1997,9 @@ result = verify(token, jwks, VerifyOptions(issuer=ISSUER, audience=AUDIENCE, exp
     rl.appendChild(bi(r.fr, r.en));
     if (r.url) rl.appendChild(baseAddress(r.url));
     kv(dl, "release_log", "release_log", rl);
+    var dp = T.dpPosture(discovery.json);
+    kv(dl, "plancher SEV-SNP (X, refuse)", "SEV-SNP floor (X, refuses)", dp.floor || "-");
+    kv(dl, "posture du plan de décision (avertit)", "decision plane posture (warns)", dpPostureLine(dp));
     if (origin && discovery.status === 200) kv(dl, "preuve du signataire", "signer evidence", link(origin + "/.well-known/signer-evidence", "/.well-known/signer-evidence"));
     box.appendChild(dl);
     var p = el("p", "muted");

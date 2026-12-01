@@ -1190,7 +1190,7 @@ async fn attest_handler(
         .require(AuditEntry {
             tenant_id,
             actor: ActorType::Agent,
-            actor_id: enclave.node_id,
+            actor_id: enclave.node_id.clone(),
             action: audit_action,
             enclave_id: Some(req.enclave_id),
             details_plaintext: attestation_audit_details_gpu(attestation_id, gpu_audit).into_bytes(),
@@ -1200,6 +1200,57 @@ async fn attest_handler(
     {
         return crate::rest::audit_unavailable();
     }
+
+    // TCB-POSTURE (P3, 2026-11-30): the platform and the posture the verifier
+    // answered, kept beside the record; and, when this platform's verdict
+    // differs from its newest recorded one (or it has none), a
+    // `platform.posture_changed` entry first, under the system tenant (a
+    // platform hosts several tenants). Under the enclave's row lock, as the
+    // entry above; two attestations of one platform at once may both write
+    // it, never neither.
+    let (platform_id, tcb_posture) = recorded_posture(&verify_json);
+    if let (Some(pid), Some(posture)) = (platform_id.as_deref(), tcb_posture.as_ref()) {
+        let previous: Result<Option<Option<String>>, sqlx::Error> = sqlx::query_scalar(PREVIOUS_PLATFORM_VERDICT_SQL)
+            .bind(pid)
+            .fetch_optional(&mut *tx)
+            .await;
+        match previous {
+            Ok(previous) => {
+                let previous = previous.flatten();
+                if posture_changed(previous.as_deref(), posture.verdict)
+                    && state
+                        .audit_client
+                        .require(AuditEntry {
+                            tenant_id: occam_shared::types::SYSTEM_TENANT_ID,
+                            actor: ActorType::Agent,
+                            actor_id: enclave.node_id,
+                            action: AuditAction::PlatformPostureChanged,
+                            enclave_id: Some(req.enclave_id),
+                            details_plaintext: posture_change_details(
+                                pid,
+                                previous.as_deref(),
+                                posture,
+                                attestation_id,
+                            )
+                            .into_bytes(),
+                        })
+                        .await
+                        .is_err()
+                {
+                    return crate::rest::audit_unavailable();
+                }
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "attest: failed to read the platform's previous posture");
+                return error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    OccamErrorCode::KmsUnavailable,
+                    "Failed to persist attestation",
+                );
+            }
+        }
+    }
+    let tcb_posture_json = tcb_posture.as_ref().and_then(|p| serde_json::to_value(p).ok());
 
     // Appended as $15 rather than inserted in the middle: sqlx binds are
     // positional, and a column placed mid-statement silently shifts every
@@ -1215,8 +1266,8 @@ async fn attest_handler(
         "INSERT INTO attestation_records \
          (id, enclave_id, tenant_id, result, tcb_status, fail_reason, \
           quote_size, tee_type, attested_at, jwt, jwt_jti, jwt_expires_at, \
-          policy_id, policy_result, latency_ms) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
+          policy_id, policy_result, latency_ms, platform_id, tcb_posture) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)",
     )
     .bind(attestation_id)
     .bind(req.enclave_id)
@@ -1233,6 +1284,8 @@ async fn attest_handler(
     .bind(record_policy_id)
     .bind(record_policy_result)
     .bind(latency_ms)
+    .bind(&platform_id)
+    .bind(tcb_posture_json)
     .execute(&mut *tx)
     .await;
 
@@ -1771,7 +1824,70 @@ fn cpu_claims(
         tdx: verify_json
             .get("tdx_registers")
             .and_then(|v| serde_json::from_value(v.clone()).ok()),
+        // The firmware's posture against the bulletin baseline (TCB-POSTURE,
+        // 2026-11-30): verifier-svc's, copied as answered and never computed
+        // here, so that a verifier answer without it (every frozen payload's)
+        // gives a result without the key. Warn only: nothing reads it to
+        // decide. A malformed block is dropped whole.
+        tcb_posture: verify_json
+            .get("tcb_posture")
+            .and_then(|v| serde_json::from_value(v.clone()).ok()),
     })
+}
+
+/// What an attestation record keeps of the verifier's posture (TCB-POSTURE
+/// P3): the platform id when it is 64 lowercase hex characters, the posture
+/// when it reads as one. Either is `None` otherwise, and the record keeps
+/// nothing of it; neither decides anything.
+fn recorded_posture(
+    verify_json: &serde_json::Value,
+) -> (Option<String>, Option<occam_shared::tcb_baseline::TcbPosture>) {
+    let platform_id = verify_json
+        .get("platform_id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)))
+        .map(str::to_owned);
+    let posture = verify_json
+        .get("tcb_posture")
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
+    (platform_id, posture)
+}
+
+/// The verdict of a platform's newest record that carries a posture
+/// (TCB-POSTURE P3), read by `idx_attestations_platform`.
+pub const PREVIOUS_PLATFORM_VERDICT_SQL: &str = "SELECT tcb_posture->>'verdict' FROM attestation_records \
+     WHERE platform_id = $1 AND tcb_posture IS NOT NULL \
+     ORDER BY attested_at DESC LIMIT 1";
+
+/// Whether a platform's posture changed: its first posture counts as one
+/// (from none), so the audit log says where each platform started.
+fn posture_changed(previous: Option<&str>, now: occam_shared::tcb_baseline::PostureVerdict) -> bool {
+    previous != Some(now.as_str())
+}
+
+/// The details of a `platform.posture_changed` entry: the platform, the
+/// verdict before (`none` for the first) and after, the bulletins behind,
+/// the baseline revision, the generation and the attestation.
+fn posture_change_details(
+    platform_id: &str,
+    previous: Option<&str>,
+    posture: &occam_shared::tcb_baseline::TcbPosture,
+    attestation_id: Uuid,
+) -> String {
+    let behind: Vec<&str> = posture
+        .advisories
+        .iter()
+        .filter(|a| a.status == occam_shared::tcb_baseline::AdvisoryStatus::Behind)
+        .map(|a| a.id.as_str())
+        .collect();
+    format!(
+        "platform_id:{platform_id} from:{} to:{} behind:{} baseline_revision:{} generation:{} attestation_id:{attestation_id}",
+        previous.unwrap_or("none"),
+        posture.verdict.as_str(),
+        if behind.is_empty() { "none".to_owned() } else { behind.join(",") },
+        posture.baseline.as_ref().map_or_else(|| "none".to_owned(), |b| b.revision.to_string()),
+        posture.generation.as_deref().unwrap_or("none"),
+    )
 }
 
 /// The evaluation request, from the verifier's answer, without GPUs: a CPU
@@ -2204,6 +2320,122 @@ mod tests {
         assert!(cpu.snp_tcb.expect("levels").signing.is_none());
         let wire = serde_json::to_value(&cpu).unwrap();
         assert!(wire["snp_tcb"].get("signing").is_none(), "absent, not null");
+    }
+
+    /// TCB-POSTURE: the verifier's `tcb_posture` reaches `cpu_claims` as it
+    /// was answered, field for field; an answer without it gives a result
+    /// without the key (absent, not null), and a malformed one is dropped.
+    #[test]
+    fn the_posture_reaches_the_result_as_answered_and_is_absent_otherwise() {
+        let mut answer = verifier_answer(&[0xAB; 48]);
+        let posture = serde_json::json!({
+            "baseline": { "revision": 1, "digest": "ab".repeat(32) },
+            "generation": "Turin",
+            "level": "lowest_of_committed_launch_signing",
+            "verdict": "behind",
+            "advisories": [ { "id": "AMD-SB-3059", "status": "behind", "missing": { "snp": 8 } } ]
+        });
+        answer["tcb_posture"] = posture.clone();
+        let cpu = cpu_claims(&answer, TeeType::SevSnp, TcbStatus::NotPublished).unwrap();
+        let wire = serde_json::to_value(&cpu).unwrap();
+        assert_eq!(wire["tcb_posture"], posture);
+
+        answer.as_object_mut().expect("an object").remove("tcb_posture");
+        let wire = serde_json::to_value(cpu_claims(&answer, TeeType::SevSnp, TcbStatus::NotPublished).unwrap()).unwrap();
+        assert!(wire.get("tcb_posture").is_none(), "absent, not null");
+
+        answer["tcb_posture"] = serde_json::json!({ "verdict": "fine" });
+        let cpu = cpu_claims(&answer, TeeType::SevSnp, TcbStatus::NotPublished).unwrap();
+        assert!(cpu.tcb_posture.is_none(), "a malformed posture is dropped");
+    }
+
+    /// TCB-POSTURE P3: the record keeps a platform id of 64 lowercase hex
+    /// characters and a posture that reads as one, and nothing else.
+    #[test]
+    fn the_record_keeps_a_well_formed_platform_id_and_posture_only() {
+        let mut answer = verifier_answer(&[0xAB; 48]);
+        assert_eq!(recorded_posture(&answer), (None, None));
+        answer["platform_id"] = serde_json::json!("ab".repeat(32));
+        answer["tcb_posture"] = serde_json::json!({
+            "baseline": null, "level": "intel_tcb_level", "verdict": "current", "advisories": []
+        });
+        let (pid, posture) = recorded_posture(&answer);
+        assert_eq!(pid.as_deref(), Some("ab".repeat(32).as_str()));
+        assert_eq!(posture.expect("a posture").verdict, occam_shared::tcb_baseline::PostureVerdict::Current);
+        for bad in ["AB".repeat(32), "ab".repeat(31), format!("{}g", "a".repeat(63)), "ab".repeat(33)] {
+            answer["platform_id"] = serde_json::json!(bad);
+            assert_eq!(recorded_posture(&answer).0, None, "{bad}");
+        }
+        answer["tcb_posture"] = serde_json::json!({ "verdict": "current" });
+        assert!(recorded_posture(&answer).1.is_none(), "a malformed posture is not kept");
+    }
+
+    /// TCB-POSTURE P3: a platform's first posture and every change of
+    /// verdict are audited; the same verdict again is not. The details name
+    /// the platform, both verdicts, the bulletins behind, the revision, the
+    /// generation and the attestation.
+    #[test]
+    fn a_posture_change_is_audited_with_its_details() {
+        use occam_shared::tcb_baseline::PostureVerdict;
+        assert!(posture_changed(None, PostureVerdict::Current));
+        assert!(posture_changed(Some("current"), PostureVerdict::Behind));
+        assert!(posture_changed(Some("behind"), PostureVerdict::Unknown));
+        assert!(!posture_changed(Some("behind"), PostureVerdict::Behind));
+        let posture: occam_shared::tcb_baseline::TcbPosture = serde_json::from_value(serde_json::json!({
+            "baseline": { "revision": 7, "digest": "cd".repeat(32) },
+            "generation": "Turin",
+            "level": "lowest_of_committed_launch_signing",
+            "verdict": "behind",
+            "advisories": [
+                { "id": "AMD-SB-3059", "status": "behind", "missing": { "snp": 8 } },
+                { "id": "AMD-SB-9", "status": "met" },
+                { "id": "AMD-SB-10", "status": "behind", "missing": { "ucode": 99 } }
+            ]
+        }))
+        .expect("a posture");
+        let id = Uuid::from_u128(9);
+        assert_eq!(
+            posture_change_details(&"ab".repeat(32), Some("current"), &posture, id),
+            format!(
+                "platform_id:{} from:current to:behind behind:AMD-SB-3059,AMD-SB-10 baseline_revision:7 \
+                 generation:Turin attestation_id:{id}",
+                "ab".repeat(32)
+            )
+        );
+        let mut none = posture;
+        none.baseline = None;
+        none.generation = None;
+        none.advisories.clear();
+        none.verdict = PostureVerdict::Unknown;
+        assert_eq!(
+            posture_change_details("x", None, &none, id),
+            format!("platform_id:x from:none to:unknown behind:none baseline_revision:none generation:none attestation_id:{id}")
+        );
+    }
+
+    /// TCB-POSTURE P3: the handler's wiring, read in its source (it runs
+    /// only against a database): the posture's entry is filed under the
+    /// system tenant, between the attestation's entry and the record, and the
+    /// record binds the platform and the posture as its last two columns.
+    #[test]
+    fn the_handler_audits_a_posture_change_before_the_record_and_stores_both() {
+        let src = include_str!("attest.rs");
+        let handler = &src[..src.find("#[cfg(test)]").expect("the tests")];
+        let attestation_entry = handler.find("action: audit_action,").expect("the attestation's entry");
+        let change = handler.find("action: AuditAction::PlatformPostureChanged,").expect("the change's entry");
+        let insert = handler.find("INSERT INTO attestation_records").expect("the record");
+        assert!(attestation_entry < change && change < insert, "entry, change, record");
+        let around = &handler[change.saturating_sub(400)..change];
+        assert!(around.contains("tenant_id: occam_shared::types::SYSTEM_TENANT_ID,"), "{around}");
+        assert!(around.contains("posture_changed(previous.as_deref(), posture.verdict)"), "{around}");
+        assert!(handler.contains("latency_ms, platform_id, tcb_posture) \\"));
+        assert!(handler.contains("$14, $15, $16, $17)"));
+        let binds = &handler[insert..];
+        let latency = binds.find(".bind(latency_ms)").expect("latency");
+        let pid = binds.find(".bind(&platform_id)").expect("the platform id bound");
+        let posture = binds.find(".bind(tcb_posture_json)").expect("the posture bound");
+        assert!(latency < pid && pid < posture, "bound in column order");
+        assert!(handler.contains("let (platform_id, tcb_posture) = recorded_posture(&verify_json);"));
     }
 
     /// A TDX answer's `tdx_registers` reach `cpu_claims.tdx` (2026-10-02):

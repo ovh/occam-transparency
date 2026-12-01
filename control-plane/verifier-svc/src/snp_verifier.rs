@@ -360,6 +360,12 @@ impl From<TcbVersion> for occam_shared::types::SnpTcbVersion {
     }
 }
 
+impl From<occam_shared::types::SnpTcbVersion> for TcbVersion {
+    fn from(v: occam_shared::types::SnpTcbVersion) -> Self {
+        Self { fmc: v.fmc, bl: v.bl, tee: v.tee, snp: v.snp, ucode: v.ucode }
+    }
+}
+
 impl ParsedSnpReport {
     /// Does this report come from a part whose TCB_VERSION uses the Turin
     /// layout?
@@ -499,26 +505,11 @@ impl TcbVersion {
     ///
     /// The fifth component, FMC, was added on 2026-10-05 and comes last so
     /// that every four-component floor already configured keeps its meaning.
+    /// The parser is `occam_shared::tcb_baseline::parse_floor` since
+    /// TCB-POSTURE (2026-11-30), moved there unchanged so that the floor
+    /// api-gw publishes in the discovery document is read by this very rule.
     pub(crate) fn parse(spec: &str) -> Option<Self> {
-        let parts: Vec<Option<u8>> = spec.split(',').map(|p| p.trim().parse::<u8>().ok()).collect();
-        match parts.as_slice() {
-            [bl, tee, snp, ucode] => Some(Self {
-                fmc: None,
-                bl: (*bl)?,
-                tee: (*tee)?,
-                snp: (*snp)?,
-                ucode: (*ucode)?,
-            }),
-            [bl, tee, snp, ucode, fmc] => Some(Self {
-                fmc: Some((*fmc)?),
-                bl: (*bl)?,
-                tee: (*tee)?,
-                snp: (*snp)?,
-                ucode: (*ucode)?,
-            }),
-            // Six components is a typo, not a TCB.
-            _ => None,
-        }
+        occam_shared::tcb_baseline::parse_floor(spec).map(Self::from)
     }
 }
 
@@ -778,13 +769,17 @@ impl<K: KmsClient> SnpVerifier<K> {
     /// # Errors
     ///
     /// Whatever [`crate::QuoteVerifier::verify_quote`] refuses.
+    ///
+    /// Since TCB-POSTURE P3b (2026-11-30) also the report's firmware posture,
+    /// the very `tcb_posture` its verification computed: the decision plane's
+    /// own posture, which api-gw publishes beside the floor.
     pub async fn collateral_for(
         &self,
         report: &[u8],
         ctx: &VerifyContext,
-    ) -> Result<(Vec<u8>, Vec<u8>, String, String), AttestationError> {
+    ) -> Result<SnpCollateral, AttestationError> {
         use std::fmt::Write as _;
-        let (_, vcek_der, chain) = self
+        let (result, vcek_der, chain) = self
             .verify_report(report, &[], ctx, configured_tcb_floor())
             .await?;
         let parsed = Self::parse_report(report)?;
@@ -794,7 +789,13 @@ impl<K: KmsClient> SnpVerifier<K> {
                 acc
             })
         };
-        Ok((vcek_der, chain, hex(&parsed.measurement), hex(&parsed.report_data)))
+        Ok(SnpCollateral {
+            vcek: vcek_der,
+            chain,
+            measurement: hex(&parsed.measurement),
+            report_data: hex(&parsed.report_data),
+            tcb_posture: result.tcb_posture,
+        })
     }
 
     /// Whether AMD has revoked a certificate of this VCEK's validated path.
@@ -1954,6 +1955,29 @@ impl<K: KmsClient> SnpVerifier<K> {
         let isv_svn = parsed.guest_svn as u16;
         let (mrenclave, mrsigner) = Self::measured_identity(&parsed)?;
 
+        let snp_tcb = occam_shared::types::SnpTcbLevels {
+            reported: reported.into(),
+            current: current.into(),
+            committed: committed.into(),
+            launch: launch.into(),
+            // The level of the VCEK that verified the signature, the one
+            // `check_signing_tcb` held to the floor (F-SIGNTCB): a Relying
+            // Party holds its own floor to it.
+            signing: Some(signing.into()),
+        };
+        // The posture of these levels against the bulletin baseline
+        // (TCB-POSTURE, 2026-11-30, warn only: nothing reads it to decide),
+        // and the platform's id over the CHIP_ID as AMD KDS is asked for it.
+        let generation = amd_product_name(parsed.cpuid_fam_id, parsed.cpuid_mod_id);
+        let tcb_posture =
+            occam_shared::tcb_baseline::snp_posture(occam_shared::tcb_baseline::embedded(), generation, &snp_tcb);
+        let platform_id = generation.and_then(|g| {
+            occam_shared::tcb_baseline::snp_platform_id(
+                g,
+                crate::collateral_client::significant_chip_id(&parsed.chip_id),
+            )
+        });
+
         let result = VerificationResult {
             tcb_status,
             mrenclave,
@@ -1971,16 +1995,7 @@ impl<K: KmsClient> SnpVerifier<K> {
             // Turin's FMC level is carried since 2026-10-05, as `fmc` in each
             // level, and only on Turin: a Milan or Genoa token keeps its four
             // fields. It is also compared and floored above, and logged.
-            snp_tcb: Some(occam_shared::types::SnpTcbLevels {
-                reported: reported.into(),
-                current: current.into(),
-                committed: committed.into(),
-                launch: launch.into(),
-                // The level of the VCEK that verified the signature, the one
-                // `check_signing_tcb` held to the floor (F-SIGNTCB): a Relying
-                // Party holds its own floor to it.
-                signing: Some(signing.into()),
-            }),
+            snp_tcb: Some(snp_tcb),
             // AMD publishes no TCB verdict to detail.
             intel_tcb: None,
             tdx_registers: None,
@@ -1988,6 +2003,8 @@ impl<K: KmsClient> SnpVerifier<K> {
             // adds route A's appraisal to a composite's result).
             gpu: None,
             cpu_only_composite: None,
+            tcb_posture: Some(tcb_posture),
+            platform_id,
         };
         Ok((result, vcek.cert_der, vcek.chain))
     }
@@ -2010,6 +2027,22 @@ impl<K: KmsClient> crate::QuoteVerifier for SnpVerifier<K> {
 // =============================================================================
 // Tests
 // =============================================================================
+
+/// What [`SnpVerifier::collateral_for`] answers for a verified report.
+#[derive(Debug)]
+pub struct SnpCollateral {
+    /// The VCEK that verified it, DER.
+    pub vcek: Vec<u8>,
+    /// ASK then ARK, as AMD KDS served them.
+    pub chain: Vec<u8>,
+    /// `MEASUREMENT`, 96 lowercase hex characters.
+    pub measurement: String,
+    /// `REPORT_DATA`, 128 lowercase hex characters.
+    pub report_data: String,
+    /// The report's firmware posture against the embedded baseline
+    /// (TCB-POSTURE P3b), as its verification computed it.
+    pub tcb_posture: Option<occam_shared::tcb_baseline::TcbPosture>,
+}
 
 #[cfg(test)]
 mod tests {
@@ -3210,6 +3243,40 @@ mod tests {
         assert_eq!(levels.signing, Some(levels.current), "its current level's key signed");
     }
 
+    /// TCB-POSTURE: the genuine Turin report's result carries the posture of
+    /// its own levels against the embedded baseline (generation `Turin`,
+    /// the lowest of committed, launch and signing judged) and the platform
+    /// id over its CHIP_ID as KDS is asked for it. Captured on 2026-09-19 at
+    /// SNP SPL 3, below AMD-SB-3059's Turin value 8: `behind`, nothing
+    /// refused for it.
+    #[tokio::test]
+    async fn the_genuine_turin_result_carries_its_posture_and_platform_id() {
+        std::env::set_var("OCCAM_SNP_REQUIRE_SINGLE_SOCKET", "false");
+        let live = live_report();
+        let pck = Arc::new(PckCache::new(Arc::new(MockKmsClient::new()), "test"));
+        let (result, _, _) = SnpVerifier::with_fetcher(pck, OneLevelCollateral::new(live.current_tcb, Vec::new()))
+            .verify_report(LIVE_REPORT, &[], &test_ctx(), None)
+            .await
+            .expect("the genuine report verifies, its posture behind or not");
+        let levels = result.snp_tcb.expect("SEV-SNP levels");
+        let posture = result.tcb_posture.expect("a SEV-SNP result carries a posture");
+        assert_eq!(
+            posture,
+            occam_shared::tcb_baseline::snp_posture(occam_shared::tcb_baseline::embedded(), Some("Turin"), &levels)
+        );
+        assert_eq!(posture.generation.as_deref(), Some("Turin"));
+        assert_eq!(posture.level, occam_shared::tcb_baseline::LEVEL_COMMITTED_LAUNCH_SIGNING);
+        assert_eq!(posture.verdict, occam_shared::tcb_baseline::PostureVerdict::Behind, "{posture:?}");
+        let id = result.platform_id.expect("a platform id");
+        assert_eq!(
+            Some(id),
+            occam_shared::tcb_baseline::snp_platform_id(
+                "Turin",
+                crate::collateral_client::significant_chip_id(&live.chip_id)
+            )
+        );
+    }
+
     /// A revocation list that does not verify is not cached. Until 2026-10-05
     /// it was stored first, then read, and stood in for AMD's list for six
     /// hours: no revocation could reach this verifier meanwhile.
@@ -3333,7 +3400,7 @@ mod tests {
         let pck = Arc::new(PckCache::new(kms, "test"));
         let verifier = SnpVerifier::with_fetcher(pck, Arc::new(CapturedCollateral));
 
-        let (_, _, measurement, report_data) = verifier
+        let SnpCollateral { measurement, report_data, .. } = verifier
             .collateral_for(LIVE_REPORT, &test_ctx())
             .await
             .expect("a genuine report gets its collateral");
@@ -3647,6 +3714,29 @@ mod tests {
         assert_eq!(vcek, test_pki::VCEK_HIGH);
         assert_eq!(result.tcb_status, TcbStatus::NotPublished);
         assert_eq!(fetcher.asked(), vec![test_pki::HIGH]);
+    }
+
+    /// TCB-POSTURE P3b: `POST /collateral/snp` answers the posture its
+    /// verification of the report computed, the one a result over the same
+    /// report carries, beside the measurement and `REPORT_DATA`.
+    #[tokio::test]
+    async fn the_collateral_carries_the_reports_posture() {
+        let pck = Arc::new(PckCache::new(Arc::new(MockKmsClient::new()), "test"));
+        let fetcher = test_pki::Kds::honest(test_pki::CRL_EMPTY);
+        let verifier = SnpVerifier::with_fetcher(pck, fetcher).with_anchors(test_pki::anchors());
+        let (result, _, _) = verifier
+            .verify_report(test_pki::REPORT_HIGH, &[], &test_ctx(), None)
+            .await
+            .expect("the test PKI's report verifies");
+        let collateral = verifier
+            .collateral_for(test_pki::REPORT_HIGH, &test_ctx())
+            .await
+            .expect("and gets its collateral");
+        let posture = collateral.tcb_posture.expect("a SEV-SNP report has a posture");
+        assert_eq!(Some(&posture), result.tcb_posture.as_ref());
+        assert_eq!(collateral.vcek, test_pki::VCEK_HIGH);
+        assert_eq!(collateral.measurement.len(), 96);
+        assert_eq!(collateral.report_data.len(), 128);
     }
 
     /// S-VCEKTCB: a genuine VCEK of an old level, sealed into the cache

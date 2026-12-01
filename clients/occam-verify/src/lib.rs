@@ -74,9 +74,13 @@ pub mod secret;
 // schedule over RustCrypto's x-wing, independent of occam-shared's hpke.
 pub mod secret_v2;
 pub mod signer_evidence;
+// `cpu_claims.tcb_posture`, read (TCB-POSTURE P5b, 2026-11-30): a reader of
+// the service's claim, warn only on the service's side.
+pub mod tcb_posture;
 
 pub use secret::{unwrap_secret, UnwrapError, WrappedSecret};
 pub use secret_v2::{unwrap_secret_v2, xwing_public_key, WrappedSecretV2};
+pub use tcb_posture::{refuse_advisories, require_posture_current, PostureAdvisory, TcbPosture};
 
 /// Why a result was refused.
 ///
@@ -126,6 +130,12 @@ pub enum VerifyError {
     /// its `gpu_claims` do not read: the rule, in words.
     #[error("GPU requirement not met: {0}")]
     GpuRequirement(String),
+
+    /// `cpu_claims.tcb_posture` does not read, or is not what
+    /// [`tcb_posture::refuse_advisories`] or
+    /// [`tcb_posture::require_posture_current`] requires: the rule, in words.
+    #[error("TCB posture: {0}")]
+    TcbPosture(String),
 }
 
 /// The composite TEE types and the CPU type each one's quote is verified

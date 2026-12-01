@@ -26,6 +26,7 @@ use uuid::Uuid;
 use occam_shared::audit_client::AuditEntry;
 use occam_shared::enclave_role::EnclaveRole;
 use occam_shared::fail_code::FailCode;
+use occam_shared::tcb_baseline::PostureVerdict;
 use occam_shared::{ActorType, AuditAction, OccamErrorCode, TcbStatus};
 
 use crate::middleware::auth::AuthIdentity;
@@ -65,6 +66,19 @@ pub struct ListParams {
     /// a code is a 400, never an ignored filter: a filter dropped in silence
     /// shows every record under a heading that says it shows some.
     pub fail_code: Option<String>,
+    /// Records of one TCB posture verdict (TCB-POSTURE P3, 2026-11-30):
+    /// `current`, `behind` or `unknown`, read from the record's stored
+    /// `tcb_posture`. A record without one (before the field, a refusal by
+    /// the verifier) matches none. Anything else is a 400.
+    pub tcb_posture: Option<String>,
+    /// Records whose posture names this bulletin or advisory `behind`
+    /// (`AMD-SB-3059`, `INTEL-SA-01234`; TCB-POSTURE P3). 1 to 64 characters
+    /// of `A-Z a-z 0-9 -`, else a 400.
+    pub advisory: Option<String>,
+    /// The records of one enclave, by its id (TCB-POSTURE P3b). Read as text
+    /// and parsed here, so that a value that is not a UUID is this service's
+    /// 400 `OCCAM_ERR_014`, not the query extractor's.
+    pub enclave_id: Option<String>,
 }
 
 /// Default page size.
@@ -140,6 +154,12 @@ pub struct AttestationResponse {
     /// it passed, `unclassified` for a refusal recorded with no reason or with
     /// one no rule names.
     pub fail_code: Option<FailCode>,
+    /// The result's `cpu_claims.tcb_posture` as verifier-svc computed it
+    /// (TCB-POSTURE P3, 2026-11-30): the firmware against oCCAM's bulletin
+    /// baseline, warn only. Present and `null` on a record without one (a
+    /// refusal by the verifier, a record of before). The platform id the
+    /// record also keeps is the operator's and is not listed here.
+    pub tcb_posture: Option<occam_shared::tcb_baseline::TcbPosture>,
 }
 
 /// JWT response for a specific attestation.
@@ -223,7 +243,10 @@ macro_rules! code_of_record {
 ///
 /// `$3` the tenant scope (NULL: every tenant), `$4` the node-id pattern, `$5`
 /// the TEE type, `$6` the result, `$7` a refusal code, which only a failed
-/// record has (`fail_code::of_record`). Bound by [`listing_binds`].
+/// record has (`fail_code::of_record`), `$8` a posture verdict and `$9` a
+/// bulletin or advisory the posture names `behind` (TCB-POSTURE P3; a record
+/// without a posture matches neither), `$10` an enclave id (P3b). Bound by
+/// [`listing_binds`].
 macro_rules! listing_predicate {
     () => {
         concat!(
@@ -233,7 +256,11 @@ macro_rules! listing_predicate {
                AND ($6::text IS NULL OR ar.result = $6) \
                AND ($7::text IS NULL OR (ar.result = 'fail' AND ",
             code_of_record!(),
-            " = $7)) "
+            " = $7)) \
+               AND ($8::text IS NULL OR ar.tcb_posture->>'verdict' = $8) \
+               AND ($9::text IS NULL OR ar.tcb_posture->'advisories' @> \
+                    jsonb_build_array(jsonb_build_object('id', $9::text, 'status', 'behind'))) \
+               AND ($10::uuid IS NULL OR ar.enclave_id = $10) "
         )
     };
 }
@@ -249,18 +276,18 @@ const LISTING_COUNT_SQL: &str = concat!(
 );
 
 /// The listing's page: [`LISTING_WHERE`], the order [`order_column`] chose,
-/// `$8` rows from row `$9`.
+/// `$11` rows from row `$12`.
 fn page_sql(order_column: &str, direction: &str) -> String {
     format!(
         "SELECT ar.id, ar.enclave_id, ar.tenant_id, ar.tee_type, \
          (ar.result = 'pass') AS passed, \
          ar.tcb_status, ar.policy_id, ar.attested_at AS created_at, \
-         ar.latency_ms, ar.fail_reason, \
+         ar.latency_ms, ar.fail_reason, ar.tcb_posture, \
          e.node_id AS enclave_name, e.region \
          FROM attestation_records ar \
          LEFT JOIN enclaves e ON e.id = ar.enclave_id \
          {LISTING_WHERE} ORDER BY {order_column} {direction} NULLS LAST, ar.id \
-         LIMIT $8 OFFSET $9"
+         LIMIT $11 OFFSET $12"
     )
 }
 
@@ -275,6 +302,12 @@ struct ListingFilters {
     result: Option<String>,
     /// A refusal code.
     fail_code: Option<FailCode>,
+    /// A posture verdict (TCB-POSTURE P3).
+    tcb_posture: Option<PostureVerdict>,
+    /// A bulletin or advisory named `behind`.
+    advisory: Option<String>,
+    /// One enclave's records (P3b).
+    enclave_id: Option<Uuid>,
 }
 
 /// Trim, drop the empties, canonicalise what the database spells its own
@@ -296,6 +329,35 @@ fn listing_filters(params: &ListParams) -> Result<ListingFilters, String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|text| FailCode::parse(text).ok_or_else(unknown_fail_code))
+        .transpose()?;
+    let tcb_posture = params
+        .tcb_posture
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|text| {
+            PostureVerdict::parse(text).ok_or_else(|| "tcb_posture must be one of: current, behind, unknown".to_owned())
+        })
+        .transpose()?;
+    let advisory = params
+        .advisory
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|text| {
+            if text.len() <= 64 && text.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
+                Ok(text.to_owned())
+            } else {
+                Err("advisory must be 1 to 64 characters of A-Z, a-z, 0-9 and -".to_owned())
+            }
+        })
+        .transpose()?;
+    let enclave_id = params
+        .enclave_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|text| Uuid::parse_str(text).map_err(|_| "enclave_id must be a UUID".to_owned()))
         .transpose()?;
     Ok(ListingFilters {
         // `search` matches the enclave's node_id - the name the table shows.
@@ -323,6 +385,9 @@ fn listing_filters(params: &ListParams) -> Result<ListingFilters, String> {
                 other => other.to_string(),
             }),
         fail_code,
+        tcb_posture,
+        advisory,
+        enclave_id,
     })
 }
 
@@ -332,7 +397,7 @@ fn unknown_fail_code() -> String {
     format!("fail_code must be one of: {}", codes.join(", "))
 }
 
-/// The listing's first seven binds, in the one order [`LISTING_COUNT_SQL`]
+/// The listing's first ten binds, in the one order [`LISTING_COUNT_SQL`]
 /// and [`page_sql`] number them: the rules, the scope, then the filters.
 ///
 /// One function for both statements and for the database test, so a bind
@@ -351,6 +416,9 @@ fn listing_binds<'q, O>(
         .bind(&filters.tee_type)
         .bind(&filters.result)
         .bind(filters.fail_code.map(FailCode::as_str))
+        .bind(filters.tcb_posture.map(PostureVerdict::as_str))
+        .bind(&filters.advisory)
+        .bind(filters.enclave_id)
 }
 
 /// `GET /attestations` - list attestation records for the authenticated tenant.
@@ -450,7 +518,7 @@ async fn get_attestation(
         "SELECT ar.id, ar.enclave_id, ar.tenant_id, ar.tee_type, \
          (ar.result = 'pass') AS passed, \
          ar.tcb_status, ar.policy_id, ar.attested_at AS created_at, \
-         ar.latency_ms, ar.fail_reason, \
+         ar.latency_ms, ar.fail_reason, ar.tcb_posture, \
          e.node_id AS enclave_name, e.region \
          FROM attestation_records ar \
          LEFT JOIN enclaves e ON e.id = ar.enclave_id \
@@ -805,6 +873,9 @@ struct AttestationRow {
     region: Option<String>,
     latency_ms: Option<i32>,
     fail_reason: Option<String>,
+    /// The stored posture (TCB-POSTURE P3); a value that does not read as
+    /// one is listed as none.
+    tcb_posture: Option<sqlx::types::Json<serde_json::Value>>,
 }
 
 impl AttestationRow {
@@ -829,6 +900,7 @@ impl AttestationRow {
             latency_ms: row.latency_ms,
             fail_reason: row.fail_reason,
             fail_code,
+            tcb_posture: row.tcb_posture.and_then(|v| serde_json::from_value(v.0).ok()),
         }
     }
 }
@@ -951,6 +1023,7 @@ mod response_tests {
             region: None,
             latency_ms: Some(180),
             fail_reason: fail_reason.map(str::to_owned),
+            tcb_posture: None,
         };
         let failed = respond(row(false, Some(REASON)));
         assert!(!failed.passed);
@@ -1002,6 +1075,26 @@ mod response_tests {
             region: None,
             latency_ms: Some(180),
             fail_reason: fail_reason.map(str::to_owned),
+            tcb_posture: None,
+        }
+    }
+
+    /// TCB-POSTURE: the stored posture reaches the record as stored; one that
+    /// does not read, and none, give `null` (present, not omitted).
+    #[test]
+    fn an_attestation_record_carries_its_stored_posture() {
+        let stored = serde_json::json!({ "baseline": null, "generation": "Turin",
+            "level": "lowest_of_committed_launch_signing", "verdict": "behind",
+            "advisories": [{ "id": "AMD-SB-3059", "status": "behind", "missing": { "snp": 8 } }] });
+        let with = |p: Option<serde_json::Value>| AttestationRow {
+            tcb_posture: p.map(sqlx::types::Json),
+            ..record(true, None)
+        };
+        let json = serde_json::to_value(respond(with(Some(stored.clone())))).unwrap();
+        assert_eq!(json["tcb_posture"], stored);
+        for none in [None, Some(serde_json::json!({ "verdict": "behind" }))] {
+            let json = serde_json::to_value(respond(with(none))).unwrap();
+            assert!(json.get("tcb_posture").is_some_and(serde_json::Value::is_null), "{json}");
         }
     }
 
@@ -1062,6 +1155,57 @@ mod listing_tests {
         }
     }
 
+    /// TCB-POSTURE: `?tcb_posture=` names a verdict, trimmed, or is refused;
+    /// `?advisory=` an identifier of `A-Z a-z 0-9 -` of at most 64
+    /// characters, or is refused; absent or empty, neither filters.
+    #[test]
+    fn a_listing_names_a_posture_and_an_advisory_or_is_refused() {
+        use occam_shared::tcb_baseline::PostureVerdict;
+        let ask = |k: &str, v: Option<&str>| -> super::ListParams {
+            serde_json::from_value(serde_json::json!({ k: v })).expect("the listing's parameters")
+        };
+        let got = listing_filters(&ask("tcb_posture", Some(" behind "))).expect("a verdict");
+        assert_eq!(got.tcb_posture, Some(PostureVerdict::Behind));
+        for nothing in [None, Some(""), Some("  ")] {
+            assert_eq!(listing_filters(&ask("tcb_posture", nothing)).expect("none").tcb_posture, None);
+            assert_eq!(listing_filters(&ask("advisory", nothing)).expect("none").advisory, None);
+        }
+        for refused in ["Behind", "vulnerable", "current,behind"] {
+            let why = listing_filters(&ask("tcb_posture", Some(refused))).expect_err("not a verdict");
+            assert!(why.contains("current, behind, unknown"), "{why}");
+        }
+        let got = listing_filters(&ask("advisory", Some("AMD-SB-3059"))).expect("an advisory");
+        assert_eq!(got.advisory.as_deref(), Some("AMD-SB-3059"));
+        let long = "A".repeat(65);
+        for refused in ["AMD SB 3059", "AMD-SB-3059'", "%", long.as_str()] {
+            let why = listing_filters(&ask("advisory", Some(refused))).expect_err("not an advisory");
+            assert!(why.contains("1 to 64 characters"), "{why}");
+        }
+        assert_eq!(
+            listing_filters(&ask("advisory", Some(&"A".repeat(64)))).expect("64 characters").advisory,
+            Some("A".repeat(64))
+        );
+    }
+
+    /// TCB-POSTURE P3b: `?enclave_id=` names a UUID, trimmed, or is refused;
+    /// absent or empty, it filters nothing.
+    #[test]
+    fn a_listing_names_an_enclave_or_is_refused() {
+        let ask = |v: Option<&str>| -> ListParams {
+            serde_json::from_value(serde_json::json!({ "enclave_id": v })).expect("the listing's parameters")
+        };
+        let id = uuid::Uuid::from_u128(7);
+        let got = listing_filters(&ask(Some(&format!(" {id} ")))).expect("an id");
+        assert_eq!(got.enclave_id, Some(id));
+        for nothing in [None, Some(""), Some("  ")] {
+            assert_eq!(listing_filters(&ask(nothing)).expect("none").enclave_id, None);
+        }
+        for refused in ["node-a", "7", "00000000-0000-0000-0000-00000000000g"] {
+            let why = listing_filters(&ask(Some(refused))).expect_err("not an id");
+            assert_eq!(why, "enclave_id must be a UUID");
+        }
+    }
+
     /// The count and the page run one predicate; its code filter admits only
     /// failed records, and classifies them as `fail_code::classify` does -
     /// first prefix in table order, `unclassified` otherwise, compared by
@@ -1071,7 +1215,8 @@ mod listing_tests {
         assert!(LISTING_COUNT_SQL.ends_with(LISTING_WHERE), "{LISTING_COUNT_SQL}");
         let page = page_sql("ar.attested_at", "DESC");
         assert!(page.contains(LISTING_WHERE), "{page}");
-        assert!(page.ends_with("LIMIT $8 OFFSET $9"), "{page}");
+        assert!(page.ends_with("LIMIT $11 OFFSET $12"), "{page}");
+        assert!(LISTING_WHERE.contains("AND ($10::uuid IS NULL OR ar.enclave_id = $10)"), "{LISTING_WHERE}");
         for needed in [
             "AND ($7::text IS NULL OR (ar.result = 'fail' AND COALESCE(",
             "FROM unnest($1::text[], $2::text[]) WITH ORDINALITY AS r(prefix, code, ord)",
@@ -1186,13 +1331,53 @@ mod pg_integration {
             "CREATE TABLE attestation_records (id UUID PRIMARY KEY, enclave_id UUID NOT NULL, \
              tenant_id UUID NOT NULL, result TEXT NOT NULL, tcb_status TEXT NOT NULL, \
              fail_reason TEXT, tee_type TEXT NOT NULL, policy_id UUID, latency_ms INTEGER, \
-             attested_at TIMESTAMPTZ NOT NULL DEFAULT NOW())",
+             attested_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), tcb_posture JSONB)",
         )
         .await;
         let outcome = exercise(&mut conn).await;
         run(&mut conn, "RESET search_path").await;
         run(&mut conn, &format!("DROP SCHEMA {scratch} CASCADE")).await;
         outcome.expect("every listing counted and paged the rows its filters name");
+    }
+
+    /// TCB-POSTURE: a third tenant's three passes, one behind on
+    /// AMD-SB-3059, one current, one without a posture; the tenant.
+    async fn posture_records(conn: &mut sqlx::PgConnection, enclave: Uuid) -> Result<Uuid, String> {
+        let tenant = Uuid::new_v4();
+        let behind = serde_json::json!({"baseline": null, "level": "lowest_of_committed_launch_signing",
+            "verdict": "behind", "advisories": [{"id": "AMD-SB-3059", "status": "behind", "missing": {"snp": 8}}]});
+        let current = serde_json::json!({"baseline": null, "level": "lowest_of_committed_launch_signing",
+            "verdict": "current", "advisories": [{"id": "AMD-SB-1", "status": "met"}]});
+        for posture in [Some(behind), Some(current), None] {
+            sqlx::query(
+                "INSERT INTO attestation_records (id, enclave_id, tenant_id, result, tcb_status, \
+                 tee_type, tcb_posture) VALUES ($1, $2, $3, 'pass', 'NotPublished', 'SEV_SNP', $4)",
+            )
+            .bind(Uuid::new_v4())
+            .bind(enclave)
+            .bind(tenant)
+            .bind(posture)
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| format!("posture record: {e}"))?;
+        }
+        Ok(tenant)
+    }
+
+    /// TCB-POSTURE P3b: a second enclave, with one pass of `tenant`; its id.
+    async fn other_enclave_record(conn: &mut sqlx::PgConnection, tenant: Uuid) -> Result<Uuid, String> {
+        let other = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO attestation_records (id, enclave_id, tenant_id, result, tcb_status, \
+             tee_type) VALUES ($1, $2, $3, 'pass', 'NotPublished', 'SEV_SNP')",
+        )
+        .bind(Uuid::new_v4())
+        .bind(other)
+        .bind(tenant)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| format!("other enclave: {e}"))?;
+        Ok(other)
     }
 
     /// The rows: tenant A's refusals of three kinds, two without a code, two
@@ -1228,11 +1413,21 @@ mod pg_integration {
             .await
             .map_err(|e| format!("record: {e}"))?;
         }
+        let tenant_c = posture_records(&mut *conn, enclave).await?;
+        let other = other_enclave_record(&mut *conn, tenant_b).await?;
         let filters = |result: Option<&str>, search: Option<&str>, code: Option<FailCode>| ListingFilters {
             search: search.map(str::to_owned),
             tee_type: search.map(|_| "SEV_SNP".to_owned()),
             result: result.map(str::to_owned),
             fail_code: code,
+            tcb_posture: None,
+            advisory: None,
+            enclave_id: None,
+        };
+        let posture = |verdict: Option<PostureVerdict>, advisory: Option<&str>| ListingFilters {
+            tcb_posture: verdict,
+            advisory: advisory.map(str::to_owned),
+            ..filters(None, None, None)
         };
         let cases = [
             (Some(tenant_a), filters(None, None, Some(FailCode::MeasurementNotWhitelisted)), 1),
@@ -1243,6 +1438,19 @@ mod pg_integration {
             (Some(tenant_a), filters(Some("pass"), None, Some(FailCode::MeasurementNotWhitelisted)), 0),
             (Some(tenant_a), filters(None, Some("%node-a%"), Some(FailCode::MeasurementNotWhitelisted)), 1),
             (Some(tenant_a), filters(None, Some("%node-b%"), None), 0),
+            (Some(tenant_c), posture(None, None), 3),
+            (Some(tenant_c), posture(Some(PostureVerdict::Behind), None), 1),
+            (Some(tenant_c), posture(Some(PostureVerdict::Current), None), 1),
+            (Some(tenant_c), posture(Some(PostureVerdict::Unknown), None), 0),
+            (Some(tenant_c), posture(None, Some("AMD-SB-3059")), 1),
+            (Some(tenant_c), posture(None, Some("AMD-SB-9999")), 0),
+            // A bulletin the current record meets is not named `behind`.
+            (Some(tenant_c), posture(None, Some("AMD-SB-1")), 0),
+            (Some(tenant_a), posture(Some(PostureVerdict::Behind), None), 0),
+            // P3b: one enclave's records; the other enclave's none.
+            (Some(tenant_c), ListingFilters { enclave_id: Some(enclave), ..filters(None, None, None) }, 3),
+            (None, ListingFilters { enclave_id: Some(other), ..filters(None, None, None) }, 1),
+            (Some(tenant_a), ListingFilters { enclave_id: Some(other), ..filters(None, None, None) }, 0),
         ];
         let rules = sql_rules();
         let page = page_sql("ar.attested_at", "DESC");

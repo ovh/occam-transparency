@@ -620,6 +620,22 @@ impl TdxVerifier {
         };
         let td_measurement = occam_shared::tdx_td_measurement::td_measurement(&registers);
 
+        // The posture of Intel's matched level against the bulletin baseline
+        // (TCB-POSTURE, warn only): Intel's own status is the verdict, its
+        // advisoryIDs, already read and carried in `intel_tcb.level`, are
+        // named. And the platform family's id, from the FMSPC and PCE-ID the
+        // PCK certificate carries (the PPID stays unread).
+        let tcb_posture = intel_tcb.as_ref().map(|d| {
+            occam_shared::tcb_baseline::tdx_posture(
+                occam_shared::tcb_baseline::embedded(),
+                &d.level.status,
+                &d.level.advisory_ids,
+            )
+        });
+        let platform_id = intel_tcb
+            .as_ref()
+            .and_then(|d| occam_shared::tcb_baseline::tdx_platform_id(&d.fmspc, &d.pce_id));
+
         Ok(VerificationResult {
             tcb_status,
             mrenclave: crate::quote_digest(&td_measurement)?,
@@ -637,6 +653,8 @@ impl TdxVerifier {
             // A CPU verifier says nothing of a GPU (B300-13).
             gpu: None,
             cpu_only_composite: None,
+            tcb_posture,
+            platform_id,
         })
     }
 }
@@ -851,6 +869,19 @@ mod tests {
             )
             .await
             .expect("a genuine quote from a current platform is accepted");
+        // TCB-POSTURE: Intel's `UpToDate` is `current`, no advisory named,
+        // judged against the embedded baseline; the platform family's id over
+        // the FMSPC and PCE-ID below.
+        let posture = result.tcb_posture.clone().expect("an accepted TDX quote carries a posture");
+        assert_eq!(posture.verdict, occam_shared::tcb_baseline::PostureVerdict::Current);
+        assert_eq!(posture.level, occam_shared::tcb_baseline::LEVEL_INTEL);
+        assert_eq!(posture.advisories, Vec::new());
+        assert_eq!(
+            posture.baseline,
+            occam_shared::tcb_baseline::embedded().map(occam_shared::tcb_baseline::Baseline::reference)
+        );
+        assert_eq!(result.platform_id, occam_shared::tcb_baseline::tdx_platform_id("70a06d070000", "0000"));
+        assert!(result.platform_id.is_some());
         let d = result.intel_tcb.expect("an accepted TDX quote carries intel_tcb");
         assert_eq!(d.fmspc, "70a06d070000");
         assert_eq!(d.pce_id, "0000");

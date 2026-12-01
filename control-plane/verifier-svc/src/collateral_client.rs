@@ -902,7 +902,7 @@ impl TcbSpls {
 ///
 /// See the long note in `fetch_vcek_amd`: Turin fills 8 of the 64 bytes and
 /// AMD KDS answers 404 when the padding is sent as part of the identifier.
-fn significant_chip_id(chip_id: &[u8]) -> &[u8] {
+pub(crate) fn significant_chip_id(chip_id: &[u8]) -> &[u8] {
     chip_id
         .iter()
         .rposition(|&b| b != 0)

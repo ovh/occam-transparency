@@ -151,6 +151,16 @@ pub struct VerificationResult {
     /// CPU half. `None` otherwise; with GPUs, `gpu.composite` names it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_only_composite: Option<TeeType>,
+    /// The firmware's posture against the bulletin baseline embedded in
+    /// occam-shared (TCB-POSTURE, 2026-11-30, warn only): computed by the
+    /// CPU verifier from the levels it decoded, decides nothing here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcb_posture: Option<occam_shared::tcb_baseline::TcbPosture>,
+    /// The platform's id (TCB-POSTURE, `tcb_baseline::snp_platform_id`,
+    /// `tdx_platform_id`): an operator's key, stored by api-gw in
+    /// `attestation_records.platform_id`, never in a token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform_id: Option<String>,
 }
 
 /// Context carried through the full verification call chain.
@@ -394,6 +404,16 @@ pub struct VerifyResponse {
     /// CPU attestation's answer keeps its keys.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpu: Option<nras::GpuAppraisal>,
+    /// The CPU firmware's posture against the bulletin baseline
+    /// (TCB-POSTURE, 2026-11-30), which api-gw copies into
+    /// `cpu_claims.tcb_posture` and never computes. Absent when the verifier
+    /// computed none, so an answer of before keeps its keys.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tcb_posture: Option<occam_shared::tcb_baseline::TcbPosture>,
+    /// The platform's id (TCB-POSTURE P3): api-gw stores it beside the
+    /// attestation record, for the operator's view; never put in a result.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub platform_id: Option<String>,
 }
 
 /// Minimal error response -- never leaks internal state.
@@ -748,6 +768,8 @@ fn answer_verified(
         tdx_registers: vr.tdx_registers.clone(),
         cpu_tee_type: vr.tee_type,
         gpu: vr.gpu.clone(),
+        tcb_posture: vr.tcb_posture.clone(),
+        platform_id: vr.platform_id.clone(),
     };
     (
         StatusCode::OK,
@@ -1551,6 +1573,11 @@ pub struct SnpCollateralResponse {
     /// commits to it (`result_signer_binding`) and the measurement above is
     /// its own (audit H1, 2026-10-03).
     pub report_data: String,
+    /// The verified report's firmware posture against the embedded bulletin
+    /// baseline, as `/verify` computes it for a result (TCB-POSTURE P3b):
+    /// `api-gw` publishes its guests' beside the floor. Warn only; `null`
+    /// when none was computed.
+    pub tcb_posture: Option<occam_shared::tcb_baseline::TcbPosture>,
 }
 
 /// `POST /collateral/snp` - the VCEK and chain that verify a report.
@@ -1585,7 +1612,7 @@ async fn snp_collateral_handler<K: KmsClient + 'static>(
             .into_response()
     };
     match state.snp.collateral_for(&req.report, &ctx).await {
-        Ok((vcek, chain, measurement, report_data)) => match String::from_utf8(chain) {
+        Ok(snp_verifier::SnpCollateral { vcek, chain, measurement, report_data, tcb_posture }) => match String::from_utf8(chain) {
             // PEM, or nothing: a Relying Party parses it with a PEM loader,
             // and a DER chain passed through as text would fail there as a
             // broken chain rather than here as what it is.
@@ -1596,6 +1623,7 @@ async fn snp_collateral_handler<K: KmsClient + 'static>(
                     cert_chain: pem,
                     measurement,
                     report_data,
+                    tcb_posture,
                 }),
             )
                 .into_response(),
@@ -2155,9 +2183,13 @@ mod tests {
             tdx_registers: None,
             cpu_tee_type: TeeType::Tdx,
             gpu: None,
+            tcb_posture: None,
+            platform_id: None,
         };
         let json = serde_json::to_value(&resp).unwrap();
         assert!(json.get("gpu").is_none(), "a CPU answer carries no gpu key");
+        assert!(json.get("tcb_posture").is_none(), "absent, not null");
+        assert!(json.get("platform_id").is_none(), "absent, not null");
         assert_eq!(json["success"], true);
         assert_eq!(json["measurement_id"], "test_measurement");
     }
@@ -2616,6 +2648,8 @@ mod composite_tests {
             tdx_registers: None,
             gpu: None,
             cpu_only_composite: None,
+            tcb_posture: None,
+            platform_id: None,
         }
     }
 
@@ -2894,6 +2928,22 @@ mod composite_tests {
         assert_eq!(body["measurement_id"], occam_shared::crypto::base64url_encode(&[0xab; 48]));
         assert_eq!(body["signer_id"], occam_shared::crypto::base64url_encode(&[0xcd; 48]));
         assert_eq!(body["snp_tcb"], serde_json::to_value(vr.snp_tcb).expect("JSON"));
+    }
+
+    /// TCB-POSTURE: a result carrying a posture and a platform id is
+    /// answered with both, as computed; one without either keeps the nine
+    /// keys above (the test before this one).
+    #[tokio::test]
+    async fn the_verify_answer_carries_the_posture_and_the_platform_id() {
+        let mut vr = snp_result();
+        let levels = vr.snp_tcb.expect("levels");
+        let posture =
+            occam_shared::tcb_baseline::snp_posture(occam_shared::tcb_baseline::embedded(), Some("Turin"), &levels);
+        vr.tcb_posture = Some(posture.clone());
+        vr.platform_id = Some("ab".repeat(32));
+        let body = body_of(answer_verified(Uuid::from_u128(1), 0.0, &vr)).await;
+        assert_eq!(body["tcb_posture"], serde_json::to_value(&posture).expect("JSON"));
+        assert_eq!(body["platform_id"], "ab".repeat(32));
     }
 
     /// B300-13: a composite whose quote its CPU verifier verifies and whose

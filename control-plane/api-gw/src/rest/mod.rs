@@ -48,6 +48,7 @@ pub mod stale_revocation;
 // A tenant's requirement of secret_wrap v2 (2026-10-24, lot PQ-2, Q-PQ-4).
 pub mod secret_wrap_policy;
 pub mod tenant_purge;
+pub mod tcb_posture;
 pub mod tenants;
 pub mod transparency_page;
 pub mod well_known;
@@ -245,6 +246,7 @@ pub fn api_routes() -> Router<AppState> {
         .merge(dp_bundle::routes())
         .merge(key_mode::routes())
         .merge(image_kind::routes())
+        .merge(tcb_posture::routes())
 }
 
 #[cfg(test)]
@@ -468,6 +470,8 @@ pub mod tests {
         // 2026-11-29 (API-ACCESS): a tenant's API access, served by the pods.
         "/api/v1/api-clients/00000000-0000-0000-0000-000000000000",
         "/api/v1/api-clients/00000000-0000-0000-0000-000000000000/secret",
+        // 2026-11-30 (TCB-POSTURE P3): the fleet's firmware posture.
+        "/api/v1/tcb/posture",
     ];
 
     /// The number of distinct paths `api_routes()` declares under `/api/v1`.
@@ -509,8 +513,9 @@ pub mod tests {
     /// `/pki/root/retire`. 73 on 2026-11-28 (ENCLAVE-PAGE):
     /// `/enclaves/{id}/measurement`. 74 the same day (FW-RETIRE):
     /// `/firmware/{sha256}/usage`. 76 on 2026-11-29 (API-ACCESS):
-    /// `/api-clients/{id}` and `/api-clients/{id}/secret`.
-    const TENANT_ROUTE_COUNT: usize = 76;
+    /// `/api-clients/{id}` and `/api-clients/{id}/secret`. 77 on
+    /// 2026-11-30 (TCB-POSTURE P3): `/tcb/posture`.
+    const TENANT_ROUTE_COUNT: usize = 77;
 
     #[test]
     fn the_documented_list_covers_every_route() {
@@ -2753,6 +2758,32 @@ pub mod tests {
         assert_eq!(doc["version"].as_str(), Some(env!("CARGO_PKG_VERSION")));
     }
 
+    /// TCB-POSTURE P3b: the decision plane's own posture is a key of the
+    /// discovery document, `null` in `okms` mode; under `tee` each guest
+    /// with its posture, this guest first.
+    #[tokio::test]
+    async fn the_discovery_document_names_the_decision_planes_posture() {
+        let (_, _, _, doc) = served("/.well-known/attestation-service").await;
+        assert!(doc.get("decision_plane_tcb_posture").is_some_and(serde_json::Value::is_null), "{doc}");
+        let posture: occam_shared::tcb_baseline::TcbPosture = serde_json::from_value(serde_json::json!({
+            "baseline": null, "generation": "Turin", "level": "lowest_of_committed_launch_signing",
+            "verdict": "behind", "advisories": [{"id": "AMD-SB-3059", "status": "behind", "missing": {"snp": 8}}]
+        }))
+        .expect("a posture");
+        let guests = [
+            crate::result_signer::GuestPosture { kid: "a".into(), this_guest: true, tcb_posture: Some(posture) },
+            crate::result_signer::GuestPosture { kid: "b".into(), this_guest: false, tcb_posture: None },
+        ];
+        let got = well_known::decision_plane_posture_document(Some(&guests));
+        assert_eq!(got["guests"][0]["kid"], "a");
+        assert_eq!(got["guests"][0]["this_guest"], true);
+        assert_eq!(got["guests"][0]["tcb_posture"]["verdict"], "behind");
+        assert!(got["guests"][1]["tcb_posture"].is_null(), "{got}");
+        assert_eq!(got["floor"], "snp_tcb_floor");
+        assert_eq!(got["judged_against"], "tcb_baseline");
+        assert!(well_known::decision_plane_posture_document(None).is_null());
+    }
+
     #[tokio::test]
     async fn the_eat_profile_v2_is_frozen() {
         let (status, content_type, cache_control, profile) = served("/eat/profile/v2").await;
@@ -2801,6 +2832,73 @@ pub mod tests {
         for (key, value) in frozen.as_object().expect("an object") {
             assert_eq!(&profile[key], value, "profile {key}");
         }
+    }
+
+    /// TCB-POSTURE (P2): the discovery document names the floor this process
+    /// reads and the embedded baseline, and both EAT profiles describe
+    /// `cpu_claims.tcb_posture`. Keys added; the frozen tests above are
+    /// untouched and still pass.
+    #[tokio::test]
+    async fn the_discovery_names_the_floor_and_the_baseline_and_the_profiles_the_posture() {
+        let (_, _, _, doc) = served("/.well-known/attestation-service").await;
+        assert_eq!(
+            doc["snp_tcb_floor"],
+            well_known::snp_tcb_floor_of(std::env::var("OCCAM_SNP_MIN_TCB").ok().as_deref())
+        );
+        let b = occam_shared::tcb_baseline::embedded().expect("the embedded baseline loads");
+        assert_eq!(doc["tcb_baseline"]["digest"], b.digest);
+        assert_eq!(doc["tcb_baseline"]["revision"], b.revision);
+        assert_eq!(doc["tcb_baseline"]["right_firmware"], serde_json::to_value(b.right_firmware()).expect("JSON"));
+        assert_eq!(doc["tcb_baseline"]["amd"], serde_json::to_value(&b.amd).expect("JSON"));
+        for path in ["/eat/profile/v2", "/eat/profile/v3"] {
+            let (_, _, _, profile) = served(path).await;
+            assert_eq!(profile["tcb_posture"], well_known::tcb_posture_description(), "{path}");
+        }
+        let s = spec();
+        let documented = &s["components"]["schemas"]["DiscoveryDocument"]["properties"];
+        assert!(documented.get("snp_tcb_floor").is_some() && documented.get("tcb_baseline").is_some());
+        let example = &s["paths"]["/.well-known/attestation-service"]["get"]["responses"]["200"]["content"]
+            ["application/json"]["example"];
+        assert_eq!(example["tcb_baseline"]["right_firmware"], doc["tcb_baseline"]["right_firmware"]);
+        assert_eq!(example["tcb_baseline"]["digest"], doc["tcb_baseline"]["digest"], "the example's digest is the file's");
+        let described = &s["components"]["schemas"]["EatProfile"]["properties"]["tcb_posture"]["required"];
+        let description = well_known::tcb_posture_description();
+        let mut keys: Vec<&str> = description.as_object().expect("an object").keys().map(String::as_str).collect();
+        let mut documented: Vec<&str> =
+            described.as_array().expect("a list").iter().filter_map(serde_json::Value::as_str).collect();
+        documented.sort_unstable();
+        keys.sort_unstable();
+        assert_eq!(documented, keys, "the profile's tcb_posture keys, documented");
+    }
+
+    /// TCB-POSTURE (P3): `GET /api/v1/tcb/posture` is documented with the
+    /// view's schema, and the claim's schema names the struct's fields.
+    #[test]
+    fn the_posture_view_and_claim_are_documented() {
+        let s = spec();
+        assert!(s["paths"]["/api/v1/tcb/posture"]["get"].is_object());
+        let claim = &s["components"]["schemas"]["TcbPosture"]["properties"];
+        for key in ["baseline", "generation", "level", "verdict", "advisories"] {
+            assert!(claim.get(key).is_some(), "{key}");
+        }
+        assert!(s["components"]["schemas"]["Attestation"]["properties"].get("tcb_posture").is_some());
+    }
+
+    /// TCB-POSTURE (P2): the floor's publication, on the one parser: null
+    /// unset or blank, the components of a floor that parses, null
+    /// components for one that does not (which the verifier refuses all on).
+    #[test]
+    fn the_published_floor_is_the_verifiers_reading() {
+        assert!(well_known::snp_tcb_floor_of(None).is_null());
+        assert!(well_known::snp_tcb_floor_of(Some("  ")).is_null());
+        let f = well_known::snp_tcb_floor_of(Some(" 0,0,1,71 "));
+        assert_eq!(f["configured"], "0,0,1,71");
+        assert_eq!(f["components"], serde_json::json!({ "bl": 0, "tee": 0, "snp": 1, "ucode": 71 }));
+        let f = well_known::snp_tcb_floor_of(Some("3,2,8,98,1"));
+        assert_eq!(f["components"]["fmc"], 1);
+        let f = well_known::snp_tcb_floor_of(Some("1,2,3"));
+        assert_eq!(f["configured"], "1,2,3");
+        assert!(f["components"].is_null());
     }
 
     /// NOT frozen: decision Q-17 (2026-10-12) removes `NVIDIA_B100_CC`, and the

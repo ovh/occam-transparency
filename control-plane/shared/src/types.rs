@@ -864,6 +864,14 @@ pub struct CpuClaims {
     /// from an older verifier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tdx: Option<TdxRegisterClaims>,
+    /// The firmware's posture against oCCAM's bulletin baseline
+    /// (TCB-POSTURE, 2026-11-30, `crate::tcb_baseline`): computed by
+    /// verifier-svc, copied here by api-gw, deciding nothing (warn only).
+    /// Absent (never `null`) from a result of a verifier older than the
+    /// field, so every result of before, the frozen ones among them, keeps
+    /// its bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcb_posture: Option<crate::tcb_baseline::TcbPosture>,
 }
 
 /// The registers of a TD report - see `CpuClaims::tdx`.
@@ -1559,6 +1567,14 @@ pub enum AuditAction {
     /// policy's tenant; the details name the policy and the kind.
     #[serde(rename = "policy.image_kind_declared")]
     PolicyImageKindDeclared,
+    /// A platform's TCB posture verdict, about to change between two of its
+    /// results (TCB-POSTURE P3, 2026-11-30): written by api-gw's
+    /// `/v1/attest` before the record, filed under the system tenant (a
+    /// platform hosts several tenants); the details name the platform id,
+    /// the verdict before and after, the baseline revision and the
+    /// attestation.
+    #[serde(rename = "platform.posture_changed")]
+    PlatformPostureChanged,
 }
 
 impl fmt::Display for AuditAction {
@@ -1634,6 +1650,7 @@ impl fmt::Display for AuditAction {
             Self::PolicyKeyModeDeclared => "policy.key_mode_declared",
             Self::PolicyKeyModeSuperseded => "policy.key_mode_superseded",
             Self::PolicyImageKindDeclared => "policy.image_kind_declared",
+            Self::PlatformPostureChanged => "platform.posture_changed",
         };
         write!(f, "{s}")
     }
@@ -2859,6 +2876,7 @@ mod tests {
             AuditAction::PolicyKeyModeDeclared,
             AuditAction::PolicyKeyModeSuperseded,
             AuditAction::PolicyImageKindDeclared,
+            AuditAction::PlatformPostureChanged,
         ] {
             let wire = serde_json::to_value(&action)
                 .expect("an audit action is a unit variant and always serialises");

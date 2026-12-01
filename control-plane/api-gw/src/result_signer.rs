@@ -86,6 +86,7 @@ use occam_shared::crypto::{base64url_encode, sha256};
 use occam_shared::errors::KmsError;
 use occam_shared::kms_client::KmsClient;
 use occam_shared::result_signer_binding;
+use occam_shared::tcb_baseline::TcbPosture;
 use occam_shared::types::KeyRef;
 
 use crate::jwks::{pubkey_to_jwk, Jwk};
@@ -236,6 +237,21 @@ impl ResultSigner {
         }
     }
 
+    /// Each live decision-plane guest's firmware posture (TCB-POSTURE P3b),
+    /// for the discovery document; `None` in `okms` mode, where no guest
+    /// signs. See [`TeeSigner::guest_postures`].
+    pub async fn guest_postures(
+        &self,
+        db: &sqlx::PgPool,
+        http: &reqwest::Client,
+        verifier_svc_url: &str,
+    ) -> Option<Vec<GuestPosture>> {
+        match self {
+            Self::Okms { .. } => None,
+            Self::Tee(t) => Some(t.guest_postures(db, http, verifier_svc_url).await),
+        }
+    }
+
     /// `okms` or `tee`, for the discovery document.
     #[must_use]
     pub const fn mode(&self) -> &'static str {
@@ -259,9 +275,28 @@ pub struct TeeSigner {
     /// key - they are the collateral of one report, which never changes.
     collateral: tokio::sync::OnceCell<Collateral>,
     /// Other guests' keys this guest has admitted on their evidence
-    /// ([`TeeSigner::peer_key`]): `kid` → (SEC1 point, when). Positive
-    /// verdicts only, each for [`PEER_VERDICT_SECS`].
-    peers: std::sync::Mutex<std::collections::HashMap<String, (Vec<u8>, std::time::Instant)>>,
+    /// ([`TeeSigner::peer_key`]): `kid` → (SEC1 point, its report's
+    /// posture, when). Positive verdicts only, each for [`PEER_VERDICT_SECS`].
+    peers: std::sync::Mutex<std::collections::HashMap<String, PeerVerdict>>,
+}
+
+/// A peer admitted: its SEC1 point, its report's posture, when.
+type PeerVerdict = (Vec<u8>, Option<TcbPosture>, std::time::Instant);
+
+/// One decision-plane guest's firmware posture (TCB-POSTURE P3b): the
+/// `tcb_posture` `verifier-svc` computed when it verified the guest's
+/// SEV-SNP report to the AMD root (`POST /collateral/snp`), against the
+/// bulletin baseline. Warn only, as a result's posture is; the floor is what
+/// refuses. A Relying Party recomputes it from the guest's evidence and the
+/// published baseline: this is the operator's reading, not a proof.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct GuestPosture {
+    /// The guest's key, the `kid` its results and evidence name.
+    pub kid: String,
+    /// Whether it is the guest that served the document.
+    pub this_guest: bool,
+    /// Its report's posture; `null` when `verifier-svc` gave none.
+    pub tcb_posture: Option<TcbPosture>,
 }
 
 /// How long a peer key admitted on its evidence is used without asking
@@ -337,6 +372,12 @@ pub struct Collateral {
     /// ([`admit_peer`]); never served, for the same reason as `measurement`.
     #[serde(default, skip_serializing)]
     pub report_data: Option<String>,
+    /// The report's firmware posture as `verifier-svc` computed it when it
+    /// verified the report (TCB-POSTURE P3b); `None` from an older verifier.
+    /// Published in the discovery document ([`GuestPosture`]), never in the
+    /// evidence document, which a Relying Party verifies itself.
+    #[serde(default, skip_serializing)]
+    pub tcb_posture: Option<TcbPosture>,
 }
 
 /// The document a Relying Party checks before trusting the key.
@@ -418,8 +459,19 @@ impl TeeSigner {
         verifier_svc_url: &str,
         kid: &str,
     ) -> Result<Vec<u8>, String> {
-        if let Some(sec1) = self.cached_peer(kid) {
-            return Ok(sec1);
+        self.admitted_peer(db, http, verifier_svc_url, kid).await.map(|(sec1, _)| sec1)
+    }
+
+    /// [`Self::peer_key`], with the posture of the peer's report.
+    async fn admitted_peer(
+        &self,
+        db: &sqlx::PgPool,
+        http: &reqwest::Client,
+        verifier_svc_url: &str,
+        kid: &str,
+    ) -> Result<(Vec<u8>, Option<TcbPosture>), String> {
+        if let Some(admitted) = self.cached_peer(kid) {
+            return Ok(admitted);
         }
         let own = self
             .collateral
@@ -447,17 +499,57 @@ impl TeeSigner {
         let peer = fetch_collateral(http, verifier_svc_url, report).await?;
         admit_peer(own_measurement, &sec1, &peer)?;
         if let Ok(mut peers) = self.peers.lock() {
-            peers.insert(kid.to_string(), (sec1.clone(), std::time::Instant::now()));
+            peers.insert(kid.to_string(), (sec1.clone(), peer.tcb_posture.clone(), std::time::Instant::now()));
         }
-        Ok(sec1)
+        Ok((sec1, peer.tcb_posture))
     }
 
-    fn cached_peer(&self, kid: &str) -> Option<Vec<u8>> {
+    fn cached_peer(&self, kid: &str) -> Option<(Vec<u8>, Option<TcbPosture>)> {
         // Copied out under the lock and the lock released at once
         // (clippy::significant_drop_tightening).
         let found = self.peers.lock().ok()?.get(kid).cloned();
-        let (sec1, at) = found?;
-        (at.elapsed().as_secs() < PEER_VERDICT_SECS).then_some(sec1)
+        let (sec1, posture, at) = found?;
+        (at.elapsed().as_secs() < PEER_VERDICT_SECS).then_some((sec1, posture))
+    }
+
+    /// This guest's posture first, then each other live guest's that this
+    /// guest admits on its evidence ([`admit_peer`]: this very image, its
+    /// report committing to its key), oldest first (TCB-POSTURE P3b).
+    ///
+    /// Never an error: a guest whose report cannot be verified now, or that
+    /// is another image, is left out and logged, and this guest's own
+    /// posture is `null` while its collateral cannot be fetched. Each
+    /// verdict is the one [`Self::peer_key`] keeps, so a peer's report is
+    /// asked of `verifier-svc` at most once per [`PEER_VERDICT_SECS`].
+    pub async fn guest_postures(
+        &self,
+        db: &sqlx::PgPool,
+        http: &reqwest::Client,
+        verifier_svc_url: &str,
+    ) -> Vec<GuestPosture> {
+        let own = self
+            .collateral
+            .get_or_try_init(|| fetch_collateral(http, verifier_svc_url, &self.evidence.report))
+            .await
+            .ok()
+            .and_then(|c| c.tcb_posture.clone());
+        let mut out = vec![GuestPosture { kid: self.kid.clone(), this_guest: true, tcb_posture: own }];
+        let live = match live_jwks(db).await {
+            Ok(live) => live,
+            Err(e) => {
+                tracing::warn!(error = %e, "guest postures: decision_plane_signers unreadable; this guest's alone");
+                return out;
+            }
+        };
+        for jwk in live.iter().filter(|j| j.kid != self.kid) {
+            match self.admitted_peer(db, http, verifier_svc_url, &jwk.kid).await {
+                Ok((_, tcb_posture)) => {
+                    out.push(GuestPosture { kid: jwk.kid.clone(), this_guest: false, tcb_posture });
+                }
+                Err(reason) => tracing::warn!(kid = %jwk.kid, %reason, "guest postures: a live guest not admitted; left out"),
+            }
+        }
+        out
     }
 
     /// The evidence document with its collateral, fetching the collateral
@@ -1023,6 +1115,7 @@ mod admit_peer_tests {
             cert_chain: String::new(),
             measurement: Some(measurement.to_string()),
             report_data: Some(hex::encode(report_data)),
+            tcb_posture: None,
         }
     }
 

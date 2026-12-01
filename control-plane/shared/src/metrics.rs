@@ -24,6 +24,8 @@
 //! | `occam_tls_cert_expiry_seconds{service}` | the database, same task |
 //! | `occam_gpu_verdicts_total{source,status}` | `verifier-svc`, per GPU appraisal (B300-13) |
 //! | `occam_nras_latency_seconds{outcome}` | `verifier-svc`, per call to NRAS (B300-13) |
+//! | `occam_enclaves_by_posture{verdict}` | the database, [`publish_fleet_gauges_forever`] (TCB-POSTURE) |
+//! | `occam_platforms_by_posture{generation,verdict}` | the database, same task (TCB-POSTURE) |
 //!
 //! The last three are **fleet-wide** numbers read from PostgreSQL, not
 //! per-process counts. Every `api-gw` replica runs the task and publishes the
@@ -32,13 +34,20 @@
 //!
 //! Until 2026-09-28 four names were registered and set by nothing, each with
 //! `NOT YET POPULATED` in its help text. Three now have a source.
-//! The fourth, `occam_tcb_advisories_ingested_total`, was **removed**: no code
-//! ingests an advisory. Intel's TCB info is fetched and verified
-//! (`verifier-svc/src/intel_collateral.rs`) but its advisory IDs are not read,
-//! the cache holding it is per process - so "new" would mean "new since this
-//! replica started", and every restart would announce every advisory - and
-//! AMD publishes no equivalent at all. Exporting a counter that can only ever
-//! be zero is the failure this module was written to end.
+//! The fourth, `occam_tcb_advisories_ingested_total`, was **removed**, and
+//! stays removed: nothing counts an advisory. Intel's advisory IDs ARE read,
+//! since 2026-10-02: verifier-svc carries the matched level's `advisoryIDs`
+//! into `cpu_claims.intel_tcb.level.advisory_ids`, and since TCB-POSTURE
+//! (2026-11-30) names them in `cpu_claims.tcb_posture` (this comment said
+//! they were not read until that lot). A counter of them would still be
+//! wrong: the cache holding Intel's TCB info is per process, so "new" would
+//! mean "new since this replica started", and every restart would announce
+//! every advisory; AMD publishes no equivalent at all (its bulletins reach
+//! oCCAM only through the curated baseline, `tcb_baseline`). Exporting a
+//! counter that can only ever be zero, or that counts restarts, is the
+//! failure this module was written to end. The posture gauges
+//! (`occam_enclaves_by_posture`, `occam_platforms_by_posture`) count stored
+//! verdicts instead.
 //!
 //! See `product-documentation/as-built/known-gaps.md` step 06.
 
@@ -101,6 +110,14 @@ pub struct Metrics {
     /// operation, all the time. An expiring CA is the event nothing else
     /// reports: every agent certificate it issued stops verifying at once.
     pub tls_cert_expiry: IntGaugeVec,
+    /// Enclaves enrolled or verified, by the TCB posture verdict of their
+    /// newest passing record (`current`, `behind`, `unknown`, or
+    /// `not_assessed` for one without a posture): TCB-POSTURE P3, 2026-11-30.
+    pub enclaves_by_posture: IntGaugeVec,
+    /// Platforms (`attestation_records.platform_id`), by generation (the
+    /// posture's, or the record's TEE type for TDX) and the verdict of their
+    /// newest record carrying a posture: TCB-POSTURE P3.
+    pub platforms_by_posture: IntGaugeVec,
 }
 
 impl Metrics {
@@ -175,6 +192,8 @@ impl Metrics {
         )
         .expect("metric definition is a constant");
 
+        let (enclaves_by_posture, platforms_by_posture) = posture_metrics();
+
         for collector in [
             Box::new(attestation_verdicts.clone()) as Box<dyn prometheus::core::Collector>,
             Box::new(attestation_duration.clone()),
@@ -186,6 +205,8 @@ impl Metrics {
             Box::new(tls_cert_expiry.clone()),
             Box::new(enrollments_active.clone()),
             Box::new(pck_cache_expiring.clone()),
+            Box::new(enclaves_by_posture.clone()),
+            Box::new(platforms_by_posture.clone()),
         ] {
             registry
                 .register(collector)
@@ -204,8 +225,36 @@ impl Metrics {
             enrollments_active,
             pck_cache_expiring,
             tls_cert_expiry,
+            enclaves_by_posture,
+            platforms_by_posture,
         }
     }
+}
+
+/// The two posture gauges (TCB-POSTURE P3): fleet-wide, read from the
+/// database by every api-gw replica, aggregated with `max`.
+fn posture_metrics() -> (IntGaugeVec, IntGaugeVec) {
+    let enclaves = IntGaugeVec::new(
+        Opts::new(
+            "occam_enclaves_by_posture",
+            "Enclaves enrolled or verified, by the TCB posture verdict of their newest passing \
+             record (current, behind, unknown, not_assessed). Fleet-wide, read from the database \
+             by every api-gw replica: aggregate with max, not sum.",
+        ),
+        &["verdict"],
+    )
+    .expect("metric definition is a constant");
+    let platforms = IntGaugeVec::new(
+        Opts::new(
+            "occam_platforms_by_posture",
+            "Platforms, by generation and the TCB posture verdict of their newest record carrying \
+             one. Fleet-wide, read from the database by every api-gw replica: aggregate with max, \
+             not sum.",
+        ),
+        &["generation", "verdict"],
+    )
+    .expect("metric definition is a constant");
+    (enclaves, platforms)
 }
 
 /// The two metrics of route A (B300-13, AI-OPS-04): GPU verdicts by source
@@ -364,7 +413,31 @@ struct FleetReading {
     pck_expiring: Vec<(i32, i64)>,
     /// `(kind, soonest not_after)` of the current CA certificates.
     ca_expiry: Vec<(String, Option<DateTime<Utc>>)>,
+    /// `(verdict, count)` of enclaves, [`ENCLAVES_BY_POSTURE_SQL`].
+    enclaves_by_posture: Vec<(String, i64)>,
+    /// `(generation, verdict, count)` of platforms, [`PLATFORMS_BY_POSTURE_SQL`].
+    platforms_by_posture: Vec<(String, String, i64)>,
 }
+
+/// Enclaves enrolled or verified, by the posture verdict of their newest
+/// passing record (TCB-POSTURE P3); `not_assessed` when it carries none.
+pub const ENCLAVES_BY_POSTURE_SQL: &str = "SELECT COALESCE(p.verdict, 'not_assessed'), count(*) \
+     FROM enclaves e \
+     LEFT JOIN LATERAL (SELECT ar.tcb_posture->>'verdict' AS verdict FROM attestation_records ar \
+                         WHERE ar.enclave_id = e.id AND ar.result = 'pass' \
+                         ORDER BY ar.attested_at DESC LIMIT 1) p ON TRUE \
+     WHERE e.status IN ('enrolled', 'verified') GROUP BY 1";
+
+/// Platforms by generation (the posture's, else the record's TEE type) and
+/// the verdict of their newest record carrying a posture (TCB-POSTURE P3).
+pub const PLATFORMS_BY_POSTURE_SQL: &str = "SELECT generation, verdict, count(*) FROM ( \
+       SELECT DISTINCT ON (platform_id) \
+              COALESCE(tcb_posture->>'generation', tee_type) AS generation, \
+              COALESCE(tcb_posture->>'verdict', 'unknown') AS verdict \
+         FROM attestation_records \
+        WHERE platform_id IS NOT NULL AND tcb_posture IS NOT NULL \
+        ORDER BY platform_id, attested_at DESC) newest \
+     GROUP BY generation, verdict";
 
 /// Label sets published by earlier refreshes, so that one that is no longer
 /// in the database is zeroed or withdrawn rather than left at its last value.
@@ -374,6 +447,10 @@ struct PublishedLabels {
     tee_types: BTreeSet<String>,
     /// CA kinds currently given an expiry.
     ca_services: BTreeSet<String>,
+    /// Posture verdicts given an enclave count at least once.
+    enclave_verdicts: BTreeSet<String>,
+    /// `(generation, verdict)` pairs given a platform count at least once.
+    platform_pairs: BTreeSet<(String, String)>,
 }
 
 /// Refresh the three fleet gauges from `db` every [`FLEET_GAUGE_INTERVAL`],
@@ -403,6 +480,8 @@ pub async fn publish_fleet_gauges_forever(db: sqlx::PgPool) {
                 m.enrollments_active.reset();
                 m.pck_cache_expiring.reset();
                 m.tls_cert_expiry.reset();
+                m.enclaves_by_posture.reset();
+                m.platforms_by_posture.reset();
                 published = PublishedLabels::default();
             }
         }
@@ -439,10 +518,19 @@ async fn read_fleet(db: &sqlx::PgPool) -> Result<FleetReading, sqlx::Error> {
     .fetch_all(db)
     .await?;
 
+    let enclaves_by_posture = sqlx::query_as::<_, (String, i64)>(ENCLAVES_BY_POSTURE_SQL)
+        .fetch_all(db)
+        .await?;
+    let platforms_by_posture = sqlx::query_as::<_, (String, String, i64)>(PLATFORMS_BY_POSTURE_SQL)
+        .fetch_all(db)
+        .await?;
+
     Ok(FleetReading {
         enrolled,
         pck_expiring,
         ca_expiry,
+        enclaves_by_posture,
+        platforms_by_posture,
     })
 }
 
@@ -493,6 +581,26 @@ fn publish_fleet(reading: &FleetReading, published: &mut PublishedLabels, now: D
     for (service, seconds) in expiries {
         set_cert_expiry(service, seconds);
         published.ca_services.insert(service.to_owned());
+    }
+
+    // TCB-POSTURE: a verdict or a (generation, verdict) pair no longer read
+    // is a real zero, as a gone TEE type is.
+    let verdicts: Vec<&str> = reading.enclaves_by_posture.iter().map(|(v, _)| v.as_str()).collect();
+    for gone in vanished(&published.enclave_verdicts, &verdicts) {
+        m.enclaves_by_posture.with_label_values(&[gone.as_str()]).set(0);
+    }
+    for (verdict, count) in &reading.enclaves_by_posture {
+        m.enclaves_by_posture.with_label_values(&[verdict.as_str()]).set(*count);
+        published.enclave_verdicts.insert(verdict.clone());
+    }
+    for (generation, verdict) in &published.platform_pairs {
+        if !reading.platforms_by_posture.iter().any(|(g, v, _)| g == generation && v == verdict) {
+            m.platforms_by_posture.with_label_values(&[generation.as_str(), verdict.as_str()]).set(0);
+        }
+    }
+    for (generation, verdict, count) in &reading.platforms_by_posture {
+        m.platforms_by_posture.with_label_values(&[generation.as_str(), verdict.as_str()]).set(*count);
+        published.platform_pairs.insert((generation.clone(), verdict.clone()));
     }
 }
 
@@ -549,6 +657,8 @@ mod tests {
             .enrollments_active
             .with_label_values(&["test"])
             .set(0);
+        metrics().enclaves_by_posture.with_label_values(&["test"]).set(0);
+        metrics().platforms_by_posture.with_label_values(&["test", "test"]).set(0);
     }
 
     #[test]
@@ -571,6 +681,9 @@ mod tests {
             // B300-22 (AI-OPS-02, AI-OPS-04): set by verifier-svc's route B.
             "occam_gpu_rim_cert_expiry_seconds",
             "occam_gpu_collateral_fetch_total",
+            // TCB-POSTURE P3: the posture gauges, read from the database.
+            "occam_enclaves_by_posture",
+            "occam_platforms_by_posture",
         ];
 
         touch_every_series();
@@ -649,6 +762,8 @@ mod tests {
             ],
             pck_expiring: vec![(24, 7)],
             ca_expiry: vec![("root".to_owned(), Some(now + chrono::Duration::days(30)))],
+            enclaves_by_posture: vec![],
+            platforms_by_posture: vec![],
         };
         publish_fleet(&first, &mut published, now);
 
@@ -663,6 +778,8 @@ mod tests {
             enrolled: vec![("PUBLISH_TEST_A".to_owned(), 2)],
             pck_expiring: vec![(24, 0)],
             ca_expiry: vec![],
+            enclaves_by_posture: vec![],
+            platforms_by_posture: vec![],
         };
         publish_fleet(&second, &mut published, now);
         assert_eq!(active("PUBLISH_TEST_A"), 2);
@@ -676,5 +793,40 @@ mod tests {
             !render().contains("service=\"pki-root\""),
             "a CA that is no longer there must not be reported as expiring in 0 s"
         );
+    }
+
+    /// TCB-POSTURE P3: the posture gauges published, then a verdict and a
+    /// platform pair gone from the reading: each a real zero.
+    #[test]
+    fn publishing_the_posture_gauges_zeroes_what_went() {
+        let now = Utc::now();
+        let mut published = PublishedLabels::default();
+        let reading = |enclaves: Vec<(&str, i64)>, platforms: Vec<(&str, &str, i64)>| FleetReading {
+            enrolled: vec![],
+            pck_expiring: vec![],
+            ca_expiry: vec![],
+            enclaves_by_posture: enclaves.into_iter().map(|(v, n)| (v.to_owned(), n)).collect(),
+            platforms_by_posture: platforms.into_iter().map(|(g, v, n)| (g.to_owned(), v.to_owned(), n)).collect(),
+        };
+        publish_fleet(
+            &reading(vec![("POSTURE_TEST_behind", 4), ("POSTURE_TEST_current", 2)], vec![("POSTURE_TEST_Turin", "behind", 1)]),
+            &mut published,
+            now,
+        );
+        let m = metrics();
+        let enclaves = |v: &str| m.enclaves_by_posture.with_label_values(&[v]).get();
+        let platforms = |g: &str, v: &str| m.platforms_by_posture.with_label_values(&[g, v]).get();
+        assert_eq!(enclaves("POSTURE_TEST_behind"), 4);
+        assert_eq!(enclaves("POSTURE_TEST_current"), 2);
+        assert_eq!(platforms("POSTURE_TEST_Turin", "behind"), 1);
+        publish_fleet(
+            &reading(vec![("POSTURE_TEST_current", 6)], vec![("POSTURE_TEST_Turin", "current", 1)]),
+            &mut published,
+            now,
+        );
+        assert_eq!(enclaves("POSTURE_TEST_behind"), 0, "a verdict gone is a real zero");
+        assert_eq!(enclaves("POSTURE_TEST_current"), 6);
+        assert_eq!(platforms("POSTURE_TEST_Turin", "behind"), 0, "a pair gone is a real zero");
+        assert_eq!(platforms("POSTURE_TEST_Turin", "current"), 1);
     }
 }

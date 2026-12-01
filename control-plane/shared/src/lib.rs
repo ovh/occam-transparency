@@ -133,6 +133,10 @@ pub mod gpu_tcb;
 // does not verify carries no fact about any GPU, so these are route A's
 // sentences, never one of gpu_tcb's four prefixes.
 pub mod nras_refusal;
+// The TCB posture (TCB-POSTURE, 2026-11-30): the bulletin baseline embedded
+// at build, a level's posture against it, the platform id, and the one
+// parser of OCCAM_SNP_MIN_TCB. Warn only: refuses nothing.
+pub mod tcb_baseline;
 pub mod whitelist_integrity;
 pub mod whitelist_gate_two;
 pub mod whitelist_key_chain;
