@@ -1600,6 +1600,50 @@ pub enum AuditAction {
     /// (the watch's chain, anchored here), its state and its counts.
     #[serde(rename = "tcb_watch.reported")]
     TcbWatchReported,
+    /// The bulletin watch's mail settings, about to change (TCB-POSTURE Q9c,
+    /// 2026-12-01): `PUT` or `DELETE /api/v1/tcb/watch/mail`, filed under
+    /// the system tenant; the details name the settings row, the
+    /// recipients and the sender masked (`s***@domain`), the SMTP host,
+    /// port and TLS mode, and what became of the password (`set`, `kept`,
+    /// `cleared`, `none`), never the password itself.
+    #[serde(rename = "tcb_watch.mail_settings_changed")]
+    TcbWatchMailSettingsChanged,
+    /// A test mail of the bulletin watch, about to be sent (TCB-POSTURE
+    /// Q9c, 2026-12-01): `POST /api/v1/tcb/watch/mail/test`, filed under the
+    /// system tenant; the details name the settings row, the recipients
+    /// masked and the SMTP host and port.
+    #[serde(rename = "tcb_watch.mail_test_requested")]
+    TcbWatchMailTestRequested,
+    /// The bulletin watch's structured records, about to be stored (TCB-POSTURE
+    /// Q9d, 2026-12-01): `POST /api/v1/tcb/watch/bulletins`, filed under the
+    /// system tenant; the details name the count and each record's SHA-256.
+    #[serde(rename = "tcb_watch.bulletins_reported")]
+    TcbWatchBulletinsReported,
+    /// A bulletin's capture, about to be sealed and stored (TCB-POSTURE Q9d):
+    /// `PUT /api/v1/tcb/watch/captures/{sha256}`, under the system tenant;
+    /// the details name its SHA-256, subject, source, URL and size.
+    #[serde(rename = "tcb_watch.capture_stored")]
+    TcbWatchCaptureStored,
+    /// A capture's text or fields, about to be served (TCB-POSTURE Q9d): `GET
+    /// /api/v1/tcb/watch/captures/{sha256}/read`, under the system tenant.
+    #[serde(rename = "tcb_watch.capture_read")]
+    TcbWatchCaptureRead,
+    /// A capture's bytes, about to be served as a download (TCB-POSTURE Q9d):
+    /// `GET /api/v1/tcb/watch/captures/{sha256}/download`, under the system
+    /// tenant.
+    #[serde(rename = "tcb_watch.capture_downloaded")]
+    TcbWatchCaptureDownloaded,
+    /// The captures' retention, about to run (TCB-POSTURE Q9d): `POST
+    /// /api/v1/tcb/watch/captures/purge`, under the system tenant; the details
+    /// name the retention and how many subjects are kept.
+    #[serde(rename = "tcb_watch.captures_purged")]
+    TcbWatchCapturesPurged,
+    /// An administrator's workflow click on a bulletin (TCB-POSTURE Q9d): `POST
+    /// /api/v1/tcb/vulnerabilities/{id}/status`, under the system tenant; the
+    /// details name the bulletin, the status before and after, and the note's
+    /// length (the note itself is in the row).
+    #[serde(rename = "tcb_bulletin.status_changed")]
+    TcbBulletinStatusChanged,
 }
 
 impl fmt::Display for AuditAction {
@@ -1677,6 +1721,14 @@ impl fmt::Display for AuditAction {
             Self::PolicyImageKindDeclared => "policy.image_kind_declared",
             Self::PlatformPostureChanged => "platform.posture_changed",
             Self::TcbWatchReported => "tcb_watch.reported",
+            Self::TcbWatchMailSettingsChanged => "tcb_watch.mail_settings_changed",
+            Self::TcbWatchMailTestRequested => "tcb_watch.mail_test_requested",
+            Self::TcbWatchBulletinsReported => "tcb_watch.bulletins_reported",
+            Self::TcbWatchCaptureStored => "tcb_watch.capture_stored",
+            Self::TcbWatchCaptureRead => "tcb_watch.capture_read",
+            Self::TcbWatchCaptureDownloaded => "tcb_watch.capture_downloaded",
+            Self::TcbWatchCapturesPurged => "tcb_watch.captures_purged",
+            Self::TcbBulletinStatusChanged => "tcb_bulletin.status_changed",
         };
         write!(f, "{s}")
     }
@@ -2904,6 +2956,14 @@ mod tests {
             AuditAction::PolicyImageKindDeclared,
             AuditAction::PlatformPostureChanged,
             AuditAction::TcbWatchReported,
+            AuditAction::TcbWatchMailSettingsChanged,
+            AuditAction::TcbWatchMailTestRequested,
+            AuditAction::TcbWatchBulletinsReported,
+            AuditAction::TcbWatchCaptureStored,
+            AuditAction::TcbWatchCaptureRead,
+            AuditAction::TcbWatchCaptureDownloaded,
+            AuditAction::TcbWatchCapturesPurged,
+            AuditAction::TcbBulletinStatusChanged,
         ] {
             let wire = serde_json::to_value(&action)
                 .expect("an audit action is a unit variant and always serialises");

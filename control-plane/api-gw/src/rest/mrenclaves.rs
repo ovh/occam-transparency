@@ -87,6 +87,7 @@ use crate::middleware::tenant_ctx::TenantCtx;
 use crate::rest::error_response;
 use crate::AppState;
 
+mod cloud_hypervisor;
 mod tdx;
 
 /// Where a reference measurement came from.
@@ -235,6 +236,12 @@ pub struct ComputeMrenclaveQuery {
     /// `SEV_SNP` (the default) or `TDX`.
     #[serde(default)]
     pub tee_type: Option<String>,
+    /// SEV-SNP: the launcher modelled, `qemu` (the default) or
+    /// `cloud-hypervisor` (lot CH-1: Cloud Hypervisor v55.0 and an IGVM
+    /// stage0, the body the raw stage0; `mrenclaves/cloud_hypervisor.rs`).
+    /// Refused with TDX.
+    #[serde(default)]
+    pub vmm: Option<String>,
     /// Number of virtual processors. One VMSA page enters the digest per vCPU,
     /// so a guest launched with a different count measures differently.
     /// Required for SEV-SNP (refused when absent, by `parse_guest_params`);
@@ -1345,9 +1352,16 @@ async fn compute_mrenclave(
         );
     }
 
-    match tdx::compute_tee(&q) {
-        Ok(tdx::ComputeTee::SevSnp) => {}
-        Ok(tdx::ComputeTee::Tdx) => {
+    // The TEE, then the launcher (CH-1): a `vmm` the TEE has no model for is
+    // refused before anything is computed.
+    let route = tdx::compute_tee(&q)
+        .and_then(|tee| cloud_hypervisor::vmm(&q, tee).map(|vmm| (tee, vmm)));
+    match route {
+        Ok((tdx::ComputeTee::SevSnp, cloud_hypervisor::Vmm::Qemu)) => {}
+        Ok((tdx::ComputeTee::SevSnp, cloud_hypervisor::Vmm::CloudHypervisor)) => {
+            return cloud_hypervisor::compute(&state, tenant_id, actor, &q, firmware).await
+        }
+        Ok((tdx::ComputeTee::Tdx, _)) => {
             return tdx::compute(&state, tenant_id, actor, &q, firmware).await
         }
         Err(m) => {

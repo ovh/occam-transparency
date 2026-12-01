@@ -608,6 +608,12 @@ async fn main() -> anyhow::Result<()> {
     }
     tokio::spawn(rest::tenant_purge::run_forever(state.clone()));
 
+    // ── the bulletin watch's lateness mail (TCB-POSTURE Q9c, 2026-12-01) ─
+    // Every replica checks every ten minutes whether the watch is late
+    // and, with mail settings in force, claims the episode's mail before
+    // it sends it: one replica sends. See `rest::tcb_watch_mail`.
+    tokio::spawn(rest::tcb_watch_mail::late_check_forever(state.clone()));
+
     // ── router ──────────────────────────────────────────────────────────
     let app = build_router(state);
 

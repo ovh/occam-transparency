@@ -68,6 +68,8 @@ pub const ERROR_KINDS: [&str; 5] = ["http", "unreachable", "refused", "too_large
 pub const MAIL_ERROR_KINDS: [&str; 5] = ["connect", "tls", "auth", "send", "config"];
 /// The most proposals a report lists (it counts them all).
 pub const MAX_PROPOSALS: usize = 100;
+/// The most record and capture digests a report names (Q9d).
+pub const MAX_DIGESTS: usize = 500;
 /// A count's ceiling: anything above is not a count of this watch.
 const MAX_COUNT: u32 = 1_000_000;
 
@@ -135,6 +137,11 @@ pub struct WatchProposal {
     pub id: String,
     /// `revision` or `new` (AMD), `intel` (Intel).
     pub kind: String,
+    /// The SHA-256 of the proposal's content (`proposal_digest` in the
+    /// tool), so that a revised proposal is told from the same one (TCB-POSTURE
+    /// Q9c, the control plane's mail); absent from a report of an older watch.
+    #[serde(default)]
+    pub digest: Option<String>,
 }
 
 /// Counts per kind of item: deferred to the next run, or not in the baseline.
@@ -275,6 +282,16 @@ pub struct WatchReport {
     pub intel_not_in_repository: Vec<String>,
     /// The mail's state.
     pub mail: WatchMailStatus,
+    /// The SHA-256 of each bulletin record api-gw took this run
+    /// (`POST /tcb/watch/bulletins`, TCB-POSTURE Q9d), at most
+    /// [`MAX_DIGESTS`]: the chain covers them. Absent from a report of
+    /// before Q9d.
+    #[serde(default)]
+    pub bulletin_records: Vec<String>,
+    /// The SHA-256 of each capture held or uploaded this run (Q9d), at most
+    /// [`MAX_DIGESTS`].
+    #[serde(default)]
+    pub captures: Vec<String>,
 }
 
 /// The answer to a POST.
@@ -286,6 +303,9 @@ pub struct WatchReceipt {
     pub created: bool,
     /// When it was stored, `null` when it already was.
     pub received_at: Option<DateTime<Utc>>,
+    /// Whether the control plane mails the watch's alerts (mail settings in
+    /// force, TCB-POSTURE Q9c): the watch then sends none of its own.
+    pub control_plane_mails: bool,
 }
 
 /// A pending proposal with the vendor's page.
@@ -328,7 +348,9 @@ pub fn routes() -> Router<AppState> {
 // Shapes
 // =============================================================================
 
-fn is_hex64(s: &str) -> bool {
+/// 64 lowercase hexadecimal characters.
+#[must_use]
+pub fn is_hex64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
@@ -376,7 +398,10 @@ pub fn source_url_ok(url: &str) -> bool {
     SOURCE_HOSTS.contains(&host)
 }
 
-fn hostname_ok(h: &str) -> bool {
+/// A host name: letters, digits, dots and dashes, not starting or ending
+/// with a dot or a dash, at most 253.
+#[must_use]
+pub fn hostname_ok(h: &str) -> bool {
     (1..=253).contains(&h.len())
         && h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
         && !h.starts_with(['.', '-'])
@@ -506,6 +531,9 @@ pub fn report_problem(r: &WatchReport, now: DateTime<Utc>) -> Option<String> {
         if !ok {
             return Some("proposals: an AMD bulletin (revision or new) or an Intel advisory (intel), by its id".into());
         }
+        if p.digest.as_deref().is_some_and(|d| !is_hex64(d)) {
+            return Some("proposals: a digest is 64 lowercase hexadecimal characters".into());
+        }
     }
     let counts = [
         r.deferred.amd_bulletins,
@@ -520,6 +548,11 @@ pub fn report_problem(r: &WatchReport, now: DateTime<Utc>) -> Option<String> {
     }
     if r.intel_not_in_repository.len() > 50 || !r.intel_not_in_repository.iter().all(|a| is_intel_id(a)) {
         return Some("intel_not_in_repository: at most fifty INTEL-SA ids".into());
+    }
+    for list in [&r.bulletin_records, &r.captures] {
+        if list.len() > MAX_DIGESTS || !list.iter().all(|d| is_hex64(d)) {
+            return Some(format!("bulletin_records, captures: at most {MAX_DIGESTS} SHA-256 each"));
+        }
     }
     if r.mail.last_error.as_deref().is_some_and(|k| !MAIL_ERROR_KINDS.contains(&k)) {
         return Some(format!("mail.last_error: one of {}", MAIL_ERROR_KINDS.join(", ")));
@@ -597,9 +630,20 @@ async fn report(State(state): State<AppState>, identity: axum::Extension<AuthIde
     match inserted {
         Ok(received_at) => {
             let created = received_at.is_some();
+            // TCB-POSTURE Q9c: the control plane's mail, decided in the
+            // background against the last settled report.
+            let control_plane_mails = crate::rest::tcb_watch_mail::control_plane_mails(&state.db).await;
+            if created && control_plane_mails {
+                crate::rest::tcb_watch_mail::spawn_after_report(state.clone(), sha.clone());
+            }
             (
                 StatusCode::OK,
-                Json(WatchReceipt { report_sha256: sha, created, received_at: received_at.map(|(t,)| t) }),
+                Json(WatchReceipt {
+                    report_sha256: sha,
+                    created,
+                    received_at: received_at.map(|(t,)| t),
+                    control_plane_mails,
+                }),
             )
                 .into_response()
         }
@@ -785,6 +829,30 @@ mod tests {
         assert_eq!(problem(&good()), None);
     }
 
+    /// TCB-POSTURE Q9c: a proposal's digest, as the watch adds it since Q9c,
+    /// is taken; a report of an older watch, without it, still is.
+    #[test]
+    fn a_proposal_digest_is_taken() {
+        let mut v = good();
+        v["proposals"][0]["digest"] = serde_json::json!("d".repeat(64));
+        assert_eq!(problem(&v), None);
+        let r: WatchReport = serde_json::from_value(v).expect("the report");
+        assert_eq!(r.proposals[0].digest.as_deref(), Some("d".repeat(64).as_str()));
+        assert!(r.proposals[1].digest.is_none());
+    }
+
+    /// TCB-POSTURE Q9d: a report naming the run's record and capture
+    /// digests is taken, and one of before Q9d, naming none, still is.
+    #[test]
+    fn tcb_posture_q9d_a_report_names_its_records_and_captures() {
+        let mut v = good();
+        v["bulletin_records"] = serde_json::json!(["a".repeat(64)]);
+        v["captures"] = serde_json::json!(["b".repeat(64), "c".repeat(64)]);
+        assert_eq!(problem(&v), None);
+        let r: WatchReport = serde_json::from_value(good()).expect("a report of before");
+        assert!(r.bulletin_records.is_empty() && r.captures.is_empty());
+    }
+
     /// TCB-POSTURE Q9: every field held to its shape: a page's text, a host
     /// off the list, an unknown key, a state or id off its rule, a recipient
     /// in clear are each refused before anything is written.
@@ -818,6 +886,9 @@ mod tests {
             ("another schema", |v| v["schema"] = serde_json::json!("occam-tcb-watch-report/v2")),
             ("an Intel id not an id", |v| v["intel_not_in_repository"] = serde_json::json!(["INTEL-SA-1"])),
             ("a mail error off the list", |v| v["mail"]["last_error"] = serde_json::json!("oops")),
+            ("a proposal digest not hex", |v| v["proposals"][0]["digest"] = serde_json::json!("<b>x</b>")),
+            ("TCB-POSTURE Q9d: a record digest not hex", |v| v["bulletin_records"] = serde_json::json!(["x"])),
+            ("TCB-POSTURE Q9d: too many capture digests", |v| v["captures"] = serde_json::json!(vec!["a".repeat(64); 501])),
         ];
         for (what, change) in cases {
             let mut v = good();

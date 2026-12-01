@@ -48,8 +48,12 @@ pub mod stale_revocation;
 // A tenant's requirement of secret_wrap v2 (2026-10-24, lot PQ-2, Q-PQ-4).
 pub mod secret_wrap_policy;
 pub mod tenant_purge;
+pub mod tcb_baseline_next;
+pub mod tcb_bulletins;
+pub mod tcb_captures;
 pub mod tcb_posture;
 pub mod tcb_watch;
+pub mod tcb_watch_mail;
 pub mod tenants;
 pub mod transparency_page;
 pub mod well_known;
@@ -249,6 +253,10 @@ pub fn api_routes() -> Router<AppState> {
         .merge(image_kind::routes())
         .merge(tcb_posture::routes())
         .merge(tcb_watch::routes())
+        .merge(tcb_watch_mail::routes())
+        .merge(tcb_bulletins::routes())
+        .merge(tcb_captures::routes())
+        .merge(tcb_baseline_next::routes())
 }
 
 #[cfg(test)]
@@ -477,6 +485,23 @@ pub mod tests {
         // 2026-12-01 (TCB-POSTURE Q9): the bulletin watch's status, posted
         // by the host's timer and read by the cockpit.
         "/api/v1/tcb/watch",
+        // 2026-12-01 (TCB-POSTURE Q9c): the watch's mail settings, set in
+        // the cockpit, and their test.
+        "/api/v1/tcb/watch/mail",
+        "/api/v1/tcb/watch/mail/test",
+        // 2026-12-01 (TCB-POSTURE Q9d): the bulletins, their exposure and
+        // workflow, their captures, the baseline's next revision.
+        "/api/v1/tcb/vulnerabilities",
+        "/api/v1/tcb/vulnerabilities/AMD-SB-3059",
+        "/api/v1/tcb/vulnerabilities/AMD-SB-3059/status",
+        "/api/v1/tcb/watch/bulletins",
+        "/api/v1/tcb/watch/captures/0000000000000000000000000000000000000000000000000000000000000000",
+        "/api/v1/tcb/watch/captures/0000000000000000000000000000000000000000000000000000000000000000/read",
+        "/api/v1/tcb/watch/captures/0000000000000000000000000000000000000000000000000000000000000000/download",
+        "/api/v1/tcb/watch/captures/purge",
+        "/api/v1/tcb/baseline/next",
+        "/api/v1/tcb/baseline/next/file",
+        "/api/v1/tcb/baseline/next/diff",
     ];
 
     /// The number of distinct paths `api_routes()` declares under `/api/v1`.
@@ -520,8 +545,14 @@ pub mod tests {
     /// `/firmware/{sha256}/usage`. 76 on 2026-11-29 (API-ACCESS):
     /// `/api-clients/{id}` and `/api-clients/{id}/secret`. 77 on
     /// 2026-11-30 (TCB-POSTURE P3): `/tcb/posture`. 78 on 2026-12-01
-    /// (TCB-POSTURE Q9): `/tcb/watch`.
-    const TENANT_ROUTE_COUNT: usize = 78;
+    /// (TCB-POSTURE Q9): `/tcb/watch`. 80 the same day (TCB-POSTURE Q9c):
+    /// `/tcb/watch/mail` and `/tcb/watch/mail/test`. 91 the same day
+    /// (TCB-POSTURE Q9d): `/tcb/vulnerabilities`, `/{bulletin}`,
+    /// `/{bulletin}/status`, `/tcb/watch/bulletins`,
+    /// `/tcb/watch/captures/{capture}`, `/read`, `/download`,
+    /// `/tcb/watch/captures/purge`, `/tcb/baseline/next`, `/next/file`,
+    /// `/next/diff`.
+    const TENANT_ROUTE_COUNT: usize = 91;
 
     #[test]
     fn the_documented_list_covers_every_route() {
@@ -1954,6 +1985,10 @@ pub mod tests {
             // (`enclaves::enclave_history`): it has no 404 to give. The
             // specification documented one until the review of 2026-10-10.
             ("/api/v1/enclaves/{id}/history", "get"),
+            // A capture's presence answers 200 `held: false` for a digest it
+            // does not hold, and its PUT creates it (TCB-POSTURE Q9d).
+            ("/api/v1/tcb/watch/captures/{capture}", "get"),
+            ("/api/v1/tcb/watch/captures/{capture}", "put"),
         ];
         for (path, verb, op) in operations() {
             if !path.contains('{') || EXEMPT.contains(&(path.as_str(), verb.as_str())) {

@@ -1,0 +1,568 @@
+//! The next revision of the bulletin baseline, prepared from the bulletins
+//! an administrator approved (TCB-POSTURE Q9d, 2026-12-01;
+//! docs/specs/tcb-posture.md section 7.11).
+//!
+//! `GET /api/v1/tcb/baseline/next` composes the baseline in service
+//! (`occam_shared::tcb_baseline::embedded`) with every bulletin whose status
+//! is `approved_for_baseline`: an AMD entry from the bulletin's newest
+//! record, an Intel advisory added to `advisories_of_interest`; revision + 1,
+//! issued today (UTC). It renders the file in its own layout (a test holds
+//! that rendering the file in service gives its bytes), loads it with the
+//! one reader, `tcb_baseline::load` (the refusal code when it does not), and
+//! says what it would move: the unified diff against the file in service,
+//! the posture every live SEV-SNP enclave would get under it (through
+//! `tcb_baseline::snp_posture`, the one judging function), the CHANGELOG
+//! line. Read only.
+//!
+//! **Nothing here puts it in service.** The baseline is compiled into the
+//! decision plane and measured, its digest published: a runtime value would
+//! break that. `tools/bulletin-watch.py apply-approved`, on the
+//! control-plane host's checkout, fetches this, checks it with the
+//! independent readers, writes the file and prints the commit; the deploy
+//! that follows puts it in service, and the bulletins then read
+//! `in_baseline` by themselves.
+
+use std::fmt::Write as _;
+
+use axum::extract::State;
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use chrono::Utc;
+use serde::Serialize;
+use uuid::Uuid;
+
+use occam_shared::tcb_baseline::{self, AmdEntry, Baseline, Components, GenerationFix, PostureVerdict};
+use occam_shared::OccamErrorCode;
+
+use crate::middleware::auth::AuthIdentity;
+use crate::rest::error_response;
+use crate::rest::tcb_bulletins::{self as bulletins, BaselineInService, BulletinRecord, Loaded};
+use crate::AppState;
+
+/// The host command that puts a prepared revision into the checkout.
+pub const APPLY_COMMAND: &str = "python3 tools/bulletin-watch.py apply-approved";
+
+/// The order the file writes the generations in: newest first.
+const FILE_GENERATIONS: [&str; 3] = ["Turin", "Genoa", "Milan"];
+
+/// The JSON text of a string.
+fn js(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_owned())
+}
+
+fn opt(s: Option<&String>) -> String {
+    s.map_or_else(|| "null".to_owned(), |v| js(v))
+}
+
+fn list(items: &[String]) -> String {
+    format!("[{}]", items.iter().map(|s| js(s)).collect::<Vec<_>>().join(", "))
+}
+
+fn components_text(c: &Components) -> String {
+    let parts: Vec<String> = [("fmc", c.fmc), ("bl", c.bl), ("tee", c.tee), ("snp", c.snp), ("ucode", c.ucode)]
+        .iter()
+        .filter_map(|(k, v)| v.map(|v| format!("\"{k}\": {v}")))
+        .collect();
+    format!("{{{}}}", parts.join(", "))
+}
+
+fn fix_text(f: &GenerationFix) -> String {
+    format!(
+        "{{\"firmware\": {}, \"sev_firmware\": {}, \"min\": {}}}",
+        opt(f.firmware.as_ref()),
+        opt(f.sev_firmware.as_ref()),
+        f.min.as_ref().map_or_else(|| "null".to_owned(), components_text)
+    )
+}
+
+fn entry_text(e: &AmdEntry) -> String {
+    let fixed: Vec<String> = FILE_GENERATIONS
+        .iter()
+        .filter_map(|g| e.fixed.get(*g).map(|f| format!("        {}: {}", js(g), fix_text(f))))
+        .collect();
+    let fixed = if fixed.is_empty() { "{}".to_owned() } else { format!("{{\n{}\n      }}", fixed.join(",\n")) };
+    format!(
+        "    {{\n      \"id\": {},\n      \"cves\": {},\n      \"published\": {},\n      \"summary\": {},\n      \"source\": {},\n      \"fixed\": {}\n    }}",
+        js(&e.id),
+        list(&e.cves),
+        opt(e.published.as_ref()),
+        js(&e.summary),
+        js(&e.source),
+        fixed
+    )
+}
+
+/// A baseline's file text, in the layout of
+/// `control-plane/shared/data/tcb-baseline.json`: two spaces, one line per
+/// generation, the generations newest first, LF, a final new line.
+#[must_use]
+pub fn render(b: &Baseline) -> String {
+    let amd = if b.amd.is_empty() {
+        "[]".to_owned()
+    } else {
+        format!("[\n{}\n  ]", b.amd.iter().map(entry_text).collect::<Vec<_>>().join(",\n"))
+    };
+    format!(
+        "{{\n  \"schema\": {},\n  \"revision\": {},\n  \"issued\": {},\n  \"amd\": {},\n  \"intel\": {{\n    \"advisories_of_interest\": {}\n  }}\n}}\n",
+        js(&b.schema),
+        b.revision,
+        js(&b.issued),
+        amd,
+        list(&b.intel_advisories_of_interest)
+    )
+}
+
+/// What a revision does to one bulletin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EntryChange {
+    /// The bulletin.
+    pub id: String,
+    /// `added`, `revised` or `intel_added`.
+    pub change: String,
+}
+
+/// An entry in service, revised by a record: every value the record states
+/// replaces the entry's, its CVEs joined; the summary and the source kept.
+#[must_use]
+pub fn revise(entry: &AmdEntry, r: &BulletinRecord) -> AmdEntry {
+    let stated = bulletins::amd_entry_of(r);
+    let mut out = entry.clone();
+    for c in stated.cves {
+        if !out.cves.contains(&c) {
+            out.cves.push(c);
+        }
+    }
+    if stated.published.is_some() {
+        out.published = stated.published;
+    }
+    for (g, f) in stated.fixed {
+        let held = out.fixed.entry(g).or_insert(GenerationFix { firmware: None, sev_firmware: None, min: None });
+        if f.firmware.is_some() {
+            held.firmware = f.firmware;
+        }
+        if f.sev_firmware.is_some() {
+            held.sev_firmware = f.sev_firmware;
+        }
+        if f.min.is_some() {
+            held.min = f.min;
+        }
+    }
+    out
+}
+
+/// The baseline in service with the approved records applied, revision + 1,
+/// issued on `issued`; what each did.
+#[must_use]
+pub fn compose(current: &Baseline, approved: &[&BulletinRecord], issued: &str) -> (Baseline, Vec<EntryChange>) {
+    let mut next = current.clone();
+    next.revision = current.revision.saturating_add(1);
+    issued.clone_into(&mut next.issued);
+    let mut changes = Vec::new();
+    for r in approved {
+        if r.vendor == "intel" {
+            if !next.intel_advisories_of_interest.contains(&r.id) {
+                next.intel_advisories_of_interest.push(r.id.clone());
+                changes.push(EntryChange { id: r.id.clone(), change: "intel_added".into() });
+            }
+            continue;
+        }
+        if let Some(i) = next.amd.iter().position(|e| e.id == r.id) {
+            next.amd[i] = revise(&next.amd[i], r);
+            changes.push(EntryChange { id: r.id.clone(), change: "revised".into() });
+        } else {
+            let mut e = bulletins::amd_entry_of(r);
+            e.cves.sort();
+            next.amd.push(e);
+            changes.push(EntryChange { id: r.id.clone(), change: "added".into() });
+        }
+    }
+    (next, changes)
+}
+
+/// A unified diff of two texts, three lines of context, `---`/`+++` named.
+#[must_use]
+#[allow(clippy::many_single_char_names, reason = "a, b, i, j, k: the diff algorithm's own names")]
+pub fn unified_diff(old: &str, new: &str, old_name: &str, new_name: &str) -> String {
+    let a: Vec<&str> = old.lines().collect();
+    let b: Vec<&str> = new.lines().collect();
+    // The longest common subsequence, table from the end.
+    let mut lcs = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for i in (0..a.len()).rev() {
+        for j in (0..b.len()).rev() {
+            lcs[i][j] = if a[i] == b[j] { lcs[i + 1][j + 1] + 1 } else { lcs[i + 1][j].max(lcs[i][j + 1]) };
+        }
+    }
+    // The edit script: (' ' | '-' | '+', line, old index, new index).
+    let mut ops: Vec<(char, &str, usize, usize)> = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() || j < b.len() {
+        if i < a.len() && j < b.len() && a[i] == b[j] {
+            ops.push((' ', a[i], i, j));
+            i += 1;
+            j += 1;
+        } else if i < a.len() && (j == b.len() || lcs[i + 1][j] >= lcs[i][j + 1]) {
+            ops.push(('-', a[i], i, j));
+            i += 1;
+        } else {
+            ops.push(('+', b[j], i, j));
+            j += 1;
+        }
+    }
+    let changed: Vec<usize> = ops.iter().enumerate().filter(|(_, o)| o.0 != ' ').map(|(k, _)| k).collect();
+    if changed.is_empty() {
+        return String::new();
+    }
+    let mut out = format!("--- {old_name}\n+++ {new_name}\n");
+    let mut k = 0;
+    while k < changed.len() {
+        let start = changed[k].saturating_sub(3);
+        let mut end = (changed[k] + 4).min(ops.len());
+        while k + 1 < changed.len() && changed[k + 1] < end + 3 {
+            k += 1;
+            end = (changed[k] + 4).min(ops.len());
+        }
+        let hunk = &ops[start..end];
+        let old_start = hunk.first().map_or(0, |o| o.2);
+        let new_start = hunk.first().map_or(0, |o| o.3);
+        let old_len = hunk.iter().filter(|o| o.0 != '+').count();
+        let new_len = hunk.iter().filter(|o| o.0 != '-').count();
+        let _ = writeln!(out, "@@ -{},{old_len} +{},{new_len} @@", old_start + 1, new_start + 1);
+        for (c, line, _, _) in hunk {
+            out.push(*c);
+            out.push_str(line);
+            out.push('\n');
+        }
+        k += 1;
+    }
+    out
+}
+
+/// One enclave whose verdict the revision would move.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct VerdictChange {
+    /// The enclave.
+    pub enclave_id: Uuid,
+    /// Its node id.
+    pub node_id: Option<String>,
+    /// Its generation.
+    pub generation: Option<String>,
+    /// Under the baseline in service.
+    pub from: PostureVerdict,
+    /// Under the next.
+    pub to: PostureVerdict,
+}
+
+/// What the revision would move.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Impact {
+    /// Live SEV-SNP enclaves judged (their newest pass carries levels).
+    pub judged: usize,
+    /// Of them, whose verdict moves.
+    pub moved: usize,
+    /// The first 200 of them.
+    pub changes: Vec<VerdictChange>,
+}
+
+/// The posture of every live SEV-SNP enclave under `current` and under
+/// `next`, through `snp_posture`.
+#[must_use]
+pub fn impact(current: &Baseline, next: &Baseline, live: &[bulletins::LiveEnclave]) -> Impact {
+    let mut out = Impact::default();
+    for e in live.iter().filter(|e| e.tee_type.starts_with("SEV_SNP")) {
+        let Some(levels) = &e.levels else { continue };
+        let generation = e.posture.as_ref().and_then(|p| p.generation.clone());
+        out.judged += 1;
+        let from = tcb_baseline::snp_posture(Some(current), generation.as_deref(), levels).verdict;
+        let to = tcb_baseline::snp_posture(Some(next), generation.as_deref(), levels).verdict;
+        if from != to {
+            out.moved += 1;
+            if out.changes.len() < 200 {
+                out.changes.push(VerdictChange { enclave_id: e.enclave_id, node_id: e.node_id.clone(), generation, from, to });
+            }
+        }
+    }
+    out
+}
+
+/// The prepared revision.
+#[derive(Debug, Clone, Serialize)]
+pub struct NextRevision {
+    /// The baseline's next revision.
+    pub revision: u32,
+    /// Its date.
+    pub issued: String,
+    /// The file's text.
+    pub file: String,
+    /// Its SHA-256: the digest every posture will name once in service.
+    pub sha256: String,
+    /// `null` when the reader loads it, else the rule it breaks.
+    pub refusal: Option<String>,
+    /// The diff against the file in service.
+    pub diff: String,
+    /// The line for CHANGELOG.md.
+    pub changelog_line: String,
+    /// What each approved bulletin did.
+    pub entries: Vec<EntryChange>,
+    /// What it would move.
+    pub impact: Impact,
+}
+
+/// `GET /api/v1/tcb/baseline/next`.
+#[derive(Debug, Serialize)]
+pub struct NextBaselineView {
+    /// The baseline in service.
+    pub in_service: Option<BaselineInService>,
+    /// The bulletins approved and not yet in it.
+    pub approved: Vec<String>,
+    /// The revision, `null` when nothing is approved.
+    pub next: Option<NextRevision>,
+    /// [`APPLY_COMMAND`].
+    pub apply_command: String,
+}
+
+/// The CHANGELOG line of a revision.
+#[must_use]
+pub fn changelog_line(revision: u32, issued: &str, changes: &[EntryChange]) -> String {
+    let what: Vec<String> = changes
+        .iter()
+        .map(|c| match c.change.as_str() {
+            "added" => format!("{} added", c.id),
+            "revised" => format!("{} revised", c.id),
+            _ => format!("{} named among the Intel advisories of interest", c.id),
+        })
+        .collect();
+    format!(
+        "- TCB baseline revision {revision} ({issued}): {}. Prepared by the control plane from the bulletins approved in the \
+         Vulnerabilities tab (`GET /api/v1/tcb/baseline/next`), written by `bulletin-watch.py apply-approved`; \
+         in service once deployed (the decision plane's measurement moves).",
+        what.join("; ")
+    )
+}
+
+/// The view, from what was read: the approved bulletins not yet held as
+/// approved, composed on `current`, dated `issued`.
+#[must_use]
+pub fn view_of(loaded: &Loaded, current: Option<&Baseline>, issued: &str) -> NextBaselineView {
+    let mut approved_records: Vec<&BulletinRecord> = Vec::new();
+    for stored in &loaded.records {
+        let r = &stored.record;
+        let (in_b, differs) = current.map_or((false, false), |b| bulletins::baseline_holds(b, r));
+        if bulletins::effective_status(in_b, differs, loaded.statuses.get(&r.id)) == "approved_for_baseline" {
+            approved_records.push(r);
+        }
+    }
+    approved_records.sort_by(|a, b| a.id.cmp(&b.id));
+    let approved: Vec<String> = approved_records.iter().map(|r| r.id.clone()).collect();
+    let next = match current {
+        Some(b) if !approved_records.is_empty() => {
+            let (next, entries) = compose(b, &approved_records, issued);
+            let file = render(&next);
+            let sha256 = crate::rest::tcb_watch::sha256_hex(file.as_bytes());
+            let (refusal, imp) = match tcb_baseline::load(&file) {
+                Ok(loaded_next) => (None, impact(b, &loaded_next, &loaded.live)),
+                Err(e) => (Some(e.code().to_owned()), Impact::default()),
+            };
+            let diff = unified_diff(tcb_baseline::EMBEDDED, &file, "tcb-baseline.json (in service)", "tcb-baseline.json (next)");
+            Some(NextRevision {
+                revision: next.revision,
+                issued: next.issued.clone(),
+                changelog_line: changelog_line(next.revision, &next.issued, &entries),
+                file,
+                sha256,
+                refusal,
+                diff,
+                entries,
+                impact: imp,
+            })
+        }
+        _ => None,
+    };
+    NextBaselineView {
+        in_service: current.map(|b| BaselineInService { revision: b.revision, digest: b.digest.clone(), issued: b.issued.clone() }),
+        approved,
+        next,
+        apply_command: APPLY_COMMAND.to_owned(),
+    }
+}
+
+const ADMIN_ONLY: &str = "the baseline's next revision is the operator's";
+
+/// The routes, under `/api/v1`.
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/tcb/baseline/next", get(next_view))
+        .route("/tcb/baseline/next/file", get(next_file))
+        .route("/tcb/baseline/next/diff", get(next_diff))
+}
+
+#[allow(clippy::result_large_err, reason = "the error is the answer the handler returns as it is")]
+async fn prepared(state: &AppState, identity: &AuthIdentity) -> Result<NextBaselineView, Response> {
+    if !identity.is_admin {
+        return Err(error_response(StatusCode::FORBIDDEN, OccamErrorCode::InsufficientRole, ADMIN_ONLY));
+    }
+    let loaded = bulletins::load(&state.db).await.map_err(|(what, e)| crate::rest::read_unavailable(what, &e))?;
+    Ok(view_of(&loaded, tcb_baseline::embedded(), &Utc::now().format("%Y-%m-%d").to_string()))
+}
+
+/// `GET /api/v1/tcb/baseline/next`. Administrators only (403); 503 when a
+/// table cannot be read.
+async fn next_view(State(state): State<AppState>, identity: axum::Extension<AuthIdentity>) -> Response {
+    match prepared(&state, &identity).await {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(r) => r,
+    }
+}
+
+fn attachment(name: &str, body: String) -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
+            (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}\"")),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
+            (header::CACHE_CONTROL, "no-store".to_owned()),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+fn nothing_to_serve(why: &str) -> Response {
+    error_response(StatusCode::CONFLICT, OccamErrorCode::ValidationFailed, why)
+}
+
+/// The file or the diff of the prepared revision: 409 when nothing is
+/// approved or the reader refuses the file.
+fn served(v: NextBaselineView, diff: bool) -> Response {
+    let Some(next) = v.next else { return nothing_to_serve("No bulletin is approved for the baseline") };
+    if let Some(code) = next.refusal {
+        return nothing_to_serve(&format!("The prepared baseline is refused by its reader: {code}"));
+    }
+    if diff {
+        attachment(&format!("tcb-baseline-r{}.diff", next.revision), next.diff)
+    } else {
+        attachment("tcb-baseline.json", next.file)
+    }
+}
+
+/// `GET /api/v1/tcb/baseline/next/file`: the file, an attachment.
+async fn next_file(State(state): State<AppState>, identity: axum::Extension<AuthIdentity>) -> Response {
+    match prepared(&state, &identity).await {
+        Ok(v) => served(v, false),
+        Err(r) => r,
+    }
+}
+
+/// `GET /api/v1/tcb/baseline/next/diff`: the diff, an attachment.
+async fn next_diff(State(state): State<AppState>, identity: axum::Extension<AuthIdentity>) -> Response {
+    match prepared(&state, &identity).await {
+        Ok(v) => served(v, true),
+        Err(r) => r,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rest::tcb_bulletins::tests::{amd_3059, enclave, intel_01580, now, record};
+    use crate::rest::tcb_bulletins::{StatusEvent, StoredRecord};
+    use occam_shared::types::{SnpTcbLevels, SnpTcbVersion};
+    use std::collections::BTreeMap;
+
+    fn current() -> &'static Baseline {
+        tcb_baseline::embedded().expect("the baseline in service")
+    }
+
+    /// TCB-POSTURE Q9d: rendering the baseline in service gives its bytes:
+    /// the file's own layout, so the diff shows what moved and nothing else.
+    #[test]
+    fn tcb_posture_q9d_rendering_the_file_in_service_gives_its_bytes() {
+        assert_eq!(render(current()), tcb_baseline::EMBEDDED);
+    }
+
+    fn levels(snp: u8) -> SnpTcbLevels {
+        let v = SnpTcbVersion { fmc: Some(1), bl: 3, tee: 0, snp, ucode: 98 };
+        SnpTcbLevels { reported: v, current: v, committed: v, launch: v, signing: Some(v) }
+    }
+
+    fn stored(r: BulletinRecord) -> StoredRecord {
+        StoredRecord { sha: "c".repeat(64), record: r, received_at: now(), stored: 1 }
+    }
+
+    fn approved(id: &str) -> (String, StatusEvent) {
+        (
+            id.to_owned(),
+            StatusEvent { bulletin_id: id.to_owned(), status: "approved_for_baseline".into(), note: None, actor: "op".into(), at: now() },
+        )
+    }
+
+    /// TCB-POSTURE Q9d: approving a new bulletin, a revision of one in
+    /// service and an Intel advisory prepares revision + 1 that the one
+    /// reader loads, with its diff, its CHANGELOG line and the verdicts it
+    /// would move; nothing approved prepares nothing.
+    #[test]
+    fn tcb_posture_q9d_approved_bulletins_make_the_next_revision() {
+        let mut new_one = record(&amd_3059());
+        new_one.id = "AMD-SB-4000".into();
+        new_one.fixed.retain(|g, _| g == "Turin");
+        new_one.fixed.get_mut("Turin").expect("Turin").min = Some(BTreeMap::from([("snp".to_owned(), 9)]));
+        let mut revised = record(&amd_3059());
+        revised.fixed.get_mut("Genoa").expect("Genoa").min = Some(BTreeMap::from([("snp".to_owned(), 31)]));
+        let intel = record(&intel_01580());
+        let loaded = Loaded {
+            records: vec![stored(new_one), stored(revised), stored(intel)],
+            statuses: [approved("AMD-SB-4000"), approved("AMD-SB-3059"), approved("INTEL-SA-01580")].into_iter().collect(),
+            live: vec![enclave(1, "SEV_SNP", Some("Turin"), Some(levels(8)), "a")],
+        };
+        let v = view_of(&loaded, Some(current()), "2026-12-02");
+        assert_eq!(v.approved, ["AMD-SB-3059", "AMD-SB-4000", "INTEL-SA-01580"]);
+        let next = v.next.expect("a revision");
+        assert_eq!(next.refusal, None, "the reader loads it");
+        assert_eq!(next.revision, current().revision + 1);
+        let loaded_next = tcb_baseline::load(&next.file).expect("loads");
+        assert_eq!(loaded_next.digest, next.sha256);
+        assert_eq!(render(&loaded_next), next.file, "render and load agree");
+        assert_eq!(loaded_next.for_generation("Genoa").and_then(|c| c.snp), Some(31));
+        assert_eq!(loaded_next.amd.iter().find(|e| e.id == "AMD-SB-3059").map(|e| e.summary.as_str()),
+            Some("a malicious hypervisor attacking SEV-SNP guests"), "the summary in service kept");
+        assert_eq!(loaded_next.intel_advisories_of_interest, ["INTEL-SA-01580"]);
+        assert!(next.diff.contains("-  \"revision\": 2,") && next.diff.contains("+  \"revision\": 3,"), "{}", next.diff);
+        assert!(next.diff.contains("+      \"id\": \"AMD-SB-4000\","));
+        assert!(next.changelog_line.contains("revision 3") && next.changelog_line.contains("AMD-SB-4000 added"));
+        assert!(!next.changelog_line.contains('\u{2014}') && !next.changelog_line.contains('\u{2013}'));
+        // The Turin enclave at snp 8 meets 3059 and not 4000 (snp 9).
+        assert_eq!((next.impact.judged, next.impact.moved), (1, 1));
+        assert_eq!((next.impact.changes[0].from, next.impact.changes[0].to), (PostureVerdict::Current, PostureVerdict::Behind));
+        let none = view_of(&Loaded::default(), Some(current()), "2026-12-02");
+        assert!(none.next.is_none() && none.approved.is_empty());
+        assert_eq!(none.apply_command, APPLY_COMMAND);
+    }
+
+    /// TCB-POSTURE Q9d: a record the reader would refuse is said, never
+    /// served as a file: fmc stated for Genoa cannot reach the file.
+    #[test]
+    fn tcb_posture_q9d_a_refused_revision_is_said_not_served() {
+        let mut r = record(&amd_3059());
+        r.id = "AMD-SB-4001".into();
+        r.title = String::new();
+        let loaded = Loaded {
+            records: vec![stored(r)],
+            statuses: std::iter::once(approved("AMD-SB-4001")).collect(),
+            live: Vec::new(),
+        };
+        let v = view_of(&loaded, Some(current()), "2026-12-02");
+        assert_eq!(v.next.as_ref().and_then(|n| n.refusal.as_deref()), Some("summary"));
+        assert_eq!(served(v, false).status(), StatusCode::CONFLICT);
+    }
+
+    /// TCB-POSTURE Q9d: the diff is a unified diff: context, hunks, nothing
+    /// for equal texts.
+    #[test]
+    fn tcb_posture_q9d_the_diff_is_unified() {
+        assert_eq!(unified_diff("a\nb\n", "a\nb\n", "x", "y"), "");
+        let d = unified_diff("a\nb\nc\n", "a\nB\nc\nd\n", "x", "y");
+        assert_eq!(d, "--- x\n+++ y\n@@ -1,3 +1,4 @@\n a\n-b\n+B\n c\n+d\n");
+    }
+}

@@ -66,9 +66,22 @@
 //! - a firmware with no SEV metadata at all, or no SEV-ES reset block when
 //!   there are application processors to reset.
 //!
-//! Only QEMU is modelled. The reference's EC2, GCE and SVSM variants differ
-//! in ways this code has no way to check, and guessing would produce exactly
-//! the confident-and-wrong number the module exists to prevent.
+//! Only QEMU is modelled by [`launch_measurement`]. The reference's EC2, GCE
+//! and SVSM variants differ in ways this code has no way to check, and
+//! guessing would produce exactly the confident-and-wrong number the module
+//! exists to prevent.
+//!
+//! # Cloud Hypervisor (lot CH-1, 2026-12-01)
+//!
+//! [`cloud_hypervisor_launch_measurement`] is the sister for a guest Cloud
+//! Hypervisor v55.0 launches from an IGVM file buildigvm `58264592` made of
+//! Oak's stage0, the kernel, initrd and command line over fw_cfg. It reuses
+//! every part (the firmware's table, the hashes page, the digest's page
+//! types, QEMU's save area with three fields zeroed) and only the order is
+//! its own: buildigvm's directives, then the hashes page Cloud Hypervisor
+//! appends at `0x10000`. Its reference is `deployment/snp/ch-snp-model.py`,
+//! observed equal to two reports on the reference host; its vectors are that
+//! model's, step by step. Not a guess: the one variant of 48 that matched.
 
 use crate::ovmf_table::{OvmfTable, OvmfTableError, SevMetadataSection, SevSectionType};
 use crate::sev_hash_table::{hash_table_page, HashTablePageError, HASH_TABLE_PAGE_LEN};
@@ -221,6 +234,36 @@ pub enum MeasurementError {
     HashTable(HashTablePageError),
     /// The save areas could not be built.
     Vmsa(VmsaError),
+    /// A Cloud Hypervisor launch with no kernel (CH-1).
+    ///
+    /// stage0 boots the kernel Cloud Hypervisor hands it over fw_cfg, and
+    /// only the hashes page binds it; a digest without that page names a
+    /// guest that boots whatever the host serves.
+    CloudHypervisorNeedsKernel,
+    /// The firmware does not reserve the SEV hashes table at the address
+    /// Cloud Hypervisor writes it (CH-1).
+    ///
+    /// Cloud Hypervisor v55.0 writes the table at the fixed
+    /// [`CH_HASH_TABLE_GPA`], whatever the firmware says; stage0 checks the
+    /// kernel, initrd and command line against the table it reserves. A
+    /// firmware reserving it elsewhere would compare them with something the
+    /// launch did not write.
+    CloudHypervisorHashTableElsewhere {
+        /// The reserved address the firmware names, if any.
+        reserved_at: Option<u32>,
+    },
+    /// A metadata section covers the page Cloud Hypervisor writes the hashes
+    /// table into (CH-1).
+    ///
+    /// Cloud Hypervisor then writes the table over that directive's page in
+    /// its place (`igvm_loader.rs` 499-525) instead of appending a page, a
+    /// launch the model does not describe and no report has checked.
+    CloudHypervisorHashesPageCovered {
+        /// The section's start.
+        gpa: u32,
+        /// Its size.
+        size: u32,
+    },
 }
 
 impl fmt::Display for MeasurementError {
@@ -269,6 +312,26 @@ impl fmt::Display for MeasurementError {
             Self::Digest(err) => write!(f, "folding a page into the digest: {err}"),
             Self::HashTable(err) => write!(f, "placing the SEV hashes table: {err}"),
             Self::Vmsa(err) => write!(f, "building the processors' save areas: {err}"),
+            Self::CloudHypervisorNeedsKernel => write!(
+                f,
+                "a Cloud Hypervisor launch measures the kernel, initrd and command line it hands \
+                 stage0 over fw_cfg: kernel_sha256 is required (without it the measurement names \
+                 no kernel and the guest boots whatever the host serves)"
+            ),
+            Self::CloudHypervisorHashTableElsewhere { reserved_at } => write!(
+                f,
+                "this firmware reserves the SEV hashes table at {}, and Cloud Hypervisor writes it \
+                 at {CH_HASH_TABLE_GPA:#x}: the firmware would check the kernel against a table the \
+                 launch did not write. Oak's stage0 reserves {CH_HASH_TABLE_GPA:#x}",
+                reserved_at.map_or_else(|| "no address".to_owned(), |a| format!("{a:#x}"))
+            ),
+            Self::CloudHypervisorHashesPageCovered { gpa, size } => write!(
+                f,
+                "a metadata section (gpa {gpa:#x}, {size:#x} bytes) covers page \
+                 {CH_HASHES_PAGE_GPA:#x}, where Cloud Hypervisor writes the SEV hashes table: it \
+                 would overlay the table on that page instead of appending one, a launch this \
+                 computation does not model"
+            ),
         }
     }
 }
@@ -570,6 +633,209 @@ pub fn launch_measurement(guest: &GuestShape<'_>) -> Result<Measurement, Measure
         digest: digest.finish(),
         steps,
     })
+}
+
+/// Where Cloud Hypervisor v55.0 writes QEMU's SEV hashes table.
+///
+/// Whatever the firmware says (`vmm/src/sev.rs` 27-29,
+/// `SEV_HASH_BLOCK_ADDRESS`). Oak's stage0 reserves the same address
+/// (`stage0_bin/layout.ld` at `51814eef`).
+pub const CH_HASH_TABLE_GPA: u32 = 0x10c00;
+
+/// The `SEV_FEATURES` of a Cloud Hypervisor launch: `0x1`.
+///
+/// buildigvm `58264592`'s IGVM file carries it in its VMSA (`src/vmsa.rs`),
+/// and Cloud Hypervisor gives it to `KVM_SEV_INIT2`. The model observed
+/// equal to the reports used it.
+pub const CH_SEV_FEATURES: u64 = 0x1;
+
+/// A guest Cloud Hypervisor v55.0 launches under AMD SEV-SNP on KVM (CH-1).
+///
+/// From an IGVM file buildigvm `58264592` made of an OVMF-shaped firmware
+/// (Oak's stage0), its kernel, initrd and command line handed over fw_cfg.
+///
+/// No CPU signature and no `SEV_FEATURES` field, unlike [`GuestShape`]: the
+/// save areas of this launch carry `rdx` 0 (none enters the measurement) and
+/// buildigvm's [`CH_SEV_FEATURES`]. The IGVM file's `--cpucount` must equal
+/// `vcpus` (Cloud Hypervisor's `--cpus boot=N`, no `max` above it): a vCPU
+/// without a context in the file keeps KVM's reset state, which is not
+/// modelled.
+#[derive(Debug, Clone, Copy)]
+pub struct CloudHypervisorGuest<'a> {
+    /// The raw firmware buildigvm was given (`--firmware`), whole: its pages
+    /// and its SEV metadata are what the IGVM file carries.
+    pub firmware: &'a [u8],
+    /// Number of virtual processors: `--cpus boot=N` and buildigvm's
+    /// `--cpucount`.
+    pub vcpus: usize,
+    /// The kernel, initrd and command line, with fw_cfg's `kernel`,
+    /// `cmdline` and `initramfs` on.
+    pub direct_boot: Option<DirectBoot<'a>>,
+}
+
+/// The launch digest of a [`CloudHypervisorGuest`], and its transcript.
+///
+/// The order is Cloud Hypervisor's issue of buildigvm's directives, which is
+/// not QEMU's (lot CH-1, `docs/architecture/cloud-hypervisor-measurement.md`):
+/// the firmware as NORMAL pages; every SECRETS section; one ZERO page at the
+/// first SVSM_CAA section's address, or at GPA 0 when there is none (the
+/// absent CAA of buildigvm's `caa_page`); every CPUID section; every
+/// SNP_SEC_MEM section as ZERO pages; the type 0x10 section is not issued;
+/// then the SEV hashes page appended last, NORMAL at `0x10000` with the table
+/// at offset `0xc00`; then one VMSA per vCPU, BSP first
+/// ([`VmsaPages::cloud_hypervisor`]).
+///
+/// The reference is `deployment/snp/ch-snp-model.py`, whose digest equalled
+/// two real reports on the reference host on 2026-12-01; its vectors
+/// (`tests/fixtures/ch_measurement.json`, written by
+/// `tools/testdata/ch-measurement-vectors.py`) hold this function step by
+/// step. One transcript line per call of the model's.
+///
+/// # Errors
+///
+/// [`MeasurementError`]: the refusals of [`launch_measurement`] (no metadata,
+/// an unknown section, no AP entry point, too many vCPUs or zeroed bytes),
+/// and three of this launch: no kernel, a firmware that does not reserve the
+/// hashes table at [`CH_HASH_TABLE_GPA`], a section covering its page.
+pub fn cloud_hypervisor_launch_measurement(
+    guest: &CloudHypervisorGuest<'_>,
+) -> Result<Measurement, MeasurementError> {
+    if guest.vcpus == 0 {
+        return Err(MeasurementError::NoVcpus);
+    }
+    if guest.vcpus > MAX_VCPUS {
+        return Err(MeasurementError::TooManyVcpus { asked: guest.vcpus });
+    }
+    let boot = guest.direct_boot.as_ref().ok_or(MeasurementError::CloudHypervisorNeedsKernel)?;
+    let table = OvmfTable::parse(guest.firmware)?;
+    let sections = table.sev_metadata().ok_or(MeasurementError::NoSevMetadata)?;
+    // Every refusal before a single page is folded, as in `launch_measurement`.
+    cloud_hypervisor_refusal(&table, sections)?;
+    let ap_eip = match table.sev_es_reset_eip() {
+        Some(eip) => u64::from(eip),
+        None if guest.vcpus == 1 => 0,
+        None => return Err(MeasurementError::NoApEntryPoint),
+    };
+
+    let mut digest = LaunchDigest::new();
+    let mut steps = Vec::with_capacity(sections.len() + guest.vcpus + 4);
+    record(&digest, "start".to_owned(), &mut steps);
+
+    let image_gpa = table.image_gpa();
+    digest.update_normal_pages(image_gpa, guest.firmware)?;
+    record(
+        &digest,
+        format!("firmware gpa={image_gpa:#x} len={:#x}", guest.firmware.len()),
+        &mut steps,
+    );
+
+    // buildigvm's order (`ovmf_firmware.rs` 285-330), not the block's.
+    let of_type = |kind: SevSectionType| sections.iter().filter(move |s| s.section_type == kind);
+    for section in of_type(SevSectionType::SnpSecrets) {
+        digest.update_secrets_page(u64::from(section.gpa));
+        record(&digest, section_label(section), &mut steps);
+    }
+    let caa_gpa = of_type(SevSectionType::SvsmCaa).next().map_or(0, |s| s.gpa);
+    digest.update_zero_pages(u64::from(caa_gpa), CH_PAGE_LEN)?;
+    record(&digest, format!("CAA zero gpa={caa_gpa:#x} size={CH_PAGE_LEN:#x}"), &mut steps);
+    for section in of_type(SevSectionType::Cpuid) {
+        digest.update_cpuid_page(u64::from(section.gpa));
+        record(&digest, section_label(section), &mut steps);
+    }
+    for section in of_type(SevSectionType::SnpSecMem) {
+        digest.update_zero_pages(u64::from(section.gpa), u64::from(section.size))?;
+        record(&digest, section_label(section), &mut steps);
+    }
+
+    // Appended after every directive: no directive covers its page (refused
+    // above otherwise).
+    let page = hash_table_page(
+        CH_HASH_TABLE_OFFSET,
+        &boot.kernel_sha256,
+        boot.initrd_sha256.as_ref(),
+        boot.cmdline,
+    )?;
+    digest.update_normal_pages(CH_HASHES_PAGE_GPA, &page)?;
+    record(
+        &digest,
+        format!("hashes page gpa={CH_HASHES_PAGE_GPA:#x} table_offset={CH_HASH_TABLE_OFFSET:#x}"),
+        &mut steps,
+    );
+
+    let pages = VmsaPages::cloud_hypervisor(ap_eip, CH_SEV_FEATURES)?;
+    for (index, page) in pages.pages(guest.vcpus).enumerate() {
+        digest.update_vmsa_page(page)?;
+        let role = if index == 0 { "bsp" } else { "ap" };
+        record(&digest, format!("VMSA vcpu={index} {role}"), &mut steps);
+    }
+
+    Ok(Measurement {
+        digest: digest.finish(),
+        steps,
+    })
+}
+
+/// The page Cloud Hypervisor writes the hashes table into.
+pub const CH_HASHES_PAGE_GPA: u64 = 0x1_0000;
+
+/// The table's offset in that page: [`CH_HASH_TABLE_GPA`] is
+/// `CH_HASHES_PAGE_GPA + CH_HASH_TABLE_OFFSET` (a test holds the three).
+pub const CH_HASH_TABLE_OFFSET: usize = 0xc00;
+
+/// One page, as the digest's `u64` lengths count it.
+const CH_PAGE_LEN: u64 = 0x1000;
+
+/// Why the firmware cannot be measured for a Cloud Hypervisor launch, if it
+/// cannot: an unknown section, too many zeroed bytes, the hashes table not
+/// reserved at [`CH_HASH_TABLE_GPA`], or a section buildigvm emits covering
+/// its page.
+fn cloud_hypervisor_refusal(
+    table: &OvmfTable,
+    sections: &[SevMetadataSection],
+) -> Result<(), MeasurementError> {
+    for section in sections {
+        if let SevSectionType::Unknown(raw) = section.section_type {
+            return Err(MeasurementError::UnknownSection {
+                raw,
+                gpa: section.gpa,
+                size: section.size,
+            });
+        }
+    }
+    let zeroed: u64 = sections
+        .iter()
+        .filter(|s| s.section_type == SevSectionType::SnpSecMem)
+        .map(|s| u64::from(s.size))
+        .sum();
+    if zeroed > MAX_ZERO_SECTION_BYTES {
+        return Err(MeasurementError::SectionsTooLarge { total: zeroed });
+    }
+    match table.hash_table_area() {
+        Some((at, _)) if at == CH_HASH_TABLE_GPA => {}
+        other => {
+            return Err(MeasurementError::CloudHypervisorHashTableElsewhere {
+                reserved_at: other.map(|(at, _)| at),
+            })
+        }
+    }
+    // Each section buildigvm turns into a directive is a page Cloud
+    // Hypervisor would overlay with the table if it covered its page. The
+    // type 0x10 section is never emitted, so it may (stage0's does).
+    for section in sections {
+        let len = match section.section_type {
+            SevSectionType::SnpKernelHashes => continue,
+            SevSectionType::SnpSecMem => u64::from(section.size),
+            _ => CH_PAGE_LEN,
+        };
+        let start = u64::from(section.gpa);
+        if start <= CH_HASHES_PAGE_GPA && CH_HASHES_PAGE_GPA < start.saturating_add(len) {
+            return Err(MeasurementError::CloudHypervisorHashesPageCovered {
+                gpa: section.gpa,
+                size: section.size,
+            });
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -999,5 +1265,188 @@ mod tests {
                 .expect("ok")
                 .digest
         );
+    }
+
+    /// CH-1: the vectors `tools/testdata/ch-measurement-vectors.py` computed
+    /// with `deployment/snp/ch-snp-model.py` (the model observed equal to two
+    /// reports) and sev-snp-measure 0.0.13, on synthetic stage0-shaped
+    /// firmware.
+    mod cloud_hypervisor {
+        use super::super::{
+            cloud_hypervisor_launch_measurement, launch_measurement, CloudHypervisorGuest,
+            DirectBoot, GuestShape, MeasurementError, CH_HASHES_PAGE_GPA, CH_HASH_TABLE_GPA,
+            CH_HASH_TABLE_OFFSET,
+        };
+        use super::{image, AP_EIP};
+
+        const VECTORS: &str = include_str!("../tests/fixtures/ch_measurement.json");
+
+        fn vectors() -> serde_json::Value {
+            serde_json::from_str(VECTORS).expect("the fixture is JSON")
+        }
+
+        fn sha(hex: &str) -> [u8; 32] {
+            let bytes: Vec<u8> = (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("hex"))
+                .collect();
+            bytes.try_into().expect("32 bytes")
+        }
+
+        fn firmware_of(v: &serde_json::Value, name: &str) -> Vec<u8> {
+            let fw = &v["firmware"][name];
+            let bytes = crate::crypto::base64_standard_decode(fw["base64"].as_str().expect("base64"))
+                .expect("the firmware decodes");
+            assert_eq!(
+                crate::crypto::sha256(&bytes),
+                sha(fw["sha256"].as_str().expect("sha256")),
+                "the firmware is the one the vectors were computed over"
+            );
+            bytes
+        }
+
+        /// Each case's inputs: firmware name, vCPUs, kernel, initrd, cmdline.
+        fn inputs(case: &serde_json::Value) -> (String, usize, [u8; 32], Option<[u8; 32]>, String) {
+            (
+                case["firmware"].as_str().expect("firmware").to_owned(),
+                usize::try_from(case["vcpus"].as_u64().expect("vcpus")).expect("fits"),
+                sha(case["kernel_sha256"].as_str().expect("kernel")),
+                case["initrd_sha256"].as_str().map(sha),
+                case["cmdline"].as_str().expect("cmdline").to_owned(),
+            )
+        }
+
+        #[test]
+        fn ch1_every_vector_equals_the_model_step_by_step() {
+            let v = vectors();
+            let cases = v["cases"].as_array().expect("cases");
+            assert_eq!(cases.len(), 7, "every case of the generator");
+            for case in cases {
+                let name = case["name"].as_str().expect("name");
+                let (fw, vcpus, kernel, initrd, cmdline) = inputs(case);
+                let firmware = firmware_of(&v, &fw);
+                let m = cloud_hypervisor_launch_measurement(&CloudHypervisorGuest {
+                    firmware: &firmware,
+                    vcpus,
+                    direct_boot: Some(DirectBoot {
+                        kernel_sha256: kernel,
+                        initrd_sha256: initrd,
+                        cmdline: &cmdline,
+                    }),
+                })
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+                assert_eq!(m.hex(), case["cloud_hypervisor"].as_str().expect("digest"), "{name}");
+                // One step per call of the model's, after the start.
+                let want: Vec<&str> = case["steps"]
+                    .as_array()
+                    .expect("steps")
+                    .iter()
+                    .map(|s| s["digest"].as_str().expect("digest"))
+                    .collect();
+                let got: Vec<String> = m.steps.iter().skip(1).map(super::super::Step::hex).collect();
+                assert_eq!(got, want, "{name}: the transcript, step by step\n{}", m.transcript());
+            }
+        }
+
+        /// The QEMU path did not move: on the same firmware and inputs,
+        /// `launch_measurement` still equals sev-snp-measure's own QEMU digest.
+        #[test]
+        fn ch1_the_qemu_path_still_equals_sev_snp_measure_on_the_same_firmware() {
+            let v = vectors();
+            for case in v["cases"].as_array().expect("cases") {
+                let name = case["name"].as_str().expect("name");
+                let (fw, vcpus, kernel, initrd, cmdline) = inputs(case);
+                let firmware = firmware_of(&v, &fw);
+                let m = launch_measurement(&GuestShape {
+                    firmware: &firmware,
+                    vcpus,
+                    vcpu_sig: 0x0080_0f12,
+                    sev_features: 1,
+                    direct_boot: Some(DirectBoot {
+                        kernel_sha256: kernel,
+                        initrd_sha256: initrd,
+                        cmdline: &cmdline,
+                    }),
+                })
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+                assert_eq!(m.hex(), case["qemu"].as_str().expect("qemu"), "{name}");
+                assert_ne!(m.hex(), case["cloud_hypervisor"].as_str().expect("ch"), "{name}");
+            }
+        }
+
+        #[test]
+        fn ch1_the_hashes_page_and_offset_make_the_table_address() {
+            let offset = u64::try_from(CH_HASH_TABLE_OFFSET).expect("fits");
+            assert_eq!(CH_HASHES_PAGE_GPA + offset, u64::from(CH_HASH_TABLE_GPA));
+            assert_eq!(CH_HASHES_PAGE_GPA % 0x1000, 0);
+            assert!(offset < 0x1000);
+        }
+
+        fn stage0_like(hash_area: Option<(u32, u32)>, extra: Option<(u32, u32, u32)>) -> Vec<u8> {
+            let mut sections = vec![
+                (0x6_0000, 0x2_0000, 1),
+                (0x5_e000, 0x1000, 2),
+                (0x5_f000, 0x1000, 3),
+                (0x1_0000, 0x1000, 0x10),
+            ];
+            sections.extend(extra);
+            image(&sections, hash_area, Some(AP_EIP))
+        }
+
+        fn ch(firmware: &[u8], kernel: bool) -> Result<String, MeasurementError> {
+            cloud_hypervisor_launch_measurement(&CloudHypervisorGuest {
+                firmware,
+                vcpus: 2,
+                direct_boot: kernel.then_some(DirectBoot {
+                    kernel_sha256: [0x11; 32],
+                    initrd_sha256: Some([0x22; 32]),
+                    cmdline: "console=ttyS0",
+                }),
+            })
+            .map(|m| m.hex())
+        }
+
+        #[test]
+        fn ch1_a_launch_without_a_kernel_is_refused() {
+            let fw = stage0_like(Some((0x1_0c00, 0x400)), None);
+            assert!(ch(&fw, true).is_ok(), "the positive case measures");
+            assert_eq!(ch(&fw, false), Err(MeasurementError::CloudHypervisorNeedsKernel));
+        }
+
+        #[test]
+        fn ch1_a_hashes_table_reserved_elsewhere_is_refused() {
+            assert_eq!(
+                ch(&stage0_like(Some((0x1_0c40, 0x400)), None), true),
+                Err(MeasurementError::CloudHypervisorHashTableElsewhere {
+                    reserved_at: Some(0x1_0c40)
+                })
+            );
+            assert_eq!(
+                ch(&stage0_like(None, None), true),
+                Err(MeasurementError::CloudHypervisorHashTableElsewhere { reserved_at: None })
+            );
+        }
+
+        #[test]
+        fn ch1_a_section_over_the_hashes_page_is_refused() {
+            // A type-1 region from 0 over 0x10000, and a CPUID page on it.
+            for (gpa, size, kind) in [(0, 0x2_0000, 1), (0x1_0000, 0x1000, 3)] {
+                assert_eq!(
+                    ch(&stage0_like(Some((0x1_0c00, 0x400)), Some((gpa, size, kind))), true),
+                    Err(MeasurementError::CloudHypervisorHashesPageCovered { gpa, size }),
+                    "{gpa:#x}"
+                );
+            }
+            // A type-1 region ending right below it is not over it.
+            assert!(ch(&stage0_like(Some((0x1_0c00, 0x400)), Some((0, 0x1_0000, 1))), true).is_ok());
+        }
+
+        #[test]
+        fn ch1_an_unknown_section_is_refused() {
+            assert!(matches!(
+                ch(&stage0_like(Some((0x1_0c00, 0x400)), Some((0x7_0000, 0x1000, 0x99))), true),
+                Err(MeasurementError::UnknownSection { raw: 0x99, .. })
+            ));
+        }
     }
 }

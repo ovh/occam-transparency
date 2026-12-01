@@ -47,6 +47,17 @@ jsonwebtoken.workspace = true
 # rule of tools/onboard-customer.py); already in the lock through url/idna.
 unicode-normalization = "0.1"
 
+# The bulletin watch's mail (TCB-POSTURE Q9c, 2026-12-01): SMTP over STARTTLS
+# or implicit TLS, on tokio and rustls. No provider of its own
+# (`rustls-no-provider`): lettre builds its rustls configuration on the
+# process default, occam_shared::tls_provider's; no native-tls, no ring, no
+# host store. Its roots are `webpki-roots` (lettre requires one source of
+# roots with rustls): Mozilla's set, the one occam_shared::http gives every
+# HTTPS client through webpki-root-certs, released with it; webpki-roots
+# 1.0.12 was already in the lock. rest::tcb_watch_mail's test
+# `lettre_has_no_provider_of_its_own` reads this line.
+lettre = { version = "0.11.24", default-features = false, features = ["smtp-transport", "builder", "tokio1", "tokio1-rustls", "rustls-no-provider", "webpki-roots"] }
+
 # api-gw had no dev-dependencies at all, which is the structural reason it
 # carried four unit tests - all of them parsing CIDRs. The route tests in
 # src/rest/mod.rs need a KMS double and a way to drive the router.
@@ -59,3 +70,7 @@ tower = { version = "0.5", features = ["util"] }
 # the desugared trait and every method with a reference argument fails
 # E0195 on lifetimes.
 async-trait.workspace = true
+# TCB-POSTURE Q9c: the fake SMTP server of rest::tcb_watch_mail's tests
+# (a certificate for localhost, a TLS acceptor).
+rcgen.workspace = true
+tokio-rustls.workspace = true

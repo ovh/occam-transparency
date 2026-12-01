@@ -41,6 +41,13 @@
 //! well-formed, wrong number. A caller measuring an EC2 or GCE guest needs
 //! code that does not exist yet, not [`VmsaPages::qemu`].
 //!
+//! One sister since lot CH-1 (2026-12-01): [`VmsaPages::cloud_hypervisor`],
+//! QEMU's page with `rdx` and the `gdtr`/`idtr` limits zero, the save area
+//! of a guest Cloud Hypervisor v55.0 launches from buildigvm `58264592`'s
+//! IGVM file. It is not a guess: it is the variant of
+//! `deployment/snp/ch-snp-model.py` whose digest equalled two real reports.
+//! The QEMU page keeps its bytes (its tests unchanged).
+//!
 //! # The layout
 //!
 //! `SevEsSaveArea`, packed, little-endian, exactly 4096 bytes. Each
@@ -481,8 +488,10 @@ impl Page {
 /// The ten segment and descriptor-table registers.
 ///
 /// `cs.base` is the only one that depends on the entry point, and it takes the
-/// **high** half of it.
-fn write_segments(page: &mut Page, eip: u64) -> Result<(), VmsaError> {
+/// **high** half of it. `table_limit` is the limit of `gdtr` and `idtr`:
+/// [`SEG_LIMIT`] for QEMU, 0 for a Cloud Hypervisor launch
+/// ([`CH_DESCRIPTOR_TABLE_LIMIT`]).
+fn write_segments(page: &mut Page, eip: u64, table_limit: u32) -> Result<(), VmsaError> {
     let data_seg = VmcbSeg {
         selector: 0,
         attrib: DATA_FLAGS,
@@ -492,7 +501,7 @@ fn write_segments(page: &mut Page, eip: u64) -> Result<(), VmsaError> {
     let descriptor_table = VmcbSeg {
         selector: 0,
         attrib: 0,
-        limit: SEG_LIMIT,
+        limit: table_limit,
         base: 0,
     };
 
@@ -575,18 +584,34 @@ fn write_floating_point(page: &mut Page) -> Result<(), VmsaError> {
     page.put_u16(OFF_X87_FCW, "x87_fcw", X87_FCW_RESET)
 }
 
-/// Build one QEMU save area for a vCPU entering at `eip`.
-fn qemu_save_area(
+/// Build one save area for a vCPU entering at `eip`: QEMU's with `rdx` and
+/// the `gdtr`/`idtr` limit as given. [`VmsaPages::qemu`] passes the CPU
+/// signature and [`SEG_LIMIT`], so its bytes are the ones this function built
+/// before the Cloud Hypervisor sister existed.
+fn save_area(
     eip: u64,
     sev_features: u64,
-    vcpu_sig: u64,
+    rdx: u64,
+    table_limit: u32,
 ) -> Result<[u8; VMSA_PAGE_LEN], VmsaError> {
     let mut page = Page::zeroed();
-    write_segments(&mut page, eip)?;
-    write_control_state(&mut page, eip, sev_features, vcpu_sig)?;
+    write_segments(&mut page, eip, table_limit)?;
+    write_control_state(&mut page, eip, sev_features, rdx)?;
     write_floating_point(&mut page)?;
     Ok(page.into_bytes())
 }
+
+/// `rdx` of every vCPU of a Cloud Hypervisor launch: 0.
+///
+/// buildigvm `58264592` never sets it in the IGVM file's VMSA (`src/vmsa.rs`
+/// 15-76), and Cloud Hypervisor v55.0 hands KVM the file's value
+/// (`hypervisor/src/kvm/mod.rs` 3394-3460). So no CPU signature enters this
+/// launch's measurement.
+pub const CH_RDX: u64 = 0;
+
+/// The `gdtr` and `idtr` limit of a Cloud Hypervisor launch: 0, for the same
+/// reason as [`CH_RDX`].
+pub const CH_DESCRIPTOR_TABLE_LIMIT: u32 = 0;
 
 /// The VMSA pages of a guest, serialised and ready to be measured.
 ///
@@ -643,8 +668,32 @@ impl VmsaPages {
             return Err(VmsaError::EntryPointOutOfRange { eip: ap_eip });
         }
         Ok(Self {
-            bsp: qemu_save_area(BSP_EIP, sev_features, vcpu_sig)?,
-            ap: qemu_save_area(ap_eip, sev_features, vcpu_sig)?,
+            bsp: save_area(BSP_EIP, sev_features, vcpu_sig, SEG_LIMIT)?,
+            ap: save_area(ap_eip, sev_features, vcpu_sig, SEG_LIMIT)?,
+        })
+    }
+
+    /// Build the save areas of a guest Cloud Hypervisor v55.0 launches from
+    /// an IGVM file buildigvm `58264592` made (lot CH-1): QEMU's save area
+    /// with `rdx` [`CH_RDX`] and the `gdtr`/`idtr` limit
+    /// [`CH_DESCRIPTOR_TABLE_LIMIT`], every other byte the same.
+    ///
+    /// Not a reading of KVM's own projection (`sev_es_sync_vmsa`), which was
+    /// never dumped: these are the bytes of `deployment/snp/ch-snp-model.py`,
+    /// whose launch digest equalled two reports of the reference SEV-SNP host
+    /// on 2026-12-01 (the one variant of 48 that did). There is no CPU
+    /// signature parameter: none enters this launch's measurement.
+    ///
+    /// # Errors
+    ///
+    /// As [`VmsaPages::qemu`].
+    pub fn cloud_hypervisor(ap_eip: u64, sev_features: u64) -> Result<Self, VmsaError> {
+        if ap_eip > u64::from(u32::MAX) {
+            return Err(VmsaError::EntryPointOutOfRange { eip: ap_eip });
+        }
+        Ok(Self {
+            bsp: save_area(BSP_EIP, sev_features, CH_RDX, CH_DESCRIPTOR_TABLE_LIMIT)?,
+            ap: save_area(ap_eip, sev_features, CH_RDX, CH_DESCRIPTOR_TABLE_LIMIT)?,
         })
     }
 
@@ -1168,6 +1217,32 @@ mod tests {
             Err(VmsaError::EntryPointOutOfRange { eip: 0x1_0000_0000 })
         );
         assert!(VmsaPages::qemu(0xffff_ffff, 0, 0).is_ok(), "4 GiB - 1 fits");
+        assert_eq!(
+            VmsaPages::cloud_hypervisor(0x1_0000_0000, 0),
+            Err(VmsaError::EntryPointOutOfRange { eip: 0x1_0000_0000 })
+        );
+    }
+
+    /// CH-1: a Cloud Hypervisor page is QEMU's with three fields zeroed and
+    /// nothing else moved: `rdx` (0x310, 8 bytes), the `gdtr` limit (0x064,
+    /// 4) and the `idtr` limit (0x084, 4). Offsets written as literals: a
+    /// wrong constant in the module cannot pass both sides.
+    #[test]
+    fn a_cloud_hypervisor_page_is_qemus_with_rdx_and_the_table_limits_zero() {
+        let ch = VmsaPages::cloud_hypervisor(AP_EIP, SEV_FEATURES).expect("a 32-bit AP entry point");
+        let qemu = sample();
+        for index in [0, 1] {
+            let mut want = qemu.page(index).to_vec();
+            put(&mut want, 0x310, &[0; 8]);
+            put(&mut want, 0x064, &[0; 4]);
+            put(&mut want, 0x084, &[0; 4]);
+            assert_same_page(ch.page(index), &want, "the Cloud Hypervisor page");
+            assert_ne!(ch.page(index).as_slice(), qemu.page(index).as_slice());
+        }
+        // No CPU signature reaches it: the same page whatever QEMU's was.
+        let other = VmsaPages::qemu(AP_EIP, SEV_FEATURES, 0x00b0_0f21).expect("ok");
+        assert_ne!(other.page(0), qemu.page(0));
+        assert_eq!(VmsaPages::cloud_hypervisor(AP_EIP, SEV_FEATURES).expect("ok"), ch);
     }
 
     #[test]

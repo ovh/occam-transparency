@@ -158,7 +158,9 @@ pub fn routes() -> Router<AppState> {
 
 /// `cpu_claims.snp_tcb` of a stored token, read from its payload; the token
 /// is this service's own, written by `/v1/attest`, so nothing is verified.
-fn snp_tcb_of(jwt: Option<&str>) -> Option<serde_json::Value> {
+/// The vulnerabilities view (`rest::tcb_bulletins`, Q9d) reads the levels it
+/// judges a bulletin against through this same function.
+pub fn snp_tcb_of(jwt: Option<&str>) -> Option<serde_json::Value> {
     let payload = jwt?.split('.').nth(1)?;
     let bytes = occam_shared::crypto::base64url_decode(payload).ok()?;
     let claims: serde_json::Value = serde_json::from_slice(&bytes).ok()?;

@@ -29,7 +29,10 @@
 #![deny(clippy::all, clippy::pedantic)]
 #![warn(clippy::nursery)]
 
-use occam_shared::snp_measurement::{launch_measurement, DirectBoot, GuestShape};
+use occam_shared::snp_measurement::{
+    cloud_hypervisor_launch_measurement, launch_measurement, CloudHypervisorGuest, DirectBoot,
+    GuestShape,
+};
 use occam_shared::snp_vmsa::cpu_sig_for_model;
 use sha2::{Digest as _, Sha256};
 use std::process::ExitCode;
@@ -43,6 +46,11 @@ struct Args {
     initrd: Option<String>,
     append: String,
     sev_features: u64,
+    /// `--vmm cloud-hypervisor` (CH-1): the Cloud Hypervisor launch of an
+    /// IGVM file buildigvm made of `--ovmf`, the raw stage0.
+    cloud_hypervisor: bool,
+    /// Whether `--vcpu-type` was given: refused with `--vmm cloud-hypervisor`.
+    vcpu_type_given: bool,
 }
 
 const USAGE: &str = "\
@@ -55,6 +63,10 @@ usage: snp-transcript --ovmf PATH --vcpus N [options]
   --initrd PATH        the initrd passed to -initrd
   --append STRING      the command line passed to -append, byte for byte
   --sev-features HEX   the SEV_FEATURES mask (default: 0x1, QEMU's)
+  --vmm NAME           qemu (default) or cloud-hypervisor: Cloud Hypervisor v55.0
+                       and an IGVM file buildigvm 58264592 made of --ovmf, the raw
+                       stage0 (--kernel required, --vcpu-type refused: no CPU
+                       signature enters that measurement, its rdx is 0)
 
 Prints one line per page group: the running digest, two spaces, what was
 folded in. Compare with tools/snp-digest-steps.py using diff.
@@ -73,6 +85,8 @@ fn parse_args() -> Result<Args, String> {
     let mut initrd = None;
     let mut append = String::new();
     let mut sev_features = 0x1_u64;
+    let mut cloud_hypervisor = false;
+    let mut vcpu_type_given = false;
 
     let mut argv = std::env::args().skip(1);
     while let Some(flag) = argv.next() {
@@ -89,7 +103,15 @@ fn parse_args() -> Result<Args, String> {
                         .map_err(|_| format!("--vcpus {raw}: not a number"))?,
                 );
             }
-            "--vcpu-type" => vcpu_type = value()?,
+            "--vcpu-type" => {
+                vcpu_type = value()?;
+                vcpu_type_given = true;
+            }
+            "--vmm" => match value()?.as_str() {
+                "qemu" => cloud_hypervisor = false,
+                "cloud-hypervisor" => cloud_hypervisor = true,
+                other => return Err(format!("--vmm {other}: qemu or cloud-hypervisor")),
+            },
             "--kernel" => kernel = Some(value()?),
             "--initrd" => initrd = Some(value()?),
             "--append" => append = value()?,
@@ -122,7 +144,36 @@ fn parse_args() -> Result<Args, String> {
         initrd,
         append,
         sev_features,
+        cloud_hypervisor,
+        vcpu_type_given,
     })
+}
+
+/// The Cloud Hypervisor launch's transcript (CH-1), from the same inputs.
+fn run_cloud_hypervisor(args: &Args, firmware: &[u8]) -> Result<String, String> {
+    if args.vcpu_type_given {
+        return Err("--vcpu-type with --vmm cloud-hypervisor: that launch's save areas carry rdx 0,                     so no CPU model enters its measurement"
+            .to_owned());
+    }
+    let kernel_sha256 = args.kernel.as_deref().map(sha256_file).transpose()?;
+    let initrd_sha256 = args.initrd.as_deref().map(sha256_file).transpose()?;
+    let direct_boot = kernel_sha256.map(|kernel_sha256| DirectBoot {
+        kernel_sha256,
+        initrd_sha256,
+        cmdline: args.append.as_str(),
+    });
+    eprintln!("firmware  {} ({} bytes), Cloud Hypervisor launch", args.ovmf, firmware.len());
+    eprintln!("vcpus     {} (rdx 0, no CPU signature)", args.vcpus);
+    let measurement = cloud_hypervisor_launch_measurement(&CloudHypervisorGuest {
+        firmware,
+        vcpus: args.vcpus,
+        direct_boot,
+    })
+    .map_err(|err| err.to_string())?;
+    print!("{}", measurement.transcript());
+    eprintln!();
+    eprintln!("final     {}", measurement.hex());
+    Ok(measurement.hex())
 }
 
 /// `SHA256` of a file's contents.
@@ -136,6 +187,9 @@ fn run() -> Result<String, String> {
 
     let firmware =
         std::fs::read(&args.ovmf).map_err(|err| format!("reading {}: {err}", args.ovmf))?;
+    if args.cloud_hypervisor {
+        return run_cloud_hypervisor(&args, &firmware);
+    }
     let vcpu_sig = cpu_sig_for_model(&args.vcpu_type).ok_or_else(|| {
         format!(
             "unknown --vcpu-type {}: the VMSA pages depend on it, so there is \
