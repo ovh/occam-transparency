@@ -49,6 +49,7 @@ pub mod stale_revocation;
 pub mod secret_wrap_policy;
 pub mod tenant_purge;
 pub mod tcb_posture;
+pub mod tcb_watch;
 pub mod tenants;
 pub mod transparency_page;
 pub mod well_known;
@@ -247,6 +248,7 @@ pub fn api_routes() -> Router<AppState> {
         .merge(key_mode::routes())
         .merge(image_kind::routes())
         .merge(tcb_posture::routes())
+        .merge(tcb_watch::routes())
 }
 
 #[cfg(test)]
@@ -472,6 +474,9 @@ pub mod tests {
         "/api/v1/api-clients/00000000-0000-0000-0000-000000000000/secret",
         // 2026-11-30 (TCB-POSTURE P3): the fleet's firmware posture.
         "/api/v1/tcb/posture",
+        // 2026-12-01 (TCB-POSTURE Q9): the bulletin watch's status, posted
+        // by the host's timer and read by the cockpit.
+        "/api/v1/tcb/watch",
     ];
 
     /// The number of distinct paths `api_routes()` declares under `/api/v1`.
@@ -514,8 +519,9 @@ pub mod tests {
     /// `/enclaves/{id}/measurement`. 74 the same day (FW-RETIRE):
     /// `/firmware/{sha256}/usage`. 76 on 2026-11-29 (API-ACCESS):
     /// `/api-clients/{id}` and `/api-clients/{id}/secret`. 77 on
-    /// 2026-11-30 (TCB-POSTURE P3): `/tcb/posture`.
-    const TENANT_ROUTE_COUNT: usize = 77;
+    /// 2026-11-30 (TCB-POSTURE P3): `/tcb/posture`. 78 on 2026-12-01
+    /// (TCB-POSTURE Q9): `/tcb/watch`.
+    const TENANT_ROUTE_COUNT: usize = 78;
 
     #[test]
     fn the_documented_list_covers_every_route() {

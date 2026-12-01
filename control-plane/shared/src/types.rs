@@ -574,6 +574,14 @@ pub struct PolicyEvaluationRequest {
     /// naming one index twice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpus: Option<Vec<crate::gpu_appraisal::GpuPolicyFact>>,
+    /// The result's TCB posture (TCB-POSTURE P8): the verifier's
+    /// `tcb_posture`, read by api-gw as it reads it into `cpu_claims`, so
+    /// that a policy's posture requirement judges the posture the result
+    /// carries. `None` when the verifier answered none. Absent from the wire
+    /// when `None`, so a body without a posture keeps its bytes, and a body
+    /// without the key reads as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcb_posture: Option<crate::tcb_baseline::TcbPosture>,
 }
 
 /// Resultat d'evaluation d'une policy.
@@ -1575,6 +1583,12 @@ pub enum AuditAction {
     /// attestation.
     #[serde(rename = "platform.posture_changed")]
     PlatformPostureChanged,
+    /// The daily bulletin watch's report, about to be stored (TCB-POSTURE
+    /// Q9, 2026-12-01): `POST /api/v1/tcb/watch`, filed under the system
+    /// tenant; the details name the report's SHA-256 and its predecessor's
+    /// (the watch's chain, anchored here), its state and its counts.
+    #[serde(rename = "tcb_watch.reported")]
+    TcbWatchReported,
 }
 
 impl fmt::Display for AuditAction {
@@ -1651,6 +1665,7 @@ impl fmt::Display for AuditAction {
             Self::PolicyKeyModeSuperseded => "policy.key_mode_superseded",
             Self::PolicyImageKindDeclared => "policy.image_kind_declared",
             Self::PlatformPostureChanged => "platform.posture_changed",
+            Self::TcbWatchReported => "tcb_watch.reported",
         };
         write!(f, "{s}")
     }
@@ -2877,6 +2892,7 @@ mod tests {
             AuditAction::PolicyKeyModeSuperseded,
             AuditAction::PolicyImageKindDeclared,
             AuditAction::PlatformPostureChanged,
+            AuditAction::TcbWatchReported,
         ] {
             let wire = serde_json::to_value(&action)
                 .expect("an audit action is a unit variant and always serialises");

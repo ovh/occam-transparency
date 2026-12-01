@@ -447,6 +447,9 @@ fn verification_result(
         isvsvn: request.isvsvn,
         tcb_status: request.tcb_status,
         gpu_facts: request.gpus.as_deref().map_or_else(Vec::new, gpu_policy::facts_of),
+        // The result's posture as api-gw carried it (TCB-POSTURE P8): judged
+        // only by a policy that requires one.
+        tcb_posture: request.tcb_posture.clone(),
     })
 }
 
@@ -1180,6 +1183,7 @@ mod tests {
             isvsvn: 0,
             tcb_status: TcbStatus::UpToDate,
             gpus: None,
+            tcb_posture: None,
         };
         let request = Request::builder()
             .method(http::Method::POST)
@@ -1220,6 +1224,7 @@ mod tests {
                     })
                     .collect(),
             ),
+            tcb_posture: None,
         }
     }
 
@@ -1247,6 +1252,24 @@ mod tests {
         assert_eq!(result.gpu_facts[0].model, Some(occam_shared::GpuModel::B300));
         let without = PolicyEvaluationRequest { gpus: None, ..request };
         { let left = &result_of(&without).gpu_facts; assert!(left.is_empty(), "not empty: {left:?}"); }
+    }
+
+    /// TCB-POSTURE P8: the posture the request carries reaches the
+    /// evaluator, and a request without one gives none.
+    ///
+    /// To watch it fail: build `tcb_posture: None` in `verification_result`.
+    #[test]
+    fn tcb_posture_p8_verification_result_carries_the_requests_posture() {
+        let posture = occam_shared::tcb_baseline::TcbPosture {
+            baseline: None,
+            generation: None,
+            level: occam_shared::tcb_baseline::LEVEL_INTEL.to_owned(),
+            verdict: occam_shared::tcb_baseline::PostureVerdict::Unknown,
+            advisories: Vec::new(),
+        };
+        let request = PolicyEvaluationRequest { tcb_posture: Some(posture.clone()), ..composite_request(1, "GB110") };
+        assert_eq!(result_of(&request).tcb_posture, Some(posture));
+        assert_eq!(result_of(&composite_request(1, "GB110")).tcb_posture, None);
     }
 
     /// B300-13b: a GPU part api-gw cannot have written is a 400 before

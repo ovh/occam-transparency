@@ -4914,6 +4914,7 @@ mod signed_cert_ttl_tests {
             cert_ttl_secs,
             gpu: None,
             k8s_allowlist: Vec::new(),
+            tcb_posture: occam_shared::tcb_posture_requirement::TcbPostureRequirement::None,
         }
     }
 

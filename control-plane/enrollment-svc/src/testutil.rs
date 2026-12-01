@@ -206,3 +206,19 @@ pub fn refused_base_url() -> String {
     drop(listener);
     format!("http://{addr}")
 }
+
+/// 2026-11-01T00:00:00Z, thirty days before the enrolment-credential
+/// cutover (`occam_shared::enrolment_credential::DEFAULT_CUTOVER_UNIX`,
+/// 2026-12-01): the clock every test service judges the cutover against
+/// unless it says otherwise (DATEFIX, 2026-12-01). Until that day the tests
+/// read the wall clock, and 48 of them, written for the transition, failed
+/// the morning the cutover came.
+pub fn before_the_cutover_unix() -> i64 {
+    occam_shared::enrolment_credential::DEFAULT_CUTOVER_UNIX - 30 * 86_400
+}
+
+/// 2026-12-01T00:00:00Z, the cutover's first second: the clock of a test
+/// that holds what changes from that day.
+pub fn at_the_cutover_unix() -> i64 {
+    occam_shared::enrolment_credential::DEFAULT_CUTOVER_UNIX
+}

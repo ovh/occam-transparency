@@ -1827,12 +1827,21 @@ fn cpu_claims(
         // The firmware's posture against the bulletin baseline (TCB-POSTURE,
         // 2026-11-30): verifier-svc's, copied as answered and never computed
         // here, so that a verifier answer without it (every frozen payload's)
-        // gives a result without the key. Warn only: nothing reads it to
-        // decide. A malformed block is dropped whole.
-        tcb_posture: verify_json
-            .get("tcb_posture")
-            .and_then(|v| serde_json::from_value(v.clone()).ok()),
+        // gives a result without the key. It decides only through a
+        // policy's posture requirement (P8), which policy-engine judges on
+        // the same reading. A malformed block is dropped whole.
+        tcb_posture: verified_posture(verify_json),
     })
+}
+
+/// The verifier's `tcb_posture`, read once the same way for the result's
+/// `cpu_claims`, the attestation record and the policy evaluation
+/// (TCB-POSTURE P8): copied as answered, never computed here; `None` when the
+/// answer carries none or a block that does not read as one (dropped whole).
+fn verified_posture(verify_json: &serde_json::Value) -> Option<occam_shared::tcb_baseline::TcbPosture> {
+    verify_json
+        .get("tcb_posture")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
 }
 
 /// What an attestation record keeps of the verifier's posture (TCB-POSTURE
@@ -1847,10 +1856,7 @@ fn recorded_posture(
         .and_then(serde_json::Value::as_str)
         .filter(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)))
         .map(str::to_owned);
-    let posture = verify_json
-        .get("tcb_posture")
-        .and_then(|v| serde_json::from_value(v.clone()).ok());
-    (platform_id, posture)
+    (platform_id, verified_posture(verify_json))
 }
 
 /// The verdict of a platform's newest record that carries a posture
@@ -1954,6 +1960,10 @@ fn evaluation_request_with_gpus(
         )
         .unwrap_or(TcbStatus::Unknown),
         gpus: gpus.map(GpuAppraisal::policy_facts),
+        // The posture the result carries (TCB-POSTURE P8), so that a
+        // policy's posture requirement judges it; absent from the body when
+        // the verifier answered none.
+        tcb_posture: verified_posture(verify_json),
     })
 }
 
@@ -2533,6 +2543,36 @@ mod tests {
             serde_json::to_vec(&evaluation_request(&answer).expect("a request")).expect("serialises"),
         );
         assert!(serde_json::to_value(&without).expect("serialises").get("gpus").is_none(), "absent, not null");
+    }
+
+    /// TCB-POSTURE P8: the evaluation request carries the posture the result
+    /// carries, read by the same function, so that the policy and the result
+    /// cannot see different postures; without one it is absent from the body
+    /// (a CPU request's bytes kept), and a malformed one is none.
+    ///
+    /// To watch it fail: write `tcb_posture: None` in
+    /// `evaluation_request_with_gpus`.
+    #[test]
+    fn tcb_posture_p8_the_evaluation_request_carries_the_results_posture() {
+        let mut answer = verifier_answer(&[0xAB; 48]);
+        let plain = serde_json::to_vec(&evaluation_request(&answer).expect("a request")).expect("serialises");
+        assert!(!String::from_utf8_lossy(&plain).contains("tcb_posture"), "absent, not null");
+        answer["tcb_posture"] = serde_json::json!({
+            "baseline": { "revision": 2, "digest": "ab".repeat(32) },
+            "generation": "Turin",
+            "level": "lowest_of_committed_launch_signing",
+            "verdict": "behind",
+            "advisories": [ { "id": "AMD-SB-3059", "status": "behind", "missing": { "snp": 8 } } ]
+        });
+        let request = evaluation_request(&answer).expect("a request");
+        let cpu = cpu_claims(&answer, TeeType::SevSnp, TcbStatus::NotPublished).unwrap();
+        assert_eq!(request.tcb_posture, cpu.tcb_posture, "the policy judges the result's posture");
+        assert_eq!(
+            request.tcb_posture.as_ref().map(|p| p.verdict),
+            Some(occam_shared::tcb_baseline::PostureVerdict::Behind)
+        );
+        answer["tcb_posture"] = serde_json::json!({ "verdict": "fine" });
+        assert!(evaluation_request(&answer).expect("a request").tcb_posture.is_none());
     }
 
     /// B300-13b: only an appraisal `composite_part` held is judged; a refused

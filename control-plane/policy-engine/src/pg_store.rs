@@ -616,7 +616,7 @@ impl PgPolicyStore {
              gpu_spdm_required, gpu_allowed_firmwares, gpu_isolation_modes, \
              gpu_min_driver_version, gpu_constrained, gpu_min_count, gpu_dev_mode_refused, \
              tee_types, whitelist_format, require_measured_root, \
-             name, retired_at \
+             name, retired_at, tcb_posture_required, tcb_posture_advisories \
              FROM policies WHERE id = $1 AND tenant_id = $2",
         )
         .bind(policy_id)
@@ -658,6 +658,7 @@ impl PgPolicyStore {
             tcb_policy: parse_tcb_policy(&tcb_policy_str),
             gpu: gpu_policy_of_row(&row)?,
             require_measured_root: row.get("require_measured_root"),
+            tcb_posture: tcb_posture_of_row(&row)?,
         };
         self.judge(tenant_id, policy_id, &rules, result).await
     }
@@ -774,6 +775,19 @@ impl PgPolicyStore {
                 pass: false,
                 policy_id,
                 fail_reason: Some("TCB status not acceptable per policy".to_owned()),
+            });
+        }
+
+        // The posture requirement (TCB-POSTURE P8), after the TCB status it
+        // refines: `tcb_posture_requirement::refusal`, the one judgement,
+        // reads nothing under `none`, so no existing policy changes verdict.
+        if let Some(reason) =
+            occam_shared::tcb_posture_requirement::refusal(&rules.tcb_posture, result.tcb_posture.as_ref())
+        {
+            return Ok(PolicyResult {
+                pass: false,
+                policy_id,
+                fail_reason: Some(reason),
             });
         }
 
@@ -1378,6 +1392,8 @@ struct PolicyRules {
     /// The GPU part, `None` without one.
     gpu: Option<GpuPolicySpec>,
     require_measured_root: bool,
+    /// The TCB posture requirement (TCB-POSTURE P8), `None` without one.
+    tcb_posture: occam_shared::tcb_posture_requirement::TcbPostureRequirement,
 }
 
 /// The rules of a signed policy, every value read from `signable` and none
@@ -1447,6 +1463,26 @@ fn rules_of_signable(signable: &occam_shared::policy_set::SignablePolicy) -> Res
         tcb_policy,
         gpu,
         require_measured_root: signable.require_measured_root,
+        tcb_posture: signable.tcb_posture.clone(),
+    })
+}
+
+/// The TCB posture requirement of a `policies` row (TCB-POSTURE P8), through
+/// `TcbPostureRequirement::from_columns`, the one reading the signed-set
+/// loader and api-gw's write share: a pair it refuses is an internal error,
+/// never a requirement dropped.
+fn tcb_posture_of_row(
+    row: &sqlx::postgres::PgRow,
+) -> Result<occam_shared::tcb_posture_requirement::TcbPostureRequirement, PolicyError> {
+    use sqlx::Row;
+    let mode: String = row
+        .try_get("tcb_posture_required")
+        .map_err(|e| PolicyError::Internal(anyhow::anyhow!("policies.tcb_posture_required: {e}")))?;
+    let advisories: Vec<String> = row
+        .try_get("tcb_posture_advisories")
+        .map_err(|e| PolicyError::Internal(anyhow::anyhow!("policies.tcb_posture_advisories: {e}")))?;
+    occam_shared::tcb_posture_requirement::TcbPostureRequirement::from_columns(&mode, &advisories).map_err(|e| {
+        PolicyError::Internal(anyhow::anyhow!("policies holds a TCB posture requirement this build refuses: {e}"))
     })
 }
 
@@ -1531,6 +1567,7 @@ mod tests {
             isvsvn: 3,
             tcb_status,
             gpu_facts: vec![],
+            tcb_posture: None,
         }
     }
 
@@ -1683,6 +1720,98 @@ mod tests {
         }
     }
 
+    /// A posture of `verdict` naming each `(id, status)`, as the verifier
+    /// answers one (TCB-POSTURE P8).
+    fn p8_posture(
+        verdict: occam_shared::tcb_baseline::PostureVerdict,
+        advisories: &[(&str, occam_shared::tcb_baseline::AdvisoryStatus)],
+    ) -> occam_shared::tcb_baseline::TcbPosture {
+        occam_shared::tcb_baseline::TcbPosture {
+            baseline: Some(occam_shared::tcb_baseline::BaselineRef { revision: 2, digest: "ab".repeat(32) }),
+            generation: Some("Turin".to_owned()),
+            level: occam_shared::tcb_baseline::LEVEL_COMMITTED_LAUNCH_SIGNING.to_owned(),
+            verdict,
+            advisories: advisories
+                .iter()
+                .map(|(id, status)| occam_shared::tcb_baseline::AdvisoryPosture {
+                    id: (*id).to_owned(),
+                    status: *status,
+                    missing: None,
+                    of_interest: false,
+                })
+                .collect(),
+        }
+    }
+
+    /// TCB-POSTURE P8: the signed requirement is read from the signed policy
+    /// and judged: `none` never reads the posture, `current` admits only a
+    /// `current` posture, named advisories only each listed `met`; every
+    /// refusal has the code `tcb_posture_behind`.
+    ///
+    /// To watch it fail: drop the posture check from `judge`, or read
+    /// `TcbPostureRequirement::None` in `rules_of_signable`.
+    #[tokio::test]
+    async fn tcb_posture_p8_the_signed_requirement_decides() {
+        use occam_shared::tcb_baseline::{AdvisoryStatus as S, PostureVerdict as V};
+        use occam_shared::tcb_posture_requirement::TcbPostureRequirement as R;
+        let with = |req: R| {
+            let mut signed = s_evalrow_signed("standard");
+            signed.tcb_posture = req;
+            signed
+        };
+        let result_with = |posture: Option<occam_shared::tcb_baseline::TcbPosture>| {
+            let mut result = s_evalrow_result(occam_shared::TcbStatus::NotPublished);
+            result.tcb_posture = posture;
+            result
+        };
+        let behind = Some(p8_posture(V::Behind, &[("AMD-SB-3059", S::Behind)]));
+        let current = Some(p8_posture(V::Current, &[("AMD-SB-3059", S::Met)]));
+        let named = R::Advisories(vec!["AMD-SB-3059".to_owned()]);
+        for (req, posture, pass) in [
+            (R::None, behind.clone(), true),
+            (R::None, None, true),
+            (R::Current, current.clone(), true),
+            (R::Current, behind.clone(), false),
+            (R::Current, Some(p8_posture(V::Unknown, &[])), false),
+            (R::Current, None, false),
+            (named.clone(), current.clone(), true),
+            (named.clone(), Some(p8_posture(V::Behind, &[("AMD-SB-3059", S::Met), ("AMD-SB-7", S::Behind)])), true),
+            (named.clone(), behind.clone(), false),
+            (named.clone(), Some(p8_posture(V::Unknown, &[("AMD-SB-3059", S::NoValue)])), false),
+            (named.clone(), Some(p8_posture(V::Current, &[])), false),
+            (named.clone(), None, false),
+        ] {
+            let outcome = s_evalrow_judge(&with(req.clone()), &result_with(posture.clone())).await;
+            assert_eq!(outcome.pass, pass, "{req:?} on {posture:?}: {:?}", outcome.fail_reason);
+            if !pass {
+                let reason = outcome.fail_reason.unwrap_or_default();
+                assert_eq!(
+                    occam_shared::fail_code::classify(&reason),
+                    occam_shared::fail_code::FailCode::TcbPostureBehind,
+                    "{reason}"
+                );
+            }
+        }
+        assert_eq!(rules_of_signable(&with(named.clone())).expect("read").tcb_posture, named);
+    }
+
+    /// TCB-POSTURE P8: the row path reads the two columns through the one
+    /// reading, selected by `evaluate`, and a pair it refuses is an error,
+    /// never a requirement dropped. Read in the source: a `PgRow` is made by
+    /// a database (the `pg_integration` test of the shared loader runs it).
+    #[test]
+    fn tcb_posture_p8_the_row_path_reads_the_requirement() {
+        let source = include_str!("pg_store.rs").replace("\r\n", "\n");
+        let evaluate = &source[source.find("    pub async fn evaluate(\n").expect("evaluate")..];
+        let evaluate = &evaluate[..evaluate.find("\n    }\n").expect("its end")];
+        assert!(evaluate.contains("name, retired_at, tcb_posture_required, tcb_posture_advisories \\"));
+        assert!(evaluate.contains("tcb_posture: tcb_posture_of_row(&row)?,"));
+        let reader = &source[source.find("fn tcb_posture_of_row(").expect("the reader")..];
+        let reader = &reader[..reader.find("\n}\n").expect("its end")];
+        assert!(reader.contains("TcbPostureRequirement::from_columns(&mode, &advisories)"));
+        assert!(!reader.contains("unwrap_or"), "a refused pair defaulted");
+    }
+
     /// Fable audit of 2026-11-01 (F-EMPTYLIST): the listing a database
     /// failure interrupts is `database_unavailable` (a 503 by
     /// `policy_error_to_response`), never an empty list, and a tenant's
@@ -1777,6 +1906,7 @@ mod tests {
             cert_ttl_secs: 14_400,
             gpu: None,
             k8s_allowlist: Vec::new(),
+            tcb_posture: occam_shared::tcb_posture_requirement::TcbPostureRequirement::None,
         }
     }
 
@@ -2305,6 +2435,7 @@ mod pg_integration {
             isvsvn: 0,
             tcb_status: TcbStatus::UpToDate,
             gpu_facts,
+            tcb_posture: None,
         };
         let devtools = GpuFact {
             index: 0,
@@ -2392,6 +2523,7 @@ mod pg_integration {
                     })
                     .collect::<Vec<_>>(),
             ),
+            tcb_posture: None,
         };
         let eight = store.evaluate(tenant_id, created.id, &result(8)).await.expect("evaluates");
         assert!(eight.pass, "eight verified B300 refused: {:?}", eight.fail_reason);
@@ -2541,6 +2673,7 @@ mod pg_integration {
             isvsvn: 0,
             tcb_status: TcbStatus::UpToDate,
             gpus,
+            tcb_posture: None,
         };
         let post = |uri: String, body: PolicyEvaluationRequest| {
             let app = app.clone();
@@ -2664,6 +2797,7 @@ mod pg_integration {
             isvsvn: 0,
             tcb_status: TcbStatus::SwHardeningNeeded,
             gpus: None,
+            tcb_posture: None,
         };
         let post = |uri: String, tenant_id: Uuid| {
             let app = app.clone();

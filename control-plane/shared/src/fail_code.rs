@@ -140,6 +140,12 @@ pub enum FailCode {
     SvnBelowMinimum,
     /// The TCB status is outside the policy's `tcb_policy`.
     TcbStatusNotAccepted,
+    /// The policy's TCB posture requirement is not met (TCB-POSTURE P8,
+    /// `tcb_posture_requirement::refusal`): under `current` a posture
+    /// `behind`, `unknown` or absent; under named advisories one of them not
+    /// listed `met`. The code says `behind` for all of them, the spec's name;
+    /// the sentence says which.
+    TcbPostureBehind,
     /// A GPU constraint of the policy is not met: a GPU required and none
     /// attested, a model, the Confidential Computing mode, a firmware, the
     /// driver floor or the isolation kind. The sentence names the GPU by its
@@ -176,7 +182,7 @@ pub enum FailCode {
 
 impl FailCode {
     /// Every code, in declaration order.
-    pub const ALL: [Self; 36] = [
+    pub const ALL: [Self; 37] = [
         Self::QuoteRejected,
         Self::PlatformTcbRejected,
         Self::VerifierError,
@@ -205,6 +211,7 @@ impl FailCode {
         Self::PolicyMinSvnInvalid,
         Self::SvnBelowMinimum,
         Self::TcbStatusNotAccepted,
+        Self::TcbPostureBehind,
         Self::GpuRequirementNotMet,
         Self::GpuCountBelowMinimum,
         Self::GpuDevtoolsModeRefused,
@@ -247,6 +254,7 @@ impl FailCode {
             Self::PolicyMinSvnInvalid => "policy_min_svn_invalid",
             Self::SvnBelowMinimum => "svn_below_minimum",
             Self::TcbStatusNotAccepted => "tcb_status_not_accepted",
+            Self::TcbPostureBehind => "tcb_posture_behind",
             Self::GpuRequirementNotMet => "gpu_requirement_not_met",
             Self::GpuCountBelowMinimum => "gpu_count_below_minimum",
             Self::GpuDevtoolsModeRefused => "gpu_devtools_mode_refused",
@@ -411,6 +419,9 @@ pub const RULES: &[Rule] = &[
     Rule { prefix: "Policy has a negative minimum ISV SVN", code: FailCode::PolicyMinSvnInvalid },
     Rule { prefix: "ISV SVN below minimum required", code: FailCode::SvnBelowMinimum },
     Rule { prefix: "TCB status not acceptable per policy", code: FailCode::TcbStatusNotAccepted },
+    // `tcb_posture_requirement::refusal` (TCB-POSTURE P8): the policy's
+    // posture requirement, judged by policy-engine after the TCB status.
+    Rule { prefix: crate::tcb_posture_requirement::REFUSAL_PREFIX, code: FailCode::TcbPostureBehind },
     // policy-engine's `gpu_policy::evaluate_gpu_policy`. Since lot
     // B300-07/08 a sentence about one GPU carries its index after the fixed
     // words (`: GPU 3`), and four constraints have codes of their own (the
@@ -561,6 +572,7 @@ mod tests {
                 | FailCode::PolicyMinSvnInvalid
                 | FailCode::SvnBelowMinimum
                 | FailCode::TcbStatusNotAccepted
+                | FailCode::TcbPostureBehind
                 | FailCode::GpuRequirementNotMet
                 | FailCode::GpuCountBelowMinimum
                 | FailCode::GpuDevtoolsModeRefused

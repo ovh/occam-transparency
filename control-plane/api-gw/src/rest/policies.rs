@@ -160,6 +160,12 @@ pub struct PolicyResponse {
     /// `null` on the list endpoint (as the whitelists, "not returned here"),
     /// the text on `GET /policies/{id}` when the policy has one (lot K8S-5b).
     pub k8s_allowlist: Option<String>,
+    /// What the policy requires of a result's TCB posture (TCB-POSTURE P8):
+    /// `none`, `current` or `advisories`.
+    pub tcb_posture_required: String,
+    /// The advisories each required `met`, sorted; `[]` unless
+    /// `tcb_posture_required` is `advisories`.
+    pub tcb_posture_advisories: Vec<String>,
 }
 
 /// Request body for creating a policy.
@@ -304,6 +310,20 @@ pub struct CreatePolicyRequest {
     /// (at most 1 MiB, a JSON object of its schema), a 400 otherwise.
     #[serde(default)]
     pub k8s_allowlist: Option<String>,
+    /// What the policy requires of a result's TCB posture (TCB-POSTURE P8, a
+    /// contract change): `none`, `current` (refuse a posture `behind` or
+    /// `unknown`, and a result without one) or `advisories` (refuse unless
+    /// each of `tcb_posture_advisories` is listed `met`). Absent on `POST`
+    /// means `none`; absent on `PUT` keeps the stored requirement. Read by
+    /// `occam_shared::tcb_posture_requirement::TcbPostureRequirement::from_columns`,
+    /// a 400 otherwise.
+    #[serde(default)]
+    pub tcb_posture_required: Option<String>,
+    /// The advisories `tcb_posture_required: "advisories"` names, 1 to 32
+    /// ids of letters, digits, `.`, `_` and `-`; empty or absent otherwise.
+    /// Refused without `tcb_posture_required`.
+    #[serde(default)]
+    pub tcb_posture_advisories: Option<Vec<String>>,
 }
 
 pub fn default_tcb_policy() -> String {
@@ -467,7 +487,7 @@ async fn list_policies(
          gpu_constrained, gpu_min_count, gpu_dev_mode_refused, \
          mrenclave_whitelist_enc, mrsigner_whitelist_enc, whitelist_format, \
          created_at, updated_at, retired_at, \
-         encode(sha256(k8s_allowlist), 'hex') AS k8s_allowlist_sha256 \
+         encode(sha256(k8s_allowlist), 'hex') AS k8s_allowlist_sha256, tcb_posture_required, tcb_posture_advisories \
          FROM policies \
          WHERE ($1::uuid IS NULL OR tenant_id = $1) \
          ORDER BY created_at DESC \
@@ -683,6 +703,9 @@ struct PolicyColumns {
     /// the bytes or `None`; on a `PUT` `None` keeps the stored value and
     /// `Some(empty)` clears it.
     k8s_allowlist: Option<Vec<u8>>,
+    /// The TCB posture requirement this write stores (TCB-POSTURE P8): on a
+    /// `POST` always `Some`; on a `PUT` `None` keeps the stored one.
+    tcb_posture: Option<occam_shared::tcb_posture_requirement::TcbPostureRequirement>,
 }
 
 /// Validate and encode everything a policy write stores.
@@ -724,6 +747,9 @@ async fn policy_columns(
     let gpu = body.checked_gpu(stored)?;
     let k8s_allowlist = if stored.is_some() { body.allowlist_on_update() } else { body.allowlist_on_create() }
         .map_err(|e| (StatusCode::BAD_REQUEST, OccamErrorCode::ValidationFailed, e))?;
+    let tcb_posture = body
+        .posture_on_write(stored.is_none())
+        .map_err(|e| (StatusCode::BAD_REQUEST, OccamErrorCode::ValidationFailed, e))?;
     let spec = body.to_spec(&tee_types, mrenclave.clone(), mrsigner.clone(), min_isvsvn, &gpu)?;
     occam_shared::policy_rules::validate_policy_spec(&spec).map_err(|e| {
         (
@@ -745,6 +771,7 @@ async fn policy_columns(
         gpu_allowed_models: gpu.stored_models,
         gpu: gpu.switches,
         k8s_allowlist,
+        tcb_posture,
     })
 }
 
@@ -844,6 +871,28 @@ impl CreatePolicyRequest {
             None => Ok(None),
             Some("") => Ok(Some(Vec::new())),
             Some(text) => checked_allowlist(text).map(Some),
+        }
+    }
+
+    /// The TCB posture requirement a write stores (TCB-POSTURE P8), through
+    /// `TcbPostureRequirement::from_columns`, the one reading: on a `POST`
+    /// (`create`) absent is `none`; on a `PUT` absent is `None`, which keeps
+    /// the stored requirement. `tcb_posture_advisories` without
+    /// `tcb_posture_required` is refused, so that a `PUT` never leaves a pair
+    /// it did not check.
+    pub(crate) fn posture_on_write(
+        &self,
+        create: bool,
+    ) -> Result<Option<occam_shared::tcb_posture_requirement::TcbPostureRequirement>, String> {
+        use occam_shared::tcb_posture_requirement::TcbPostureRequirement;
+        match (self.tcb_posture_required.as_deref(), self.tcb_posture_advisories.as_deref()) {
+            (None, None) => Ok(create.then_some(TcbPostureRequirement::None)),
+            (None, Some(_)) => {
+                Err("tcb_posture_advisories is accepted only with tcb_posture_required".to_owned())
+            }
+            (Some(mode), advisories) => {
+                TcbPostureRequirement::from_columns(mode, advisories.unwrap_or_default()).map(Some)
+            }
         }
     }
 
@@ -1289,6 +1338,7 @@ fn created_response(
     let require_measured_root = body.measured_root_on_create();
     let k8s_allowlist = columns.k8s_allowlist.as_deref().map(|b| String::from_utf8_lossy(b).into_owned());
     let k8s_allowlist_sha256 = columns.k8s_allowlist.as_deref().map(allowlist_sha256);
+    let posture = columns.tcb_posture.clone().unwrap_or_default();
 
     PolicyResponse {
         id,
@@ -1323,6 +1373,8 @@ fn created_response(
         retired_at: None,
         k8s_allowlist_sha256,
         k8s_allowlist,
+        tcb_posture_required: posture.mode().to_owned(),
+        tcb_posture_advisories: posture.advisories().to_vec(),
     }
 }
 
@@ -1352,7 +1404,7 @@ async fn get_policy(
          gpu_constrained, gpu_min_count, gpu_dev_mode_refused, \
          mrenclave_whitelist_enc, mrsigner_whitelist_enc, whitelist_format, \
          created_at, updated_at, retired_at, \
-         encode(sha256(k8s_allowlist), 'hex') AS k8s_allowlist_sha256, k8s_allowlist \
+         encode(sha256(k8s_allowlist), 'hex') AS k8s_allowlist_sha256, tcb_posture_required, tcb_posture_advisories, k8s_allowlist \
          FROM policies \
          WHERE id = $1 AND ($2::uuid IS NULL OR tenant_id = $2)",
     )
@@ -1672,7 +1724,7 @@ async fn retirement_state(
          gpu_constrained, gpu_min_count, gpu_dev_mode_refused, \
          mrenclave_whitelist_enc, mrsigner_whitelist_enc, whitelist_format, \
          created_at, updated_at, retired_at, \
-         encode(sha256(k8s_allowlist), 'hex') AS k8s_allowlist_sha256 \
+         encode(sha256(k8s_allowlist), 'hex') AS k8s_allowlist_sha256, tcb_posture_required, tcb_posture_advisories \
          FROM policies \
          WHERE id = $1 AND ($2::uuid IS NULL OR tenant_id = $2)",
     )
@@ -1815,10 +1867,11 @@ async fn insert_policy_row(db: &sqlx::PgPool, row: NewPolicyRow<'_>) -> Result<I
            gpu_co_attestation_req, gpu_spdm_required, gpu_allowed_firmwares, \
            gpu_isolation_modes, gpu_min_driver_version, whitelist_format, \
            require_split_secret, require_measured_root, \
-           gpu_constrained, gpu_min_count, gpu_dev_mode_refused, k8s_allowlist) \
+           gpu_constrained, gpu_min_count, gpu_dev_mode_refused, k8s_allowlist, \
+           tcb_posture_required, tcb_posture_advisories) \
          VALUES ($1, $2, $3, $4::TEXT[], $5, $6, $7, $8, $9, $10, $11::TEXT[], $12, $13, $14, \
                  $15, $16, $17, $18, $19::TEXT[], $20::TEXT[], $21, $22, $23, $24, \
-                 $25, $26, $27, $28) \
+                 $25, $26, $27, $28, $29, $30::TEXT[]) \
          RETURNING id",
     )
     .bind(row.id)
@@ -1855,6 +1908,10 @@ async fn insert_policy_row(db: &sqlx::PgPool, row: NewPolicyRow<'_>) -> Result<I
     .bind(row.columns.gpu.dev_mode_refused)
     // Lot K8S-5b, appended last for the same reason: NULL for none.
     .bind(&row.columns.k8s_allowlist)
+    // TCB-POSTURE P8, appended last for the same reason: `none` and `{}`
+    // unless the body names a requirement.
+    .bind(row.columns.tcb_posture.as_ref().map_or(occam_shared::tcb_posture_requirement::MODE_NONE, |p| p.mode()))
+    .bind(row.columns.tcb_posture.as_ref().map_or_else(Vec::new, |p| p.advisories().to_vec()))
     .fetch_one(db)
     .await
 }
@@ -1883,7 +1940,9 @@ async fn update_policy_row(
          require_measured_root = COALESCE($22, require_measured_root), \
          gpu_constrained = $23, gpu_min_count = $24, gpu_dev_mode_refused = $25, \
          k8s_allowlist = CASE WHEN $26::bytea IS NULL THEN k8s_allowlist \
-                              WHEN octet_length($26::bytea) = 0 THEN NULL ELSE $26::bytea END \
+                              WHEN octet_length($26::bytea) = 0 THEN NULL ELSE $26::bytea END, \
+         tcb_posture_required = COALESCE($27, tcb_posture_required), \
+         tcb_posture_advisories = COALESCE($28::TEXT[], tcb_posture_advisories) \
          WHERE id = $9 AND ($10::uuid IS NULL OR tenant_id = $10) AND retired_at IS NULL \
          RETURNING id, tenant_id, name, tee_types, tcb_policy, attestation_ttl_secs, \
          cert_ttl_secs, require_split_secret, require_measured_root, gpu_required, gpu_allowed_models, \
@@ -1893,7 +1952,7 @@ async fn update_policy_row(
          gpu_constrained, gpu_min_count, gpu_dev_mode_refused, \
          mrenclave_whitelist_enc, mrsigner_whitelist_enc, whitelist_format, \
          created_at, updated_at, retired_at, \
-         encode(sha256(k8s_allowlist), 'hex') AS k8s_allowlist_sha256",
+         encode(sha256(k8s_allowlist), 'hex') AS k8s_allowlist_sha256, tcb_posture_required, tcb_posture_advisories",
     )
     .bind(&body.name)
     .bind(&columns.tee_types)
@@ -1936,6 +1995,11 @@ async fn update_policy_row(
     // Lot K8S-5b: NULL keeps the stored allowlist (the field absent), empty
     // bytes clear it (`""`), resolved by the `CASE` above.
     .bind(&columns.k8s_allowlist)
+    // TCB-POSTURE P8: both NULL keep the stored requirement (the fields
+    // absent), both set replace it: `posture_on_write` checked the pair, and
+    // the schema's `policies_tcb_posture_check` holds it.
+    .bind(columns.tcb_posture.as_ref().map(occam_shared::tcb_posture_requirement::TcbPostureRequirement::mode))
+    .bind(columns.tcb_posture.as_ref().map(|p| p.advisories().to_vec()))
     .fetch_optional(db)
     .await
 }
@@ -2087,7 +2151,7 @@ async fn validate_policy(
          gpu_constrained, gpu_min_count, gpu_dev_mode_refused, \
          mrenclave_whitelist_enc, mrsigner_whitelist_enc, whitelist_format, \
          created_at, updated_at, retired_at, \
-         encode(sha256(k8s_allowlist), 'hex') AS k8s_allowlist_sha256 \
+         encode(sha256(k8s_allowlist), 'hex') AS k8s_allowlist_sha256, tcb_posture_required, tcb_posture_advisories \
          FROM policies \
          WHERE id = $1 AND ($2::uuid IS NULL OR tenant_id = $2)",
     )
@@ -2174,6 +2238,9 @@ struct PolicyRow {
     /// Lot K8S-5b: the allowlist's bytes, selected by `get_policy` alone.
     #[sqlx(default)]
     k8s_allowlist: Option<Vec<u8>>,
+    /// TCB-POSTURE P8: selected by every read, `NOT NULL DEFAULT`.
+    tcb_posture_required: String,
+    tcb_posture_advisories: Vec<String>,
 }
 
 /// Turn a row into the response body, without the whitelists.
@@ -2246,6 +2313,8 @@ fn to_response(row: PolicyRow) -> Result<PolicyResponse, (StatusCode, OccamError
         retired_at: row.retired_at,
         k8s_allowlist_sha256: row.k8s_allowlist_sha256,
         k8s_allowlist: None,
+        tcb_posture_required: row.tcb_posture_required,
+        tcb_posture_advisories: row.tcb_posture_advisories,
     })
 }
 
@@ -2258,6 +2327,13 @@ fn validate_row(row: &PolicyRow) -> Vec<String> {
     }
     if row.tee_types.is_empty() {
         errors.push("At least one TEE type must be specified".to_string());
+    }
+    // TCB-POSTURE P8: the stored requirement read by the one reading.
+    if let Err(e) = occam_shared::tcb_posture_requirement::TcbPostureRequirement::from_columns(
+        &row.tcb_posture_required,
+        &row.tcb_posture_advisories,
+    ) {
+        errors.push(e);
     }
     if row.attestation_ttl_secs <= 0 {
         errors.push("attestation_ttl_secs must be > 0".to_string());
@@ -2637,6 +2713,8 @@ mod tests {
             retired_at,
             k8s_allowlist_sha256: None,
             k8s_allowlist: None,
+            tcb_posture_required: "none".to_owned(),
+            tcb_posture_advisories: Vec::new(),
         }
     }
 
@@ -2654,7 +2732,53 @@ mod tests {
         );
         let live = serde_json::to_value(to_response(row(None)).unwrap()).unwrap();
         assert_eq!(live["active"], serde_json::json!(true));
+        // TCB-POSTURE P8: the requirement is named as stored, on every read.
+        assert_eq!(live["tcb_posture_required"], serde_json::json!("none"));
+        assert_eq!(live["tcb_posture_advisories"], serde_json::json!([]));
         assert!(live.get("retired_at").is_some_and(serde_json::Value::is_null));
+    }
+}
+
+/// TCB-POSTURE P8: the requirement a body writes, read by the one reading.
+#[cfg(test)]
+mod tcb_posture_p8_tests {
+    use super::*;
+    use occam_shared::tcb_posture_requirement::TcbPostureRequirement;
+
+    fn body(json: serde_json::Value) -> CreatePolicyRequest {
+        serde_json::from_value(json).expect("a body")
+    }
+
+    /// Absent on `POST` is `none`, absent on `PUT` keeps (`None`); a mode
+    /// with or without its advisories is read by `from_columns`; advisories
+    /// without a mode, and every pair `from_columns` refuses, are a 400's
+    /// reason.
+    #[test]
+    fn tcb_posture_p8_a_body_writes_what_the_one_reading_admits() {
+        let silent = body(serde_json::json!({"name": "p"}));
+        assert_eq!(silent.posture_on_write(true), Ok(Some(TcbPostureRequirement::None)));
+        assert_eq!(silent.posture_on_write(false), Ok(None), "a PUT without the fields keeps the stored one");
+        let current = body(serde_json::json!({"name": "p", "tcb_posture_required": "current"}));
+        assert_eq!(current.posture_on_write(false), Ok(Some(TcbPostureRequirement::Current)));
+        let none = body(serde_json::json!({"name": "p", "tcb_posture_required": "none", "tcb_posture_advisories": []}));
+        assert_eq!(none.posture_on_write(false), Ok(Some(TcbPostureRequirement::None)), "a PUT clearing it");
+        let named = body(serde_json::json!({
+            "name": "p", "tcb_posture_required": "advisories", "tcb_posture_advisories": ["B-2", "A-1"],
+        }));
+        assert_eq!(
+            named.posture_on_write(true),
+            Ok(Some(TcbPostureRequirement::Advisories(vec!["A-1".to_owned(), "B-2".to_owned()])))
+        );
+        for bad in [
+            serde_json::json!({"name": "p", "tcb_posture_advisories": ["A-1"]}),
+            serde_json::json!({"name": "p", "tcb_posture_advisories": []}),
+            serde_json::json!({"name": "p", "tcb_posture_required": "advisories"}),
+            serde_json::json!({"name": "p", "tcb_posture_required": "current", "tcb_posture_advisories": ["A-1"]}),
+            serde_json::json!({"name": "p", "tcb_posture_required": "Current"}),
+            serde_json::json!({"name": "p", "tcb_posture_required": "advisories", "tcb_posture_advisories": ["A 1"]}),
+        ] {
+            assert!(body(bad.clone()).posture_on_write(true).is_err(), "{bad} admitted");
+        }
     }
 }
 
@@ -3014,7 +3138,89 @@ mod pg_integration {
             gpu: gpu.switches,
             k8s_allowlist: if stored.is_some() { body.allowlist_on_update() } else { body.allowlist_on_create() }
                 .expect("the allowlist checks"),
+            tcb_posture: body.posture_on_write(stored.is_none()).expect("the posture requirement checks"),
         }
+    }
+
+    /// TCB-POSTURE P8: a `POST` stores the requirement given (`none` when
+    /// absent), a `PUT` without the two fields keeps it, one naming them
+    /// replaces both, and every read selects both; the schema's CHECK
+    /// refuses an inconsistent pair a writer of the database sends.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database: set OCCAM_TEST_DATABASE_URL"]
+    async fn pg_integration_tcb_posture_p8_the_requirement_is_stored_kept_and_replaced() {
+        let (pool, schema) = fixture().await;
+        let tenant = a_tenant(&pool).await;
+        let read = |pool: sqlx::PgPool, id: Uuid| async move {
+            sqlx::query_as::<_, (String, Vec<String>)>(
+                "SELECT tcb_posture_required, tcb_posture_advisories FROM policies WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .expect("the columns read")
+        };
+        let plain = Uuid::new_v4();
+        let silent: CreatePolicyRequest =
+            serde_json::from_value(serde_json::json!({"name": "plain", "tee_types": ["SEV_SNP"]})).expect("a body");
+        insert_policy_row(&pool, NewPolicyRow {
+            id: plain,
+            tenant_id: tenant,
+            body: &silent,
+            columns: &columns(&silent, None),
+            created_by: "test",
+            now: Utc::now(),
+        })
+        .await
+        .expect("the INSERT runs");
+        assert_eq!(read(pool.clone(), plain).await, ("none".to_owned(), Vec::new()), "absent is none");
+
+        let id = Uuid::new_v4();
+        let post: CreatePolicyRequest = serde_json::from_value(serde_json::json!({
+            "name": "prod", "tee_types": ["SEV_SNP"], "tcb_posture_required": "advisories",
+            "tcb_posture_advisories": ["INTEL-SA-01036", "AMD-SB-3059"],
+        }))
+        .expect("a body");
+        insert_policy_row(&pool, NewPolicyRow {
+            id,
+            tenant_id: tenant,
+            body: &post,
+            columns: &columns(&post, None),
+            created_by: "test",
+            now: Utc::now(),
+        })
+        .await
+        .expect("the INSERT runs");
+        let named = ("advisories".to_owned(), vec!["AMD-SB-3059".to_owned(), "INTEL-SA-01036".to_owned()]);
+        assert_eq!(read(pool.clone(), id).await, named, "stored sorted");
+
+        let switches = GpuSwitches::defaults();
+        let silent_put: CreatePolicyRequest =
+            serde_json::from_value(serde_json::json!({"name": "prod", "tee_types": ["SEV_SNP"]})).expect("a body");
+        let row = update_policy_row(&pool, id, Some(tenant), &silent_put, &columns(&silent_put, Some(switches)), Utc::now())
+            .await
+            .expect("the UPDATE runs")
+            .expect("the row");
+        assert_eq!((row.tcb_posture_required.clone(), row.tcb_posture_advisories.clone()), named, "a PUT without them kept them");
+
+        let current: CreatePolicyRequest = serde_json::from_value(serde_json::json!({
+            "name": "prod", "tee_types": ["SEV_SNP"], "tcb_posture_required": "current",
+        }))
+        .expect("a body");
+        update_policy_row(&pool, id, Some(tenant), &current, &columns(&current, Some(switches)), Utc::now())
+            .await
+            .expect("the UPDATE runs")
+            .expect("the row");
+        assert_eq!(read(pool.clone(), id).await, ("current".to_owned(), Vec::new()), "both replaced");
+
+        let refused = sqlx::query("UPDATE policies SET tcb_posture_advisories = ARRAY['X'] WHERE id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .expect_err("the CHECK admitted advisories under current");
+        assert!(refused.to_string().contains("policies_tcb_posture_check"), "{refused}");
+
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE"))).execute(&pool).await.expect("drops the schema");
     }
 
     async fn stored(pool: &sqlx::PgPool, id: Uuid) -> GpuColumns {

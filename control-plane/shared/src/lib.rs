@@ -137,6 +137,10 @@ pub mod nras_refusal;
 // at build, a level's posture against it, the platform id, and the one
 // parser of OCCAM_SNP_MIN_TCB. Warn only: refuses nothing.
 pub mod tcb_baseline;
+// A policy's TCB posture requirement (TCB-POSTURE P8, the spec's section
+// 4.2): the one reading of its two columns and the one refusal, signed as
+// the trailer `0xFE 0x07` of `policy_set`.
+pub mod tcb_posture_requirement;
 pub mod whitelist_integrity;
 pub mod whitelist_gate_two;
 pub mod whitelist_key_chain;

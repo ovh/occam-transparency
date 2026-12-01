@@ -434,6 +434,7 @@ mod floor_tests {
             cert_ttl_secs: 14400,
             gpu: None,
             k8s_allowlist: Vec::new(),
+            tcb_posture: occam_shared::tcb_posture_requirement::TcbPostureRequirement::None,
         }
     }
 

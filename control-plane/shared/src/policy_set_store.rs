@@ -236,7 +236,8 @@ macro_rules! select_signable {
                 gpu_cc_mode_required, gpu_co_attestation_req, gpu_spdm_required, \
                 gpu_allowed_firmwares, gpu_isolation_modes, gpu_min_driver_version, \
                 gpu_constrained, gpu_min_count, gpu_dev_mode_refused, \
-                (retired_at IS NOT NULL) AS retired, k8s_allowlist \
+                (retired_at IS NOT NULL) AS retired, \
+                tcb_posture_required, tcb_posture_advisories, k8s_allowlist \
            FROM policies WHERE tenant_id = $1"
     };
 }
@@ -432,6 +433,15 @@ async fn signable_of_row<K: KmsClient + ?Sized>(
     let columns = crate::policy_rules::GpuColumns::from_row(row)
         .map_err(|e| LoadError::Storage(format!("policy {name:?}: its GPU columns: {e}")))?;
     let gpu = signable_gpu_of(&columns).map_err(|e| LoadError::Storage(format!("policy {name:?}: {e}")))?;
+    // Read as stored through the one reading of the two columns (TCB-POSTURE
+    // P8), never defaulted: a requirement the operator cleared, changed or
+    // wrote alone encodes as stored and the signature refuses it; a pair the
+    // reading refuses fails the load, never a rule dropped.
+    let tcb_posture = crate::tcb_posture_requirement::TcbPostureRequirement::from_columns(
+        &row.get::<String, _>("tcb_posture_required"),
+        &row.get::<Vec<String>, _>("tcb_posture_advisories"),
+    )
+    .map_err(|e| LoadError::Storage(format!("policy {name:?}: its TCB posture requirement: {e}")))?;
 
     Ok((
         id,
@@ -458,6 +468,7 @@ async fn signable_of_row<K: KmsClient + ?Sized>(
             // an allowlist the operator changed, cleared or wrote alone
             // encodes as stored, and the signature refuses it. NULL is none.
             k8s_allowlist: row.get::<Option<Vec<u8>>, _>("k8s_allowlist").unwrap_or_default(),
+            tcb_posture,
         },
     ))
 }
@@ -916,6 +927,31 @@ mod k8s_allowlist_tests {
             "signable_of_row does not read the column k8s_allowlist as stored"
         );
     }
+
+    /// TCB-POSTURE P8: the one loader selects both posture columns and reads
+    /// them through `TcbPostureRequirement::from_columns` into the policy it
+    /// signs, its refusal failing the load.
+    #[test]
+    fn tcb_posture_p8_select_signable_reads_the_posture_requirement() {
+        let src = include_str!("policy_set_store.rs").replace("\r\n", "\n");
+        let src = src.as_str();
+        let start = src.find("macro_rules! select_signable").expect("the macro");
+        let select = &src[start..start + src[start..].find("};").expect("its end")];
+        assert!(
+            select.contains(" tcb_posture_required, tcb_posture_advisories, k8s_allowlist "),
+            "select_signable! does not select the posture columns"
+        );
+        let start = src.find("async fn signable_of_row").expect("the reader");
+        let reader = &src[start..start + src[start..].find("\n}\n").expect("its end")];
+        for line in [
+            r#"&row.get::<String, _>("tcb_posture_required"),"#,
+            r#"&row.get::<Vec<String>, _>("tcb_posture_advisories"),"#,
+            ".map_err(|e| LoadError::Storage(",
+            "            tcb_posture,\n",
+        ] {
+            assert!(reader.contains(line), "signable_of_row lacks {line:?}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1200,6 +1236,7 @@ mod claim_in_force_tests {
             cert_ttl_secs: 14400,
             gpu: None,
             k8s_allowlist: Vec::new(),
+            tcb_posture: crate::tcb_posture_requirement::TcbPostureRequirement::None,
         }
     }
 
@@ -2256,6 +2293,65 @@ mod pg_integration {
             .expect("the writer clears it");
         let refused = load_verified(&pool, &kms, tenant, REGION).await.expect_err("a cleared allowlist verified");
         assert!(matches!(refused, LoadError::Invalid(PolicySetError::SignatureMismatch)), "{refused}");
+
+        teardown(pool, &schema).await;
+    }
+
+    /// TCB-POSTURE P8: a row's posture requirement loads as stored (the
+    /// default `none` for a row that names none), the set signed over it
+    /// verifies, the requirement cleared by a writer of the database after
+    /// the signature makes the load fail, and a pair the one reading refuses
+    /// fails the load.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL: set OCCAM_TEST_DATABASE_URL, see the module docs"]
+    async fn pg_integration_tcb_posture_p8_a_posture_requirement_loads_as_stored() {
+        use crate::tcb_posture_requirement::TcbPostureRequirement;
+        let Some(url) = url() else { return };
+        let (pool, schema) = fixture(&url).await;
+        let kms = EncryptingMockKmsClient::new();
+        let key = signing_key();
+        let tenant = a_signing_tenant(&pool, &key).await;
+        let with = a_policy(&pool, &kms, tenant, "prod", 0x73).await;
+        a_policy(&pool, &kms, tenant, "canary", 0x74).await;
+        sqlx::query(
+            "UPDATE policies SET tcb_posture_required = 'advisories', \
+             tcb_posture_advisories = ARRAY['INTEL-SA-01036','AMD-SB-3059'] WHERE id = $1",
+        )
+        .bind(with)
+        .execute(&pool)
+        .await
+        .expect("the columns are stored");
+        let mut set = signable(&pool, &kms, tenant).await.expect("the set loads");
+        set.sort_by(|a, b| a.name.cmp(&b.name));
+        assert_eq!(set[0].tcb_posture, TcbPostureRequirement::None, "a row naming none is none");
+        assert_eq!(
+            set[1].tcb_posture,
+            TcbPostureRequirement::Advisories(vec!["AMD-SB-3059".to_owned(), "INTEL-SA-01036".to_owned()])
+        );
+        assert_eq!(submit(&pool, &kms, &key, tenant, 1).await.expect("submitted"), PutInForce::InForce);
+        assert!(load_verified(&pool, &kms, tenant, REGION).await.is_ok(), "the signed requirement verifies");
+
+        sqlx::query("UPDATE policies SET tcb_posture_required = 'none', tcb_posture_advisories = '{}' WHERE id = $1")
+            .bind(with)
+            .execute(&pool)
+            .await
+            .expect("the writer clears it");
+        let refused = load_verified(&pool, &kms, tenant, REGION).await.expect_err("a cleared requirement verified");
+        assert!(matches!(refused, LoadError::Invalid(PolicySetError::SignatureMismatch)), "{refused}");
+
+        // The schema's CHECK refuses an inconsistent pair; a superuser
+        // dropping it is refused by the one reading at load.
+        sqlx::query("ALTER TABLE policies DROP CONSTRAINT IF EXISTS policies_tcb_posture_check")
+            .execute(&pool)
+            .await
+            .expect("the CHECK dropped by the superuser");
+        sqlx::query("UPDATE policies SET tcb_posture_required = 'current', tcb_posture_advisories = ARRAY['X'] WHERE id = $1")
+            .bind(with)
+            .execute(&pool)
+            .await
+            .expect("an inconsistent pair written");
+        let refused = signable(&pool, &kms, tenant).await.expect_err("an inconsistent pair loaded");
+        assert!(refused.contains("TCB posture requirement"), "{refused}");
 
         teardown(pool, &schema).await;
     }

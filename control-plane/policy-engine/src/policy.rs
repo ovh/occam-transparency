@@ -92,6 +92,10 @@ pub struct VerificationResult {
     /// (`gpu_policy::facts_of`), empty for a CPU type and for a composite's
     /// CPU-only result.
     pub gpu_facts: Vec<gpu_policy::GpuFact>,
+    /// The result's TCB posture (TCB-POSTURE P8), the verifier's as api-gw
+    /// read it into the result, `None` when it carries none: what a policy's
+    /// posture requirement judges (`tcb_posture_requirement::refusal`).
+    pub tcb_posture: Option<occam_shared::tcb_baseline::TcbPosture>,
 }
 
 // =============================================================================
@@ -644,6 +648,7 @@ mod tests {
             isvsvn: 5,
             tcb_status: TcbStatus::UpToDate,
             gpu_facts: vec![],
+            tcb_posture: None,
         }
     }
 

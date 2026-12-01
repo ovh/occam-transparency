@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 use crate::measurement::Measurement;
 use crate::policy_set::{SignableGpu, SignablePolicy};
+use crate::tcb_posture_requirement::TcbPostureRequirement;
 
 /// The agent route that serves it, behind the agent's mTLS.
 pub const AGENT_PATH: &str = "/v1/policy-set";
@@ -81,6 +82,21 @@ pub struct PolicyWire {
     /// The signed allowlist's bytes, base64url without padding; `null` when
     /// the policy has none (never an empty string).
     pub k8s_allowlist: Option<String>,
+    /// The TCB posture requirement (TCB-POSTURE P8), absent when it is
+    /// `none`, so a set without one keeps its bytes on the wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcb_posture: Option<TcbPostureWire>,
+}
+
+/// The TCB posture requirement of a [`PolicyWire`]: the two stored columns,
+/// read back by `TcbPostureRequirement::from_columns`, the one reading.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TcbPostureWire {
+    /// `current` or `advisories` (`none` is the key absent).
+    pub mode: String,
+    /// The advisories named, empty unless `advisories`.
+    pub advisories: Vec<String>,
 }
 
 /// The GPU part of a [`PolicyWire`]: [`SignableGpu`]'s fields.
@@ -136,6 +152,9 @@ pub enum WireError {
     Measurement(String),
     /// An allowlist carried as an empty string: absent is `null`.
     EmptyAllowlist(String),
+    /// A TCB posture requirement that is not one (the policy's name, the
+    /// reason), or `none` carried where none is the key absent.
+    TcbPosture(String, String),
 }
 
 impl std::fmt::Display for WireError {
@@ -147,6 +166,10 @@ impl std::fmt::Display for WireError {
             Self::EmptyAllowlist(name) => write!(
                 f,
                 "the signed policy set carries policy {name:?}'s allowlist as an empty string, where none is null"
+            ),
+            Self::TcbPosture(name, reason) => write!(
+                f,
+                "the signed policy set carries policy {name:?}'s TCB posture requirement, which is not one: {reason}"
             ),
         }
     }
@@ -193,6 +216,10 @@ impl SignedSetWire {
                         constrained_only: g.constrained_only,
                     }),
                     k8s_allowlist: (!p.k8s_allowlist.is_empty()).then(|| base64url_encode(&p.k8s_allowlist)),
+                    tcb_posture: (!p.tcb_posture.is_none()).then(|| TcbPostureWire {
+                        mode: p.tcb_posture.mode().to_owned(),
+                        advisories: p.tcb_posture.advisories().to_vec(),
+                    }),
                 })
                 .collect(),
         }
@@ -221,6 +248,14 @@ impl SignedSetWire {
                 Some("") => return Err(WireError::EmptyAllowlist(p.name)),
                 Some(text) => b64(text, &format!("policy {:?}'s k8s_allowlist", p.name))?,
             };
+            let tcb_posture = match &p.tcb_posture {
+                None => TcbPostureRequirement::None,
+                Some(w) if w.mode == crate::tcb_posture_requirement::MODE_NONE => {
+                    return Err(WireError::TcbPosture(p.name, "\"none\" is carried as the key absent".to_owned()));
+                }
+                Some(w) => TcbPostureRequirement::from_columns(&w.mode, &w.advisories)
+                    .map_err(|reason| WireError::TcbPosture(p.name.clone(), reason))?,
+            };
             policies.push(SignablePolicy {
                 mrenclave: digests(&p.mrenclave, format!("policy {:?}'s mrenclave", p.name))?,
                 mrsigner: digests(&p.mrsigner, format!("policy {:?}'s mrsigner", p.name))?,
@@ -246,6 +281,7 @@ impl SignedSetWire {
                     constrained_only: g.constrained_only,
                 }),
                 k8s_allowlist,
+                tcb_posture,
             });
         }
         Ok(WireParts {
@@ -299,7 +335,48 @@ mod tests {
             ..SignableGpu::default()
         });
         hgx.k8s_allowlist = br#"{"schema":"occam-k8s-allowlist/v1"}"#.to_vec();
-        vec![policy("prod", 0xAB), policy("canary", 0xCD), hgx]
+        hgx.tcb_posture = TcbPostureRequirement::Advisories(vec!["AMD-SB-3059".to_owned()]);
+        let mut canary = policy("canary", 0xCD);
+        canary.tcb_posture = TcbPostureRequirement::Current;
+        vec![policy("prod", 0xAB), canary, hgx]
+    }
+
+    /// TCB-POSTURE P8: a requirement travels as `{mode, advisories}`, absent
+    /// for `none` (so a set without one keeps its bytes on the wire), and a
+    /// carried pair the one reading refuses, or `none` carried, is refused
+    /// naming the policy.
+    #[test]
+    fn tcb_posture_p8_the_requirement_travels_and_is_read_by_the_one_reading() {
+        let wire = SignedSetWire::of(TENANT, 1, &[4; 65], &[1; 64], &set());
+        let value = serde_json::to_value(&wire).expect("serialises");
+        assert!(value["policies"][0].get("tcb_posture").is_none(), "none is the key absent");
+        assert_eq!(value["policies"][1]["tcb_posture"], serde_json::json!({"mode": "current", "advisories": []}));
+        assert_eq!(
+            value["policies"][2]["tcb_posture"],
+            serde_json::json!({"mode": "advisories", "advisories": ["AMD-SB-3059"]})
+        );
+        let with = |change: &dyn Fn(&mut serde_json::Value)| {
+            let mut v = value.clone();
+            change(&mut v);
+            serde_json::from_value::<SignedSetWire>(v).expect("reads").into_parts()
+        };
+        for (change, words) in [
+            (&(|v: &mut serde_json::Value| v["policies"][1]["tcb_posture"]["mode"] = serde_json::json!("none"))
+                as &dyn Fn(&mut serde_json::Value), "carried as the key absent"),
+            (&|v: &mut serde_json::Value| v["policies"][1]["tcb_posture"]["advisories"] = serde_json::json!(["X"]), "must be empty"),
+            (&|v: &mut serde_json::Value| v["policies"][2]["tcb_posture"]["advisories"] = serde_json::json!([]), "at least one"),
+            (&|v: &mut serde_json::Value| v["policies"][2]["tcb_posture"]["mode"] = serde_json::json!("all"), "is not one of"),
+        ] {
+            let err = with(change).expect_err("refused");
+            assert!(matches!(&err, WireError::TcbPosture(..)), "{err}");
+            assert!(err.to_string().contains(words), "{err}");
+        }
+        let unknown = {
+            let mut v = value.clone();
+            v["policies"][1]["tcb_posture"]["extra"] = serde_json::json!(1);
+            serde_json::from_value::<SignedSetWire>(v)
+        };
+        assert!(unknown.expect_err("an unknown key").to_string().contains("unknown field"));
     }
 
     /// K8S-5b: what api-gw writes is what the agent reads back, every field of

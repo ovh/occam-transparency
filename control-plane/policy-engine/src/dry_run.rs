@@ -117,6 +117,10 @@ pub struct DryRunRequest {
     pub tcb_status: TcbStatus,
     /// Simulated GPU reports (optional).
     pub gpu_simulation: Option<GpuSimulation>,
+    /// A simulated TCB posture (TCB-POSTURE P8), judged by a policy that
+    /// requires one; absent is a result that carries none.
+    #[serde(default)]
+    pub tcb_posture: Option<occam_shared::tcb_baseline::TcbPosture>,
 }
 
 /// Simulated GPU facts for dry-run: `gpu_count` identical GPUs, indices `0`
@@ -202,6 +206,7 @@ pub async fn execute_dry_run<S: PolicyEvaluator>(
         isvsvn: request.isvsvn,
         tcb_status: request.tcb_status,
         gpu_facts,
+        tcb_posture: request.tcb_posture.clone(),
     };
 
     // Run the full evaluation.
@@ -465,6 +470,7 @@ mod tests {
             isvsvn: 5,
             tcb_status: TcbStatus::UpToDate,
             gpu_simulation: None,
+            tcb_posture: None,
         }
     }
 
@@ -701,6 +707,7 @@ mod tests {
             isvsvn: 5,
             tcb_status: TcbStatus::UpToDate,
             gpu_facts: vec![],
+            tcb_posture: None,
         };
         let detail = crate::policy::PolicyDetail {
             id: Uuid::new_v4(),

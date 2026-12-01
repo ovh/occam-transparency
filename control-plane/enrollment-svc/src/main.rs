@@ -1574,7 +1574,8 @@ mod tests {
             "test-region".to_owned(),
             audit.clone(),
             crate::testutil::test_nonce_secret(),
-        );
+        )
+        .with_cutover_clock(crate::testutil::before_the_cutover_unix);
 
         let state = Arc::new(AppState {
             enrollment: enrollment_svc,
@@ -1614,7 +1615,8 @@ mod tests {
             "test-region".to_owned(),
             AuditClient::accept_all(),
             crate::testutil::test_nonce_secret(),
-        );
+        )
+        .with_cutover_clock(crate::testutil::before_the_cutover_unix);
 
         let state = Arc::new(AppState {
             enrollment: enrollment_svc,
@@ -2382,7 +2384,8 @@ mod tests {
             "test-region".to_owned(),
             audit.clone(),
             crate::testutil::test_nonce_secret(),
-        );
+        )
+        .with_cutover_clock(crate::testutil::before_the_cutover_unix);
         let state = Arc::new(AppState {
             enrollment: enrollment_svc,
             mrenclave_registry: Arc::new(InMemoryMrenclaveRegistry::new()),

@@ -1856,6 +1856,20 @@ where
     /// (2026-10-05): `occam_shared::enrolment_credential::cutover_unix()` in
     /// production, the code's date unless a test or `main` says otherwise.
     enrolment_cutover_unix: i64,
+    /// The clock the cutover is judged against, in Unix seconds
+    /// (DATEFIX, 2026-12-01): the wall clock in production, always; a test
+    /// sets a fixed date with `with_cutover_clock`, so that "before the
+    /// cutover" and "after it" are held by dates and never by the day the
+    /// suite runs. Only the two cutover decisions read it: a credential's
+    /// expiry and a bootstrap token are judged against the wall clock, and
+    /// their tests hold their dates relative to it.
+    cutover_clock: fn() -> i64,
+}
+
+/// The wall clock, Unix seconds: the production [`EnrollmentService`]'s
+/// `cutover_clock`.
+fn wall_clock_unix() -> i64 {
+    Utc::now().timestamp()
 }
 
 impl<K, V, M, S, T, P> EnrollmentService<K, V, M, S, T, P>
@@ -1901,7 +1915,17 @@ where
             audit_client,
             enrolment_nonce_secret,
             enrolment_cutover_unix: enrolment_credential::DEFAULT_CUTOVER_UNIX,
+            cutover_clock: wall_clock_unix,
         }
+    }
+
+    /// The same service, its cutover judged at the time `clock` gives
+    /// (DATEFIX, 2026-12-01). Tests only: production reads the wall clock.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn with_cutover_clock(mut self, clock: fn() -> i64) -> Self {
+        self.cutover_clock = clock;
+        self
     }
 
     /// The same service, with its credential cutover at `cutover_unix`
@@ -2472,7 +2496,7 @@ where
         request_id: Uuid,
     ) -> Result<(), EnrollmentError> {
         let setting = self.tenant_store.enrolment_credential_required(tenant_id).await?;
-        if !enrolment_credential::required(setting, Utc::now().timestamp(), self.enrolment_cutover_unix) {
+        if !enrolment_credential::required(setting, (self.cutover_clock)(), self.enrolment_cutover_unix) {
             return Ok(());
         }
         Err(self
@@ -2851,7 +2875,7 @@ where
         // asked (M-4, 2026-10-28), then the nonce spent and the quote.
         let checked = self.checked_request(req, request_id)?;
         let cutover_passed =
-            enrolment_credential::cutover_passed(Utc::now().timestamp(), self.enrolment_cutover_unix);
+            enrolment_credential::cutover_passed((self.cutover_clock)(), self.enrolment_cutover_unix);
         let header_tenant = if cutover_passed { None } else { explicit_tenant_id };
         self.refuse_before_the_verifier(req, header_tenant, &checked.binding, request_id)
             .await?;
@@ -3677,9 +3701,37 @@ mod tests {
         }
     }
 
-    /// Helper: builds a fully-wired enrollment service with mock components.
+    /// Helper: builds a fully-wired enrollment service with mock components,
+    /// its cutover judged on 2026-11-01 (DATEFIX): every test written for
+    /// the transition is held before the cutover by a date, never by the day
+    /// the suite runs.
     #[allow(clippy::type_complexity)]
     fn make_service() -> (
+        EnrollmentService<
+            MockKmsClient,
+            MockQuoteVerifier,
+            InMemoryMrenclaveRegistry,
+            InMemoryEnclaveStore,
+            InMemoryTenantStore,
+            InMemoryDefaultPolicyCreator,
+        >,
+        Arc<InMemoryMrenclaveRegistry>,
+        Arc<InMemoryEnclaveStore>,
+        Arc<InMemoryTenantStore>,
+    ) {
+        let (svc, registry, store, tenant_store) = make_wall_clock_service();
+        (
+            svc.with_cutover_clock(crate::testutil::before_the_cutover_unix),
+            registry,
+            store,
+            tenant_store,
+        )
+    }
+
+    /// The production service exactly as `new` builds it: its cutover judged
+    /// on the wall clock.
+    #[allow(clippy::type_complexity)]
+    fn make_wall_clock_service() -> (
         EnrollmentService<
             MockKmsClient,
             MockQuoteVerifier,
@@ -4544,7 +4596,8 @@ mod tests {
             "GRA".to_owned(),
             AuditClient::accept_all(),
             test_nonce_secret(),
-        );
+        )
+        .with_cutover_clock(crate::testutil::before_the_cutover_unix);
 
         let tenant_id = create_tenant(&tenant_store).await;
         let (req, mrenclave) = make_request();
@@ -4589,7 +4642,8 @@ mod tests {
             "GRA".to_owned(),
             AuditClient::accept_all(),
             test_nonce_secret(),
-        );
+        )
+        .with_cutover_clock(crate::testutil::before_the_cutover_unix);
         let tenant_id = create_tenant(&tenant_store).await;
         let (mut req, mrenclave) = make_request();
         registry.add(tenant_id, mrenclave).await.unwrap();
@@ -6065,6 +6119,94 @@ mod tests {
         assert!(store.certificates().await.is_empty(), "the header admitted after the cutover");
     }
 
+    /// The service `new` builds judges the cutover on the wall clock
+    /// (DATEFIX): the test seam `with_cutover_clock` changes nothing in
+    /// production.
+    #[test]
+    fn the_production_service_judges_the_cutover_on_the_wall_clock() {
+        let (svc, _, _, _) = make_wall_clock_service();
+        let read = (svc.cutover_clock)();
+        let now = Utc::now().timestamp();
+        assert!((now - read).abs() <= 5, "the cutover clock read {read}, the wall clock {now}");
+    }
+
+    /// The production cutover's date, held both ways by fixed clocks and
+    /// never by the day the suite runs (DATEFIX, 2026-12-01): the second
+    /// before 2026-12-01T00:00:00Z a header still admits into a tenant that
+    /// requires nothing, as the transition admits.
+    #[tokio::test]
+    async fn the_second_before_the_cutover_a_header_still_admits() {
+        let _guard = EnvGuard::unset(&[ENV_ALLOW_AUTO_PROVISION]);
+        let (svc, registry, store, tenant_store) = make_service();
+        let svc = svc.with_cutover_clock(|| enrolment_credential::DEFAULT_CUTOVER_UNIX - 1);
+        let tenant_id = create_tenant(&tenant_store).await;
+        let (req, mrenclave) = make_request();
+        registry.add(tenant_id, mrenclave).await.unwrap();
+
+        svc.enroll(Some(tenant_id), &fresh(&req))
+            .await
+            .expect("the header admits the second before the cutover");
+        assert_eq!(store.certificates().await.len(), 1);
+    }
+
+    /// From 2026-12-01T00:00:00Z, the code's cutover, the header is not
+    /// read (DATEFIX): an agent without a credential, its tenant named by
+    /// `X-Tenant-Id` alone, is refused before the quote is verified as an
+    /// enrolment into no tenant, auto-provisioning off - the 400 the
+    /// service answers it (`OCCAM_ERR_001`), nothing signed.
+    #[tokio::test]
+    async fn from_the_cutover_date_a_header_admits_into_no_tenant() {
+        let _guard = EnvGuard::unset(&[ENV_ALLOW_AUTO_PROVISION]);
+        let (svc, registry, store, tenant_store) = make_service();
+        let svc = svc.with_cutover_clock(crate::testutil::at_the_cutover_unix);
+        let tenant_id = create_tenant(&tenant_store).await;
+        let (req, mrenclave) = make_request();
+        registry.add(tenant_id, mrenclave).await.unwrap();
+
+        let err = svc.enroll(Some(tenant_id), &fresh(&req)).await.unwrap_err();
+        assert!(
+            matches!(&err, EnrollmentError::SelfAttestationFailed { reason } if reason == "auto-provisioning disabled"),
+            "got {err:?}"
+        );
+        assert_eq!(response_code(&err), OccamErrorCode::MalformedQuote);
+        assert!(store.certificates().await.is_empty(), "the header admitted on the cutover date");
+    }
+
+    /// From the cutover every tenant requires a credential, its own setting
+    /// off included (DATEFIX): the one path that still reaches a tenant
+    /// without one - a bootstrap token resolving to a known node's tenant -
+    /// is admitted the day before and refused `credential_required`
+    /// (`OCCAM_ERR_018`) from 2026-12-01.
+    #[tokio::test]
+    async fn from_the_cutover_date_a_tenant_that_requires_nothing_requires_a_credential() {
+        let key = [0xAB_u8; 32];
+        let _guard = EnvGuard::set(&[
+            (ENV_ALLOW_AUTO_PROVISION, "true"),
+            (ENV_BOOTSTRAP_HMAC_KEY, &hex::encode(key)),
+        ]);
+        let (svc, registry, store, tenant_store) = make_service();
+        let tenant_id = create_tenant(&tenant_store).await;
+        assert!(!tenant_store.enrolment_credential_required(tenant_id).await.unwrap());
+        let (req, mrenclave) = make_request();
+        registry.add(tenant_id, mrenclave).await.unwrap();
+        svc.enroll(Some(tenant_id), &fresh(&req)).await.expect("the legacy enrolment of the node");
+
+        let mut before = fresh(&req);
+        before.bootstrap_token = Some(make_bootstrap_token(&key));
+        svc.enroll(None, &before)
+            .await
+            .expect("before the cutover a tenant that requires nothing admits without a credential");
+        assert_eq!(store.certificates().await.len(), 2);
+
+        let svc = svc.with_cutover_clock(crate::testutil::at_the_cutover_unix);
+        let mut after = fresh(&req);
+        after.bootstrap_token = Some(make_bootstrap_token(&key));
+        let err = svc.enroll(None, &after).await.unwrap_err();
+        assert_eq!(cause_of(&err), "credential_required");
+        assert_eq!(response_code(&err), OccamErrorCode::EnrolmentCredentialRefused);
+        assert_eq!(store.certificates().await.len(), 2, "a certificate was signed on the cutover date");
+    }
+
     /// An enrolment whose audit entry cannot be stored spends no slot of its
     /// credential: the consumption comes after the entry.
     #[tokio::test]
@@ -6240,7 +6382,8 @@ mod tests {
             "GRA".to_owned(),
             AuditClient::accept_all(),
             test_nonce_secret(),
-        );
+        )
+        .with_cutover_clock(crate::testutil::before_the_cutover_unix);
         let tenant_id = create_tenant(&tenant_store).await;
         let (req, mrenclave) = make_request();
         registry.add(tenant_id, mrenclave).await.unwrap();
