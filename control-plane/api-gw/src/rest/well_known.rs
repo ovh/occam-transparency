@@ -407,9 +407,12 @@ pub fn tcb_baseline_document() -> serde_json::Value {
         "digest": b.digest,
         "amd": b.amd,
         "intel_advisories_of_interest": b.intel_advisories_of_interest,
+        "tdx_platforms": b.tdx_platforms,
+        "intel_tdx": b.intel_tdx,
         "right_firmware": b.right_firmware(),
+        "right_tdx": b.right_tdx(),
         "decides": "nothing: a result's tcb_posture is a warning; snp_tcb_floor is what refuses",
-        "note": "oCCAM's curated baseline, not AMD's word: AMD publishes no TCB status. A generation a bulletin gives no value for is judged unknown, never current"
+        "note": "oCCAM's curated baseline, not AMD's or Intel's word: AMD publishes no TCB status, and Intel's tcbStatus in its standard TCB info lags the evaluation it publishes early (update=early), from which the Intel entries are read. A generation or FMSPC an entry gives no value for is judged unknown, never current"
     })
 }
 
@@ -422,9 +425,9 @@ pub fn tcb_posture_description() -> serde_json::Value {
         "decides": "nothing: a warning; no result is refused for it, and tcb_status keeps its meaning (NotPublished on SEV_SNP)",
         "baseline": "{revision, digest}: the bulletin baseline it was judged against, the SHA-256 of its bytes; the discovery document's tcb_baseline publishes the one in service; null when none loaded",
         "generation": "SEV_SNP only: Milan, Genoa or Turin, from the report's CPUID; absent when unknown",
-        "level": "lowest_of_committed_launch_signing (SEV_SNP: the component-wise minimum of snp_tcb.committed, launch and signing; lowest_of_committed_launch without signing) or intel_tcb_level (TDX: Intel's matched level)",
-        "verdict": "current: every bulletin gives a value for this generation and each is met; behind: at least one is not; unknown: no bulletin, one without a value for this generation, an unknown generation or no baseline, never current for lack of data. TDX: current when Intel's status is UpToDate, else behind",
-        "advisories": "SEV_SNP: one per bulletin of the baseline, {id, status met|behind|no_value, missing: the components required and not met, with the value required}; TDX: one per advisory Intel lists for the matched level, {id, status behind, of_interest: true when the baseline names it}",
+        "level": "lowest_of_committed_launch_signing (SEV_SNP: the component-wise minimum of snp_tcb.committed, launch and signing; lowest_of_committed_launch without signing) or pck_and_tee_tcb_svn (TDX: intel_tcb's PCK SGX components and PCESVN and the TD report's TEE_TCB_SVN); intel_tcb_level only in a TDX record of an earlier service (Intel's matched level and verdict)",
+        "verdict": "current: every bulletin gives a value for this generation (TDX: this FMSPC) and each is met; behind: at least one is not; unknown: no bulletin, one without a value, an unknown generation, an FMSPC the baseline does not cover or no baseline, never current for lack of data. TDX is judged against the baseline's Intel entries, not Intel's tcbStatus",
+        "advisories": "one per bulletin of the baseline in its order, SEV_SNP the AMD entries and TDX the Intel ones, {id, status met|behind|no_value, missing: what is required and not met, with the value required}: SEV_SNP components fmc, bl, tee, snp, ucode; TDX parts sgx (16 SVNs), pcesvn, tdx (16 SVNs, bytes 0 and 1 judged by tdx_module when the module has a major version) and tdx_module ({TDX_<version>: svn}). TDX: an FMSPC the baseline covers and an advisory does not name is met (Intel lists it on no level of that FMSPC)",
         "meaning": "compliance with oCCAM's baseline, never AMD's or Intel's word on the platform"
     })
 }
@@ -478,6 +481,13 @@ pub fn caveats(result_signer: &str) -> serde_json::Value {
             )
         },
         "gpu_spdm_signature": "not verified",
+        // TDX-POSTURE (2026-12-01): a key added; `tcb_status` stays frozen.
+        "intel_tcb_feed": concat!(
+            "TDX tcb_status is Intel's verdict from its standard TCB info; Intel publishes a newer ",
+            "evaluation early (update=early) before that feed moves, so UpToDate there does not mean ",
+            "current. cpu_claims.tcb_posture judges the TD's TCB against tcb_baseline, whose Intel ",
+            "entries are read from the newer evaluation"
+        ),
         // How a composite's GPUs are verified (lot B300-09, D6 and AI-EAT-03:
         // a key added beside `gpu_spdm_signature`, which stays).
         "gpu_verification": gpu_verification(),

@@ -503,7 +503,7 @@ mod pg_integration {
         let pool = fixture().await;
         let (tenant, policy) = a_policy(&pool, "image-0123456789ab").await;
         let before = K8sJoins::read(&pool, &[tenant]).await.expect("the gatherer runs");
-        assert_eq!(before.role(tenant, Some(NODE)), EnclaveRole::CvmImage);
+        assert_eq!(before.role(tenant, Some(NODE), None), EnclaveRole::CvmImage);
         let (status, body) = declare(&pool, AuditClient::refuse_all(), tenant, policy, "k8s_node").await;
         assert_eq!((status, body["error_code"].as_str()), (StatusCode::SERVICE_UNAVAILABLE, Some("OCCAM_ERR_016")));
         assert_eq!(declared(&pool, policy).await, None, "nothing written without its entry");
@@ -515,8 +515,8 @@ mod pg_integration {
         assert_eq!((status, body["created"].as_bool()), (StatusCode::OK, Some(false)), "{body}");
         assert_eq!(declared(&pool, policy).await.as_deref(), Some("k8s_node"));
         let after = K8sJoins::read(&pool, &[tenant]).await.expect("the gatherer runs");
-        assert_eq!(after.role(tenant, Some(NODE)), EnclaveRole::K8sNode);
-        assert_eq!(after.role(Uuid::new_v4(), Some(NODE)), EnclaveRole::CvmImage, "its own tenant's only");
+        assert_eq!(after.role(tenant, Some(NODE), None), EnclaveRole::K8sNode);
+        assert_eq!(after.role(Uuid::new_v4(), Some(NODE), None), EnclaveRole::CvmImage, "its own tenant's only");
     }
 
     /// ROLE-KIND: pg: a policy that is no image's is refused 400, a retired

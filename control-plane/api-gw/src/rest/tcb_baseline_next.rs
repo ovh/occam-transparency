@@ -33,7 +33,9 @@ use chrono::Utc;
 use serde::Serialize;
 use uuid::Uuid;
 
-use occam_shared::tcb_baseline::{self, AmdEntry, Baseline, Components, GenerationFix, PostureVerdict};
+use occam_shared::tcb_baseline::{
+    self, AmdEntry, Baseline, Components, GenerationFix, IntelEntry, PostureVerdict, TdxComponents, TdxFix, TdxPlatform,
+};
 use occam_shared::OccamErrorCode;
 
 use crate::middleware::auth::AuthIdentity;
@@ -94,9 +96,87 @@ fn entry_text(e: &AmdEntry) -> String {
     )
 }
 
+fn svns_text(v: &[u8]) -> String {
+    format!("[{}]", v.iter().map(u8::to_string).collect::<Vec<_>>().join(", "))
+}
+
+fn tdx_components_text(c: &TdxComponents) -> String {
+    let mut parts = Vec::new();
+    if let Some(s) = &c.sgx {
+        parts.push(format!("\"sgx\": {}", svns_text(s)));
+    }
+    if let Some(p) = c.pcesvn {
+        parts.push(format!("\"pcesvn\": {p}"));
+    }
+    if let Some(t) = &c.tdx {
+        parts.push(format!("\"tdx\": {}", svns_text(t)));
+    }
+    if let Some(m) = &c.tdx_module {
+        let ids: Vec<String> = m.iter().map(|(id, svn)| format!("{}: {svn}", js(id))).collect();
+        parts.push(format!("\"tdx_module\": {{{}}}", ids.join(", ")));
+    }
+    format!("{{{}}}", parts.join(", "))
+}
+
+fn tdx_fix_text(f: &TdxFix) -> String {
+    format!(
+        "{{\"tcb_date\": {}, \"tcb_evaluation\": {}, \"min\": {}}}",
+        opt(f.tcb_date.as_ref()),
+        f.tcb_evaluation.map_or_else(|| "null".to_owned(), |n| n.to_string()),
+        f.min.as_ref().map_or_else(|| "null".to_owned(), tdx_components_text)
+    )
+}
+
+fn intel_entry_text(e: &IntelEntry) -> String {
+    let fixed: Vec<String> =
+        e.fixed.iter().map(|(fmspc, f)| format!("          {}: {}", js(fmspc), tdx_fix_text(f))).collect();
+    let fixed = if fixed.is_empty() { "{}".to_owned() } else { format!("{{\n{}\n        }}", fixed.join(",\n")) };
+    format!(
+        "      {{\n        \"id\": {},\n        \"cves\": {},\n        \"published\": {},\n        \"summary\": {},\n        \"source\": {},\n        \"fixed\": {}\n      }}",
+        js(&e.id),
+        list(&e.cves),
+        opt(e.published.as_ref()),
+        js(&e.summary),
+        js(&e.source),
+        fixed
+    )
+}
+
+fn platform_text(fmspc: &str, p: &TdxPlatform) -> String {
+    format!(
+        "      {}: {{\"tcb_evaluation\": {}, \"tdx_modules\": {}, \"source\": {}}}",
+        js(fmspc),
+        p.tcb_evaluation,
+        list(&p.tdx_modules),
+        js(&p.source)
+    )
+}
+
+/// The `intel` object's text: `advisories_of_interest` alone, as revisions 1
+/// and 2 wrote it, when no TDX platform or entry is held; else with
+/// `tdx_platforms` (one line per FMSPC) and `tdx` (one line per FMSPC fixed).
+fn intel_text(b: &Baseline) -> String {
+    let interest = list(&b.intel_advisories_of_interest);
+    if b.tdx_platforms.is_empty() && b.intel_tdx.is_empty() {
+        return format!("{{\n    \"advisories_of_interest\": {interest}\n  }}");
+    }
+    let platforms: Vec<String> = b.tdx_platforms.iter().map(|(f, p)| platform_text(f, p)).collect();
+    let platforms =
+        if platforms.is_empty() { "{}".to_owned() } else { format!("{{\n{}\n    }}", platforms.join(",\n")) };
+    let entries = if b.intel_tdx.is_empty() {
+        "[]".to_owned()
+    } else {
+        format!("[\n{}\n    ]", b.intel_tdx.iter().map(intel_entry_text).collect::<Vec<_>>().join(",\n"))
+    };
+    format!(
+        "{{\n    \"advisories_of_interest\": {interest},\n    \"tdx_platforms\": {platforms},\n    \"tdx\": {entries}\n  }}"
+    )
+}
+
 /// A baseline's file text, in the layout of
 /// `control-plane/shared/data/tcb-baseline.json`: two spaces, one line per
-/// generation, the generations newest first, LF, a final new line.
+/// generation, the generations newest first, one line per FMSPC, LF, a
+/// final new line.
 #[must_use]
 pub fn render(b: &Baseline) -> String {
     let amd = if b.amd.is_empty() {
@@ -105,12 +185,12 @@ pub fn render(b: &Baseline) -> String {
         format!("[\n{}\n  ]", b.amd.iter().map(entry_text).collect::<Vec<_>>().join(",\n"))
     };
     format!(
-        "{{\n  \"schema\": {},\n  \"revision\": {},\n  \"issued\": {},\n  \"amd\": {},\n  \"intel\": {{\n    \"advisories_of_interest\": {}\n  }}\n}}\n",
+        "{{\n  \"schema\": {},\n  \"revision\": {},\n  \"issued\": {},\n  \"amd\": {},\n  \"intel\": {}\n}}\n",
         js(&b.schema),
         b.revision,
         js(&b.issued),
         amd,
-        list(&b.intel_advisories_of_interest)
+        intel_text(b)
     )
 }
 
@@ -162,7 +242,10 @@ pub fn compose(current: &Baseline, approved: &[&BulletinRecord], issued: &str) -
     let mut changes = Vec::new();
     for r in approved {
         if r.vendor == "intel" {
-            if !next.intel_advisories_of_interest.contains(&r.id) {
+            // An Intel record states no level (they are read from Intel's TCB
+            // info, `tools/bulletin-watch.py`'s proposal): an advisory the
+            // baseline holds as an entry stays as it is, another is named.
+            if !next.intel_tdx.iter().any(|e| e.id == r.id) && !next.intel_advisories_of_interest.contains(&r.id) {
                 next.intel_advisories_of_interest.push(r.id.clone());
                 changes.push(EntryChange { id: r.id.clone(), change: "intel_added".into() });
             }
@@ -257,7 +340,8 @@ pub struct VerdictChange {
 /// What the revision would move.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Impact {
-    /// Live SEV-SNP enclaves judged (their newest pass carries levels).
+    /// Live SEV-SNP and TDX enclaves judged (their newest pass carries
+    /// levels).
     pub judged: usize,
     /// Of them, whose verdict moves.
     pub moved: usize,
@@ -266,16 +350,25 @@ pub struct Impact {
 }
 
 /// The posture of every live SEV-SNP enclave under `current` and under
-/// `next`, through `snp_posture`.
+/// `next`, through `snp_posture`, and of every live TDX enclave through
+/// `tdx_posture` (TDX-POSTURE).
 #[must_use]
 pub fn impact(current: &Baseline, next: &Baseline, live: &[bulletins::LiveEnclave]) -> Impact {
     let mut out = Impact::default();
-    for e in live.iter().filter(|e| e.tee_type.starts_with("SEV_SNP")) {
-        let Some(levels) = &e.levels else { continue };
+    for e in live {
         let generation = e.posture.as_ref().and_then(|p| p.generation.clone());
+        let (from, to) = match (&e.levels, &e.tdx_level) {
+            (Some(levels), _) if e.tee_type.starts_with("SEV_SNP") => (
+                tcb_baseline::snp_posture(Some(current), generation.as_deref(), levels).verdict,
+                tcb_baseline::snp_posture(Some(next), generation.as_deref(), levels).verdict,
+            ),
+            (_, Some(level)) if e.tee_type.starts_with("TDX") => (
+                tcb_baseline::tdx_posture(Some(current), level).verdict,
+                tcb_baseline::tdx_posture(Some(next), level).verdict,
+            ),
+            _ => continue,
+        };
         out.judged += 1;
-        let from = tcb_baseline::snp_posture(Some(current), generation.as_deref(), levels).verdict;
-        let to = tcb_baseline::snp_posture(Some(next), generation.as_deref(), levels).verdict;
         if from != to {
             out.moved += 1;
             if out.changes.len() < 200 {
@@ -528,9 +621,15 @@ mod tests {
         assert_eq!(loaded_next.amd.iter().find(|e| e.id == "AMD-SB-3059").map(|e| e.summary.as_str()),
             Some("a malicious hypervisor attacking SEV-SNP guests"), "the summary in service kept");
         assert_eq!(loaded_next.intel_advisories_of_interest, ["INTEL-SA-01580"]);
-        assert!(next.diff.contains("-  \"revision\": 2,") && next.diff.contains("+  \"revision\": 3,"), "{}", next.diff);
+        let (from, to) = (current().revision, current().revision + 1);
+        assert!(
+            next.diff.contains(&format!("-  \"revision\": {from},")) && next.diff.contains(&format!("+  \"revision\": {to},")),
+            "{}",
+            next.diff
+        );
         assert!(next.diff.contains("+      \"id\": \"AMD-SB-4000\","));
-        assert!(next.changelog_line.contains("revision 3") && next.changelog_line.contains("AMD-SB-4000 added"));
+        assert!(next.changelog_line.contains(&format!("revision {to}")) && next.changelog_line.contains("AMD-SB-4000 added"));
+        assert_eq!(loaded_next.intel_tdx, current().intel_tdx, "the Intel entries in service kept");
         assert!(!next.changelog_line.contains('\u{2014}') && !next.changelog_line.contains('\u{2013}'));
         // The Turin enclave at snp 8 meets 3059 and not 4000 (snp 9).
         assert_eq!((next.impact.judged, next.impact.moved), (1, 1));

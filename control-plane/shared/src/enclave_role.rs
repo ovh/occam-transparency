@@ -1,7 +1,8 @@
 //! What an enclave is, as the listings show it (ENC-ROLE, 2026-10-21).
 //!
-//! A Kubernetes node, a cVM built by `occam-image`, a cVM of an OpenStack
-//! Nova host (2026-11-26), an `occam-image` cVM launched by OpenStack Nova
+//! A Kubernetes node, a cVM built by `occam-image`, the same cVM launched by
+//! Cloud Hypervisor (2026-12-01), a cVM of an OpenStack Nova host
+//! (2026-11-26), an `occam-image` cVM launched by OpenStack Nova
 //! (2026-11-26), a confidential VM of the customer's own image with the
 //! agent installed, on any hypervisor (2026-11-29), a disk-bound node, a lab
 //! VM, or unknown.
@@ -15,6 +16,11 @@
 //!   oCCAM SEV-SNP or TDX host: memory encrypted, the OS measured (a
 //!   dm-verity root whose `roothash=` is on the measured command line),
 //!   `/data` opened only with a key released after attestation;
+//! - `cvm_ch_image`: the same image launched by Cloud Hypervisor from an
+//!   IGVM stage0 (lots CH-0 and CH-1, the user's request of 2026-12-01): the
+//!   same three protections. Its hostname is `cvm_image`'s, byte for byte
+//!   (the same image boots under either launcher), so what tells it is the
+//!   measurement the enclave attests with, below;
 //! - `cvm_nova_image`: the same image built `--target nova` and launched by
 //!   OpenStack Nova (a direct kernel boot with kernel hashes): the same
 //!   three protections;
@@ -52,7 +58,17 @@
 //!   included (`docs/architecture/customer-key-mode.md`), so the join secret
 //!   alone listed its nodes as cVMs; `occam-k8s register` declares every
 //!   pool's image, whatever its key mode. The declaration is the tenant's
-//!   tool's word, recorded once, like the join secret's presence.
+//!   tool's word, recorded once, like the join secret's presence;
+//! - whether the measurement of the enclave's newest passing result is, in
+//!   its tenant's whitelist, a `source = build` row whose `source_ref` opens
+//!   with [`CLOUD_HYPERVISOR_SOURCE_REF_PREFIX`]: the sentence
+//!   `/compute?vmm=cloud-hypervisor` writes, and no other route of api-gw
+//!   writes (CH-ROLE, 2026-12-01). `source_ref` is covered by the row's
+//!   gate-1 MAC, so the fact is read where it is already authenticated, not
+//!   from a second column copied from it. A tenant may still register a
+//!   value by hand with that sentence (`POST /enclaves/mrenclaves`, `source
+//!   build` and a `source_ref` of its choosing): its own label, as its
+//!   hostname is.
 //!
 //! So a role is a label for a person reading the table, never a fact a
 //! decision rests on: no policy, release or verdict reads it, and it is in
@@ -64,17 +80,21 @@
 //! 1. the hostname is `occam-image-<12 hex>-<instance>` and the tenant holds
 //!    `<12 hex>-k8s-join` or its policy `image-<12 hex>` is declared
 //!    [`ImageKind::K8sNode`]: [`EnclaveRole::K8sNode`];
-//! 2. the hostname is `occam-image-<12 hex>-<instance>` otherwise:
+//! 2. the hostname is `occam-image-<12 hex>-<instance>` and the enclave's
+//!    measurement is a Cloud Hypervisor launch's ([`ImageFacts`]'s
+//!    `cloud_hypervisor_launch`): [`EnclaveRole::CvmChImage`]. After rule 1:
+//!    a Kubernetes node stays `k8s_node` whatever launched it;
+//! 3. the hostname is `occam-image-<12 hex>-<instance>` otherwise:
 //!    [`EnclaveRole::CvmImage`] (`cvm_image`, `cvm` until 2026-11-26);
-//! 3. the hostname is `occam-nova-image-<12 hex>-<instance>`, the node an
+//! 4. the hostname is `occam-nova-image-<12 hex>-<instance>`, the node an
 //!    `occam-image` built `--target nova` names itself:
 //!    [`EnclaveRole::CvmNovaImage`], whatever the tenant holds of that
 //!    image (no Kubernetes pool runs on Nova);
-//! 4. the hostname starts `occam-openstack-`, the prefix
+//! 5. the hostname starts `occam-openstack-`, the prefix
 //!    `deployment/agent/install.sh` gives the default node id of an
 //!    OpenStack Nova guest (detected from DMI, or `--platform openstack`):
 //!    [`EnclaveRole::CvmNova`];
-//! 5. the hostname starts `occam-vm-`, the prefix `deployment/agent/install.sh`
+//! 6. the hostname starts `occam-vm-`, the prefix `deployment/agent/install.sh`
 //!    gives the default node id of any other VM (2026-11-29):
 //!    [`EnclaveRole::CvmAgent`]. No hostname starts with both `occam-vm-`
 //!    and another rule's prefix (each differs from it right after
@@ -83,11 +103,11 @@
 //!    `occam-vm-` is `occam-openstack-occam-vm-...`, still `cvm_nova`. It
 //!    sits after `cvm_nova`, the other installer prefix, and before the
 //!    operator's disk-bound and lab nodes;
-//! 6. the hostname starts `occam-disk-bound-node`:
+//! 7. the hostname starts `occam-disk-bound-node`:
 //!    [`EnclaveRole::DiskBoundNode`];
-//! 7. the hostname starts `occam-snp-guest` or `occam-tdx-lab`:
+//! 8. the hostname starts `occam-snp-guest` or `occam-tdx-lab`:
 //!    [`EnclaveRole::Lab`];
-//! 8. anything else, a node id that is not `N_<hostname>_<32 hex>` included
+//! 9. anything else, a node id that is not `N_<hostname>_<32 hex>` included
 //!    (an agent installed outside Nova before 2026-11-29, its node id
 //!    `<hostname>-<12 of machine-id>`, among them):
 //!    [`EnclaveRole::Unknown`].
@@ -96,8 +116,8 @@
 //! (`split_part(node_id, '_', 2)` for the hostname, which agrees with
 //! [`hostname_of`] on every hostname the rule names, none of them holding an
 //! underscore). The one implementation: api-gw's two listings call
-//! [`role`], the database only gathers the tenant's join secrets and
-//! declared image kinds ([`ImageFacts`]).
+//! [`role`], the database only gathers the tenant's join secrets, declared
+//! image kinds and Cloud Hypervisor measurements ([`ImageFacts`]).
 
 use serde::{Deserialize, Serialize};
 
@@ -114,6 +134,11 @@ pub enum EnclaveRole {
     /// by `image-guest.sh` (`cvm` until 2026-11-26): memory encrypted, OS
     /// measured, `/data` encrypted.
     CvmImage,
+    /// A cVM built by `occam-image`, outside any Kubernetes pool, launched
+    /// by Cloud Hypervisor from an IGVM stage0 (CH-ROLE, 2026-12-01): its
+    /// measurement a Cloud Hypervisor launch's. Memory encrypted, OS
+    /// measured, `/data` encrypted.
+    CvmChImage,
     /// A cVM built by `occam-image --target nova`, launched by OpenStack
     /// Nova (2026-11-26): memory encrypted, OS measured, `/data` encrypted.
     CvmNovaImage,
@@ -136,9 +161,10 @@ pub enum EnclaveRole {
 
 impl EnclaveRole {
     /// Every role, in the order of the rule.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::K8sNode,
         Self::CvmImage,
+        Self::CvmChImage,
         Self::CvmNovaImage,
         Self::CvmNova,
         Self::CvmAgent,
@@ -153,6 +179,7 @@ impl EnclaveRole {
         match self {
             Self::K8sNode => "k8s_node",
             Self::CvmImage => "cvm_image",
+            Self::CvmChImage => "cvm_ch_image",
             Self::CvmNovaImage => "cvm_nova_image",
             Self::CvmNova => "cvm_nova",
             Self::CvmAgent => "cvm_agent",
@@ -181,6 +208,13 @@ pub const OPENSTACK_HOST_PREFIX: &str = "occam-openstack-";
 /// outside OpenStack Nova: the agent installer's default node id there
 /// (`VM_NODE_PREFIX` of `deployment/agent/install.sh`, 2026-11-29).
 pub const AGENT_VM_HOST_PREFIX: &str = "occam-vm-";
+
+/// How a Cloud Hypervisor row's `source_ref` opens (CH-ROLE, 2026-12-01).
+///
+/// The row `/compute?vmm=cloud-hypervisor` computed: api-gw's
+/// `mrenclaves::cloud_hypervisor::source_ref` writes it, held to it by a test
+/// there, and the role's reader binds it: one spelling for both.
+pub const CLOUD_HYPERVISOR_SOURCE_REF_PREFIX: &str = "computed by api-gw: Cloud Hypervisor ";
 
 /// The name prefix of an image's policy, `image-<12 hex>`, as `occam-image
 /// register` writes it (`occam.image.policy_name`).
@@ -214,14 +248,21 @@ impl ImageKind {
     }
 }
 
-/// What the control plane holds of one image of the enclave's tenant: the
-/// facts rule 1 reads, gathered by api-gw.
+/// What the control plane holds of one image of the enclave's tenant, and
+/// of the enclave's measurement: the facts rules 1 and 2 read, gathered by
+/// api-gw.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ImageFacts {
     /// The tenant stores `<image id>-k8s-join`.
     pub k8s_join_stored: bool,
     /// The kind declared on the tenant's policy `image-<image id>`, if any.
     pub declared_kind: Option<ImageKind>,
+    /// The measurement of the enclave's newest passing result is a row of
+    /// its tenant's whitelist computed for a Cloud Hypervisor launch
+    /// (`source = build`, `source_ref` opening with
+    /// [`CLOUD_HYPERVISOR_SOURCE_REF_PREFIX`]). False when the enclave never
+    /// passed.
+    pub cloud_hypervisor_launch: bool,
 }
 
 /// The image id an image's policy name names: `image-<12 hex>` exactly.
@@ -272,7 +313,8 @@ fn image_after<'a>(host: &'a str, prefix: &str) -> Option<&'a str> {
 /// The role of the enclave whose stored node id is `node_id`.
 ///
 /// `facts` answers what the enclave's tenant holds of the image id it is
-/// given (its join secret, its policy's declared kind); it is asked only for
+/// given (its join secret, its policy's declared kind) and whether the
+/// enclave's measurement is a Cloud Hypervisor launch's; it is asked only for
 /// a cVM's image.
 #[must_use]
 pub fn role(node_id: &str, facts: impl Fn(&str) -> ImageFacts) -> EnclaveRole {
@@ -283,6 +325,8 @@ pub fn role(node_id: &str, facts: impl Fn(&str) -> ImageFacts) -> EnclaveRole {
         let f = facts(image);
         return if f.k8s_join_stored || f.declared_kind == Some(ImageKind::K8sNode) {
             EnclaveRole::K8sNode
+        } else if f.cloud_hypervisor_launch {
+            EnclaveRole::CvmChImage
         } else {
             EnclaveRole::CvmImage
         };
@@ -318,12 +362,12 @@ mod tests {
 
     /// The facts of a tenant that stores the join secret when `joined`.
     fn join(joined: bool) -> ImageFacts {
-        ImageFacts { k8s_join_stored: joined, declared_kind: None }
+        ImageFacts { k8s_join_stored: joined, ..ImageFacts::default() }
     }
 
     /// The facts of a tenant that declares the image's policy when `declared`.
     fn declared(declared: bool) -> ImageFacts {
-        ImageFacts { k8s_join_stored: false, declared_kind: declared.then_some(ImageKind::K8sNode) }
+        ImageFacts { declared_kind: declared.then_some(ImageKind::K8sNode), ..ImageFacts::default() }
     }
 
     fn node(host: &str) -> String {
@@ -390,7 +434,7 @@ mod tests {
         assert_eq!(role(&id, |i| declared(i == IMAGE)), EnclaveRole::K8sNode);
         assert_eq!(role(&id, |i| declared(i == "fedcba987654")), EnclaveRole::CvmImage);
         assert_eq!(role(&id, |_| declared(false)), EnclaveRole::CvmImage);
-        let both = ImageFacts { k8s_join_stored: true, declared_kind: Some(ImageKind::K8sNode) };
+        let both = ImageFacts { k8s_join_stored: true, declared_kind: Some(ImageKind::K8sNode), cloud_hypervisor_launch: false };
         assert_eq!(role(&id, |_| both), EnclaveRole::K8sNode);
         assert_eq!(role(&id, |_| ImageFacts::default()), EnclaveRole::CvmImage);
         // A declaration never makes a Kubernetes node of a hostname that is
@@ -593,8 +637,54 @@ mod tests {
         let spelled: Vec<&str> = EnclaveRole::ALL.iter().map(|r| r.as_str()).collect();
         assert_eq!(
             spelled,
-            ["k8s_node", "cvm_image", "cvm_nova_image", "cvm_nova", "cvm_agent", "disk_bound_node", "lab", "unknown"]
+            ["k8s_node", "cvm_image", "cvm_ch_image", "cvm_nova_image", "cvm_nova", "cvm_agent", "disk_bound_node", "lab", "unknown"]
         );
+    }
+
+    /// The facts of an enclave whose measurement is a Cloud Hypervisor
+    /// launch's when `ch`.
+    fn ch(ch: bool) -> ImageFacts {
+        ImageFacts { cloud_hypervisor_launch: ch, ..ImageFacts::default() }
+    }
+
+    /// CH-ROLE (2026-12-01): an `occam-image` cVM whose measurement is a
+    /// Cloud Hypervisor launch's is `cvm_ch_image`; the same hostname with
+    /// any other measurement stays `cvm_image`.
+    #[test]
+    fn an_image_cvm_launched_by_cloud_hypervisor_is_cvm_ch_image() {
+        let id = node(&format!("occam-image-{IMAGE}-89abcdef"));
+        assert_eq!(role(&id, |i| ch(i == IMAGE)), EnclaveRole::CvmChImage);
+        assert_eq!(role(&id, |_| ch(false)), EnclaveRole::CvmImage);
+        assert_eq!(role(&id, |_| ImageFacts::default()), EnclaveRole::CvmImage);
+    }
+
+    /// CH-ROLE: a Kubernetes node stays `k8s_node` whatever launched it, and
+    /// the Cloud Hypervisor fact makes no `cvm_ch_image` of a hostname that is
+    /// not an `occam-image` cVM's (a Nova image, an agent VM, the operator's
+    /// nodes, anything else).
+    #[test]
+    fn the_cloud_hypervisor_fact_yields_to_k8s_and_names_no_other_hostname() {
+        let id = node(&format!("occam-image-{IMAGE}-89abcdef"));
+        let joined = ImageFacts { k8s_join_stored: true, cloud_hypervisor_launch: true, ..ImageFacts::default() };
+        assert_eq!(role(&id, |_| joined), EnclaveRole::K8sNode);
+        let declared = ImageFacts {
+            declared_kind: Some(ImageKind::K8sNode),
+            cloud_hypervisor_launch: true,
+            ..ImageFacts::default()
+        };
+        assert_eq!(role(&id, |_| declared), EnclaveRole::K8sNode);
+        for (host, want) in [
+            (format!("occam-nova-image-{IMAGE}-89abcdef"), EnclaveRole::CvmNovaImage),
+            ("occam-openstack-vm-1".to_owned(), EnclaveRole::CvmNova),
+            ("occam-vm-krillbox-1".to_owned(), EnclaveRole::CvmAgent),
+            ("occam-disk-bound-node".to_owned(), EnclaveRole::DiskBoundNode),
+            ("occam-snp-guest".to_owned(), EnclaveRole::Lab),
+            ("node-42".to_owned(), EnclaveRole::Unknown),
+            (format!("occam-image-{IMAGE}"), EnclaveRole::Unknown),
+        ] {
+            assert_eq!(role(&node(&host), |_| ch(true)), want, "{host}");
+        }
+        assert_eq!(role("not a node id", |_| ch(true)), EnclaveRole::Unknown);
     }
 
     /// CVM-NOVA-IMAGE: an `occam-image` built `--target nova` names its node
@@ -607,7 +697,7 @@ mod tests {
         let asked = std::cell::Cell::new(false);
         let r = role(&id, |_| {
             asked.set(true);
-            ImageFacts { k8s_join_stored: true, declared_kind: Some(ImageKind::K8sNode) }
+            ImageFacts { k8s_join_stored: true, declared_kind: Some(ImageKind::K8sNode), cloud_hypervisor_launch: true }
         });
         assert_eq!(r, EnclaveRole::CvmNovaImage);
         assert!(!asked.get(), "a Nova image's tenant is asked nothing");

@@ -1,18 +1,18 @@
 {
- "decision_plane_measurement": "10cd4d16cf6b78f1f21d6507365755d0a12c2d318ccfc9a7ebf5efa5c3a23dbe40c830cb9eefcb39f2ce59636f98d3f5",
+ "decision_plane_measurement": "e843b27af8af4fcb662ffefd7fd86a95ae7acec4a0c212524a02ecb73565bbbbfc608f549e0a692db0c4ca06ae7446a3",
  "dp_binaries": {
   "binaries": {
    "occam-api-gw": {
-    "sha256": "5532ab82638bee6d94eaf1d4584cdb169143ce67693df6d7c919dc31b2a18c15",
-    "size": 29030832
+    "sha256": "d266f97991e18892be4c1660976aedfebd16254128ed9affbeee36a7d345e0e6",
+    "size": 29204312
    },
    "occam-policy-engine": {
-    "sha256": "94643768efbbbe83b4f64193b1ab447d6cfcd9158048575534199d176e809502",
-    "size": 17261104
+    "sha256": "19dac9b09376e2ac87fca8ac1846701f7cd5fa03f9ccaeb7ce3775030b26a5d6",
+    "size": 17308448
    },
    "occam-verifier-svc": {
-    "sha256": "6276eed51df5e176f57946becc2bcdb4b1a5cd9d127c10ab11bcf08fea06231c",
-    "size": 19153408
+    "sha256": "4d6efa12624574ae77004b3f6e32ca3a2b9d86550f158355145cd5072dfc9765",
+    "size": 19217792
    }
   },
   "command": "cargo build --release --locked -p occam-api-gw -p occam-verifier-svc -p occam-policy-engine --target-dir /target",
@@ -56,7 +56,7 @@
   },
   "README.md": {
    "mode": "644",
-   "sha256": "e44bc9465f64c3139cf471a1f51ce323053631ec22ae77e81e956c5bc90dde30",
+   "sha256": "35397c4f567fab3122720766c12f3db7b989e102e332bbefb2125a6e4ccc546a",
    "size": 8767
   },
   "SECURITY.md": {
@@ -96,8 +96,8 @@
   },
   "clients/occam-verify/src/tcb_posture.rs": {
    "mode": "644",
-   "sha256": "cbcad3198831d7b32ae5a25d9133326d5443feb75e7ecebb63ff9bf7d3a618f3",
-   "size": 13074
+   "sha256": "4c0f068e698f1bc8e119dbc9ab4f82cd3a351cee4ff2213988739c037dfa5b5f",
+   "size": 15534
   },
   "control-plane/api-gw/Cargo.toml": {
    "mode": "644",
@@ -186,8 +186,8 @@
   },
   "control-plane/api-gw/src/rest/attestations.rs": {
    "mode": "644",
-   "sha256": "9f23b550488c186729d859154f6491b5a4c4f84abe12b9edd56cca36d901bc79",
-   "size": 72716
+   "sha256": "cf8b149c788361591e87e93c6726b59832bba661748553b761b8d4f933ea77b8",
+   "size": 74880
   },
   "control-plane/api-gw/src/rest/audit.rs": {
    "mode": "644",
@@ -236,13 +236,13 @@
   },
   "control-plane/api-gw/src/rest/enclave_roles.rs": {
    "mode": "644",
-   "sha256": "89bf8fe38a678017788816aa453c625b4d92423a2e09876864d3daa3770febf5",
-   "size": 13540
+   "sha256": "1ca2337358b9408808cecfa0231c4753695d1873363a55bbaf53c98c2b7fdfd2",
+   "size": 26961
   },
   "control-plane/api-gw/src/rest/enclaves.rs": {
    "mode": "644",
-   "sha256": "d69cb1948a2762abcc148fae55418bd024c16e2037f3dfc00cb6f1ae8a66e005",
-   "size": 99109
+   "sha256": "804c13a6a6a45f0e9a182e2c196fc5b83f4ab7bb87c2ea83d650ccf151cda00e",
+   "size": 100277
   },
   "control-plane/api-gw/src/rest/enrollment_proxy.rs": {
    "mode": "644",
@@ -276,8 +276,8 @@
   },
   "control-plane/api-gw/src/rest/image_kind.rs": {
    "mode": "644",
-   "sha256": "6cd09be0579ae60f8365bd8a86fd2b08d168f97f84a73475533d104c775d7cf1",
-   "size": 23954
+   "sha256": "e28641333c0c495b6de33c89541b02853013c4938882da307d3035afd7d10540",
+   "size": 23972
   },
   "control-plane/api-gw/src/rest/k8s_pod_secrets.rs": {
    "mode": "644",
@@ -301,8 +301,8 @@
   },
   "control-plane/api-gw/src/rest/mod.rs": {
    "mode": "644",
-   "sha256": "d94fe3d9c089256312e010cec285aff8ee9cae8adaae2d93caf631ffb403ac03",
-   "size": 148015
+   "sha256": "8b7415b7b7985a2874945c2ca87bdf1f14e26471c1ca5ab83cd82ff4d0977f3f",
+   "size": 148593
   },
   "control-plane/api-gw/src/rest/mrenclaves.rs": {
    "mode": "644",
@@ -311,8 +311,8 @@
   },
   "control-plane/api-gw/src/rest/mrenclaves/cloud_hypervisor.rs": {
    "mode": "644",
-   "sha256": "c83b02f04165494ecd008556d19e2c6cdf55546ca4898ecbee0be4fe34586538",
-   "size": 16218
+   "sha256": "a072f923df5c77b1257e00c65179c2850da15b98de8cbe064f0851830c466c65",
+   "size": 17230
   },
   "control-plane/api-gw/src/rest/mrenclaves/tdx.rs": {
    "mode": "644",
@@ -366,13 +366,13 @@
   },
   "control-plane/api-gw/src/rest/tcb_baseline_next.rs": {
    "mode": "644",
-   "sha256": "8cfae5b0c2f9f6cfb2875b3219feecdc16b7520aba0bfdb46434742591ac2cb0",
-   "size": 23273
+   "sha256": "ff2ad9f25e4c92063543de9899003a66a684e1fccf765a1d3e9d690f5b0c24b8",
+   "size": 27207
   },
   "control-plane/api-gw/src/rest/tcb_bulletins.rs": {
    "mode": "644",
-   "sha256": "9bc1f8d91f4becf4cf5f054ec6f99244afa7c55f7c6c588ac056fb537ac45893",
-   "size": 83378
+   "sha256": "78dd24b2c0db073f0f3a39219f722063a72e58ddb6f55ae6438f1e9ad8a53ac9",
+   "size": 88566
   },
   "control-plane/api-gw/src/rest/tcb_captures.rs": {
    "mode": "644",
@@ -381,13 +381,13 @@
   },
   "control-plane/api-gw/src/rest/tcb_posture.rs": {
    "mode": "644",
-   "sha256": "18807a98d6714b30cc28b231584eab59c7dd18061790aa5940037d03fac5fc05",
-   "size": 32115
+   "sha256": "438c16c2b190f41e582e988ee241fb3f6c0674cfabfa75724c46f66b4305715b",
+   "size": 32521
   },
   "control-plane/api-gw/src/rest/tcb_watch.rs": {
    "mode": "644",
-   "sha256": "bc3a5f513bdc6e9e08b5cf18afb13a3dc6c4de0d2058395fc1ef9efdab69afd9",
-   "size": 42150
+   "sha256": "2d96c990d2093ee736d264aa94b9f9f96461eaefabe51dc4de5c5563ef4618aa",
+   "size": 42407
   },
   "control-plane/api-gw/src/rest/tcb_watch_mail.rs": {
    "mode": "644",
@@ -411,8 +411,8 @@
   },
   "control-plane/api-gw/src/rest/well_known.rs": {
    "mode": "644",
-   "sha256": "fe6eb3960900e2dade85fa7eda8bfe73693ffd2e85deff943ba1d4a72a044a62",
-   "size": 61227
+   "sha256": "8627084638e1af7b8e9e638661cc59ecfdcaf20e4fa06e190c6821219eccc4f6",
+   "size": 62429
   },
   "control-plane/api-gw/src/rest/whitelist_signature.rs": {
    "mode": "644",
@@ -431,7 +431,7 @@
   },
   "control-plane/api-gw/static/transparency/index.html": {
    "mode": "644",
-   "sha256": "792e45c087d171d6c5ab6318719bbec8b44f1326bb5162397f443bca0b267520",
+   "sha256": "67cc1c5dabc1e6bd795295a5eddbc6f3752e6d9d0636f96844e6d0d4ef5c4cc4",
    "size": 274089
   },
   "control-plane/audit-svc/Cargo.toml": {
@@ -631,8 +631,8 @@
   },
   "control-plane/policy-engine/src/main.rs": {
    "mode": "644",
-   "sha256": "921af3e811f70894d172bc76478b94801286ee16b31d0f6506f7f72c01c67f29",
-   "size": 62236
+   "sha256": "afb3e714df6288efd2dcee69bb8d68fa8b5679e8bb8141a0bd85df0b82873e04",
+   "size": 62234
   },
   "control-plane/policy-engine/src/pg_store.rs": {
    "mode": "644",
@@ -701,8 +701,8 @@
   },
   "control-plane/shared/src/enclave_role.rs": {
    "mode": "644",
-   "sha256": "0be655ed893d98e052a5f0623153d525b57f7d8381812fdc9129c45d4e2cedeb",
-   "size": 28872
+   "sha256": "18ce33f42ba7b316b7aa9d850af88a085ddfc5b58a8c15cac892cebb4e06b339",
+   "size": 33983
   },
   "control-plane/shared/src/enrolment_binding.rs": {
    "mode": "644",
@@ -941,8 +941,8 @@
   },
   "control-plane/shared/src/tcb_baseline.rs": {
    "mode": "644",
-   "sha256": "13a624fb1b6a8a54dd8fc9fa039ed9561a139c14335f814dfdbba50d1594edf4",
-   "size": 35094
+   "sha256": "2a8b38ea8234bad90b36c048748a364943d68464016a29d19f83b51b65ce5522",
+   "size": 57636
   },
   "control-plane/shared/src/tcb_posture_requirement.rs": {
    "mode": "644",
@@ -1131,8 +1131,8 @@
   },
   "control-plane/verifier-svc/src/tdx_verifier.rs": {
    "mode": "644",
-   "sha256": "2216448ee77d3acb90e39cdcf29c5ae064e64c116c6cd64041d97f187d7d1d55",
-   "size": 68329
+   "sha256": "b5e753f8d722c8d6f7f2fa35ef1d8dc9ba7445ede03cf6753483eeacc8bbc6d4",
+   "size": 73243
   },
   "control-plane/verifier-svc/src/x509_util.rs": {
    "mode": "644",
@@ -1507,9 +1507,9 @@
  },
  "format": "occam-transparency/v1",
  "names_in_sources_accepted": false,
- "occam_commit": "2b0d2e8c46b500f9f58f0d54f3d86b2365e8225f",
- "occam_tree": "9227ee524d33372af8c190378465308733a1f993",
- "source_date_epoch": 1796149108,
+ "occam_commit": "a8d18febbca688d5bd0ebba73e32322496f58939",
+ "occam_tree": "c5c02579769b25c217514215fc12bfe0e351b3ae",
+ "source_date_epoch": 1796172188,
  "source_paths": [
   "Cargo.toml",
   "Cargo.lock",
@@ -1540,6 +1540,6 @@
   "control-plane/api-gw/static",
   "data-plane/occam-agent/pkg"
  ],
- "tag": "dp-10cd4d16cf6b",
+ "tag": "dp-e843b27af8af",
  "toolchain": "1.100.0"
 }

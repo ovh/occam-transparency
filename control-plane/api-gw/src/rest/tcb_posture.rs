@@ -161,10 +161,21 @@ pub fn routes() -> Router<AppState> {
 /// The vulnerabilities view (`rest::tcb_bulletins`, Q9d) reads the levels it
 /// judges a bulletin against through this same function.
 pub fn snp_tcb_of(jwt: Option<&str>) -> Option<serde_json::Value> {
+    cpu_claim_of(jwt, "snp_tcb")
+}
+
+/// `cpu_claims.intel_tcb` of a stored token, read as [`snp_tcb_of`] reads
+/// its key (TDX-POSTURE: the level a TDX posture judges, and Intel's own
+/// advisory list for the matched level).
+pub fn intel_tcb_of(jwt: Option<&str>) -> Option<serde_json::Value> {
+    cpu_claim_of(jwt, "intel_tcb")
+}
+
+fn cpu_claim_of(jwt: Option<&str>, key: &str) -> Option<serde_json::Value> {
     let payload = jwt?.split('.').nth(1)?;
     let bytes = occam_shared::crypto::base64url_decode(payload).ok()?;
     let claims: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    claims.get("cpu_claims")?.get("snp_tcb").filter(|v| v.is_object()).cloned()
+    claims.get("cpu_claims")?.get(key).filter(|v| v.is_object()).cloned()
 }
 
 const fn severity(v: PostureVerdict) -> u8 {

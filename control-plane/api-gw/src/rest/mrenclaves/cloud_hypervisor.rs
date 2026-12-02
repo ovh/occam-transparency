@@ -28,6 +28,7 @@ use axum::body::Bytes;
 use axum::http::StatusCode;
 use uuid::Uuid;
 
+use occam_shared::enclave_role::CLOUD_HYPERVISOR_SOURCE_REF_PREFIX;
 use occam_shared::snp_measurement::{
     cloud_hypervisor_launch_measurement, CloudHypervisorGuest, DirectBoot, Measurement,
     CH_HASH_TABLE_GPA, CH_SEV_FEATURES,
@@ -143,10 +144,12 @@ pub(super) fn parse(q: &ComputeMrenclaveQuery) -> Result<ChParams, String> {
 /// The `source_ref` of a Cloud Hypervisor row: what was computed, from
 /// what, and what of the host's launch it assumes. It names the firmware's
 /// SHA-256 under `FIRMWARE_SHA256_MARKER`, so `firmware_sha256_of` links the
-/// row to the published stage0 as it links a QEMU row to its OVMF.
+/// row to the published stage0 as it links a QEMU row to its OVMF. It opens
+/// with `enclave_role::CLOUD_HYPERVISOR_SOURCE_REF_PREFIX`, which is how the
+/// listings tell an enclave of this launch (`cvm_ch_image`, CH-ROLE).
 pub(super) fn source_ref(p: &ChParams, firmware_len: usize, firmware_sha256: &str, covers: &str) -> String {
     format!(
-        "computed by api-gw: Cloud Hypervisor v55.0 SEV-SNP launch of an IGVM file buildigvm \
+        "{CLOUD_HYPERVISOR_SOURCE_REF_PREFIX}v55.0 SEV-SNP launch of an IGVM file buildigvm \
          58264592 made of the firmware (stage0), firmware {firmware_len} bytes, \
          {FIRMWARE_SHA256_MARKER}{firmware_sha256}, {vcpus} vCPU (--cpus boot={vcpus}, IGVM \
          --cpucount {vcpus}), rdx 0, sev_features {CH_SEV_FEATURES:#x}, fw_cfg kernel, cmdline \
@@ -349,6 +352,20 @@ mod tests {
         assert!(COVERS_WITH_ROOT.ends_with("root filesystem (dm-verity)"));
         assert!(occam_shared::measured_root::COVERS_WITH_ROOT.ends_with("root filesystem (dm-verity)"));
         assert_eq!(covers(None), COVERS);
+    }
+
+    /// CH-ROLE (2026-12-01): a Cloud Hypervisor row opens with the prefix the
+    /// role's reader looks for, and the QEMU and TDX rows do not.
+    #[test]
+    fn ch_role_only_a_cloud_hypervisor_row_opens_with_the_roles_prefix() {
+        let p = parse(&ch_query()).expect("complete");
+        for root in [None, Some(ROOT)] {
+            let r = source_ref(&p, 524_288, &"4b".repeat(32), covers(root));
+            assert!(r.starts_with(CLOUD_HYPERVISOR_SOURCE_REF_PREFIX), "{r}");
+        }
+        assert!(!super::super::tdx::SOURCE_REF_MARKER.starts_with(CLOUD_HYPERVISOR_SOURCE_REF_PREFIX));
+        let qemu = "computed by api-gw: firmware 4194304 bytes, 2 x EPYC-v4, sev_features 0x1, covers OVMF";
+        assert!(!qemu.starts_with(CLOUD_HYPERVISOR_SOURCE_REF_PREFIX));
     }
 
     /// The route's computation is `occam_shared`'s, on the vectors of

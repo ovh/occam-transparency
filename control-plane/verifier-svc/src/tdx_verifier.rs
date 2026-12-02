@@ -620,18 +620,17 @@ impl TdxVerifier {
         };
         let td_measurement = occam_shared::tdx_td_measurement::td_measurement(&registers);
 
-        // The posture of Intel's matched level against the bulletin baseline
-        // (TCB-POSTURE, warn only): Intel's own status is the verdict, its
-        // advisoryIDs, already read and carried in `intel_tcb.level`, are
-        // named. And the platform family's id, from the FMSPC and PCE-ID the
-        // PCK certificate carries (the PPID stays unread).
-        let tcb_posture = intel_tcb.as_ref().map(|d| {
-            occam_shared::tcb_baseline::tdx_posture(
-                occam_shared::tcb_baseline::embedded(),
-                &d.level.status,
-                &d.level.advisory_ids,
-            )
-        });
+        // The posture against the bulletin baseline (TCB-POSTURE, warn only),
+        // judged like SEV-SNP's since TDX-POSTURE (2026-12-01): the PCK
+        // certificate's SVNs and the TD report's TEE_TCB_SVN against each
+        // Intel entry's level for this FMSPC. Intel's status above, from its
+        // standard feed, stays what the policy decides on and is not this
+        // verdict. And the platform family's id, from the FMSPC and PCE-ID
+        // the PCK certificate carries (the PPID stays unread).
+        let tcb_posture = Some(occam_shared::tcb_baseline::tdx_posture(
+            occam_shared::tcb_baseline::embedded(),
+            &posture_level(&pck, &parsed.td_tcb),
+        ));
         let platform_id = intel_tcb
             .as_ref()
             .and_then(|d| occam_shared::tcb_baseline::tdx_platform_id(&d.fmspc, &d.pce_id));
@@ -656,6 +655,21 @@ impl TdxVerifier {
             tcb_posture,
             platform_id,
         })
+    }
+}
+
+/// The level a TDX posture judges (TDX-POSTURE): the FMSPC, PCESVN and SGX
+/// components of the PCK certificate, read by [`crate::pck_ext`], and the TD
+/// report's `TEE_TCB_SVN` (the TCB the TD was launched under; a TD report
+/// 1.5's `TEE_TCB_SVN2` is in no claim yet, so a Relying Party could not
+/// recompute it). The same values `intel_tcb` carries, so the SDK recomputes
+/// the claim from the result.
+fn posture_level(pck: &crate::pck_ext::PckExtensions, td: &TdTcb) -> occam_shared::tcb_baseline::TdxLevel {
+    occam_shared::tcb_baseline::TdxLevel {
+        fmspc: pck.fmspc_hex(),
+        pce_svn: pck.tcb.pcesvn,
+        sgx_tcb_components: pck.tcb.sgx_components.to_vec(),
+        tee_tcb_svn: Some(occam_shared::policy_whitelist::to_hex(&td.tee_tcb_svn)),
     }
 }
 
@@ -869,13 +883,18 @@ mod tests {
             )
             .await
             .expect("a genuine quote from a current platform is accepted");
-        // TCB-POSTURE: Intel's `UpToDate` is `current`, no advisory named,
-        // judged against the embedded baseline; the platform family's id over
-        // the FMSPC and PCE-ID below.
+        // TDX-POSTURE: judged on its PCK and TEE_TCB_SVN against the
+        // embedded baseline, whose Intel entries are read from Intel's
+        // evaluation 22: this platform is at that level (SGX 8,8,2,2,7,1,0,2,
+        // PCESVN 13, TDX_03 at 9), so every entry is met and it is current;
+        // the platform family's id over the FMSPC and PCE-ID below.
         let posture = result.tcb_posture.clone().expect("an accepted TDX quote carries a posture");
         assert_eq!(posture.verdict, occam_shared::tcb_baseline::PostureVerdict::Current);
-        assert_eq!(posture.level, occam_shared::tcb_baseline::LEVEL_INTEL);
-        assert_eq!(posture.advisories, Vec::new());
+        assert_eq!(posture.level, occam_shared::tcb_baseline::LEVEL_TDX);
+        let entries = occam_shared::tcb_baseline::embedded().map_or(0, |b| b.intel_tdx.len());
+        assert_eq!(posture.advisories.len(), entries, "every Intel entry of the baseline listed");
+        assert!(entries > 0, "revision 3 holds Intel entries");
+        assert!(posture.advisories.iter().all(|a| a.status == occam_shared::tcb_baseline::AdvisoryStatus::Met));
         assert_eq!(
             posture.baseline,
             occam_shared::tcb_baseline::embedded().map(occam_shared::tcb_baseline::Baseline::reference)
@@ -1498,6 +1517,75 @@ mod tests {
             assert_eq!(parsed.td_attributes, 0x1000_0000, "{what}");
             assert_eq!(td_attributes_refusal(parsed.td_attributes), None, "{what}");
         }
+    }
+
+    /// TDX-POSTURE: the level this verifier reads from a quote, the PCK
+    /// certificate's extensions and the TD report's `TEE_TCB_SVN`, and its
+    /// posture against the embedded baseline. Each quote's signature section
+    /// is parsed, not verified: no Intel collateral of these two platforms is
+    /// committed, and the posture reads only what the parse reads.
+    fn real_posture(quote: &[u8]) -> (occam_shared::tcb_baseline::TdxLevel, occam_shared::tcb_baseline::TcbPosture) {
+        let parsed = TdxVerifier::parse_quote(quote).expect("parses");
+        let section = qe_cert_data::parse_signature_section(&quote[parsed.layout.signed_len()..], Layout::V4)
+            .expect("its signature section parses");
+        let pck = crate::pck_ext::from_leaf(&section.pck.leaf).expect("its PCK certificate's extensions");
+        let level = posture_level(&pck, &parsed.td_tcb);
+        let posture = occam_shared::tcb_baseline::tdx_posture(occam_shared::tcb_baseline::embedded(), &level);
+        (level, posture)
+    }
+
+    fn behind(p: &occam_shared::tcb_baseline::TcbPosture) -> Vec<&str> {
+        p.advisories
+            .iter()
+            .filter(|a| a.status == occam_shared::tcb_baseline::AdvisoryStatus::Behind)
+            .map(|a| a.id.as_str())
+            .collect()
+    }
+
+    /// TDX-POSTURE: the lab TD's quote (Xeon 6542Y, 2026-10-02) is behind
+    /// Intel's evaluation 22: platform level of 2026-02-11 (INTEL-SA-01439,
+    /// -01442), TDX module TDX_01 at SVN 12 (below 13 and 15: -01314,
+    /// -01397, -01419, -01436). The SVNs were read with Python from the
+    /// quote's PCK certificate on 2026-12-01, not by this code.
+    #[test]
+    fn tdx_posture_the_lab_6542y_quote_is_behind_on_its_advisories() {
+        let (level, posture) = real_posture(LAB_6542Y_QUOTE);
+        assert_eq!(level.fmspc, "b0c06f000000");
+        assert_eq!(level.pce_svn, 11);
+        assert_eq!(level.sgx_tcb_components, [4, 4, 2, 2, 4, 1, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(level.tee_tcb_svn.as_deref(), Some("0c010400000000000000000000000000"));
+        assert_eq!(posture.verdict, occam_shared::tcb_baseline::PostureVerdict::Behind);
+        assert_eq!(posture.level, occam_shared::tcb_baseline::LEVEL_TDX);
+        assert_eq!(
+            behind(&posture),
+            ["INTEL-SA-01314", "INTEL-SA-01397", "INTEL-SA-01419", "INTEL-SA-01436", "INTEL-SA-01439", "INTEL-SA-01442"]
+        );
+    }
+
+    /// TDX-POSTURE: the HGX B300 TD's quote (2026-10-22) is behind Intel's
+    /// evaluation 22: platform level of 2026-02-11 (INTEL-SA-01379, -01404,
+    /// -01428, -01439, -01442), TDX module TDX_03 at SVN 7 (below 9: -01419,
+    /// -01436), and meets -01314 and -01397 (fixed at TDX_03 7).
+    #[test]
+    fn tdx_posture_the_b300_quote_is_behind_on_its_advisories() {
+        let (level, posture) = real_posture(B300_QUOTE);
+        assert_eq!(level.fmspc, "00a06d080000");
+        assert_eq!(level.pce_svn, 13);
+        assert_eq!(level.sgx_tcb_components, [4, 4, 2, 2, 4, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(level.tee_tcb_svn.as_deref(), Some("07030600000000000000000000000000"));
+        assert_eq!(posture.verdict, occam_shared::tcb_baseline::PostureVerdict::Behind);
+        assert_eq!(
+            behind(&posture),
+            [
+                "INTEL-SA-01379",
+                "INTEL-SA-01404",
+                "INTEL-SA-01419",
+                "INTEL-SA-01428",
+                "INTEL-SA-01436",
+                "INTEL-SA-01439",
+                "INTEL-SA-01442"
+            ]
+        );
     }
 
     /// The live Xeon 6527P quote with MIGRATABLE set is refused for it,

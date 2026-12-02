@@ -23,7 +23,14 @@ use serde::Deserialize;
 
 use crate::{AttestationResult, VerifyError};
 
-/// The level a TDX posture names: Intel's matched TCB level.
+/// The level a TDX posture names since TDX-POSTURE (2026-12-01): the PCK
+/// certificate's SGX components and PCESVN and the TD report's
+/// `TEE_TCB_SVN`, judged against the baseline's Intel entries like SEV-SNP's
+/// against its AMD ones.
+pub const LEVEL_TDX: &str = "pck_and_tee_tcb_svn";
+
+/// The level a TDX posture named before TDX-POSTURE: Intel's matched level,
+/// Intel's verdict, its advisories each `behind`. Still read.
 pub const LEVEL_INTEL: &str = "intel_tcb_level";
 
 /// Which baseline a posture was judged against.
@@ -42,11 +49,13 @@ pub struct PostureAdvisory {
     pub id: String,
     /// `met`, `behind` or `no_value`.
     pub status: String,
-    /// SEV-SNP, `behind`: each component required and not met, with the
-    /// value required.
+    /// `behind`: each component (SEV-SNP: `fmc bl tee snp ucode`) or part
+    /// (TDX: `sgx` and `tdx` sixteen SVNs, `pcesvn`, `tdx_module` a module
+    /// id to its SVN) required and not met, with the value required.
     #[serde(default)]
-    pub missing: Option<BTreeMap<String, u8>>,
-    /// TDX: the service's baseline names it among the advisories of interest.
+    pub missing: Option<BTreeMap<String, serde_json::Value>>,
+    /// A TDX posture of before TDX-POSTURE: the service's baseline named it
+    /// among the advisories of interest.
     #[serde(default)]
     pub of_interest: bool,
 }
@@ -105,9 +114,11 @@ impl AttestationResult {
 /// platform is not affected). On SEV-SNP every bulletin of the service's
 /// baseline is listed, so an id must be listed `met`: `behind` is refused
 /// with the components missing, `no_value` and an id the baseline does not
-/// list are refused as unknown. On TDX the posture lists Intel's advisories
-/// for the matched level, each `behind`: an id listed is refused, one not
-/// listed is not an advisory of that level.
+/// list are refused as unknown. TDX the same way since TDX-POSTURE: every
+/// Intel entry of the baseline is listed, `met` on a covered FMSPC it does
+/// not name. A TDX posture of before (`intel_tcb_level`) listed Intel's
+/// advisories for the matched level, each `behind`: an id listed is refused,
+/// one not listed is not an advisory of that level.
 ///
 /// # Errors
 ///
@@ -128,18 +139,29 @@ pub fn refuse_advisories(result: &AttestationResult, ids: &[&str]) -> Result<(),
         match listed {
             Some(a) if a.status == "met" => {}
             Some(a) if a.status == "behind" => {
-                let missing = a
-                    .missing
-                    .as_ref()
-                    .map(|m| m.iter().map(|(c, v)| format!("{c}>={v}")).collect::<Vec<_>>().join(", "))
-                    .unwrap_or_default();
+                let missing = a.missing.as_ref().map(missing_text).unwrap_or_default();
                 return refuse(format!("{id}: the platform is behind ({missing})"));
             }
-            Some(_) => return refuse(format!("{id}: the baseline gives no value for this generation")),
+            Some(_) => return refuse(format!("{id}: the baseline gives no value for this generation or FMSPC")),
             None => return refuse(format!("{id}: not in the baseline the result was judged against")),
         }
     }
     Ok(())
+}
+
+/// `snp>=8`, `pcesvn>=13`, `sgx>=[8,8,2,...]`, `TDX_03>=9`: what is missing,
+/// each part with the value required.
+fn missing_text(m: &BTreeMap<String, serde_json::Value>) -> String {
+    let mut parts = Vec::new();
+    for (c, v) in m {
+        match v {
+            serde_json::Value::Object(modules) => {
+                parts.extend(modules.iter().map(|(id, svn)| format!("{id}>={svn}")));
+            }
+            other => parts.push(format!("{c}>={other}")),
+        }
+    }
+    parts.join(", ")
 }
 
 /// Require a **verified** result whose posture is `current`
@@ -249,20 +271,44 @@ mod tests {
         assert!(why.contains("carries no tcb_posture"), "{why}");
     }
 
-    /// TCB-POSTURE P5b: `--refuse-advisory` on TDX: an advisory Intel lists
-    /// for the level is refused, one it does not list passes.
+    /// TDX-POSTURE: `--refuse-advisory` on TDX, judged like SEV-SNP: the
+    /// lab TD (Xeon 6542Y) is refused on INTEL-SA-01439 with the parts it
+    /// lacks and on its TDX module's advisory with the module's SVN, passes
+    /// INTEL-SA-01379 (its FMSPC is not affected), and an id the baseline
+    /// does not list is refused.
     #[test]
-    fn refusing_an_advisory_on_tdx() {
+    fn tdx_posture_refusing_an_advisory_on_tdx() {
         let r = result_with(Some(fixture_case(
             "tdx_posture",
-            "software hardening needed, two advisories, one of interest",
+            "the lab TD (Xeon 6542Y, 2026-10-02) against the real baseline",
         )));
+        let why = refuse_advisories(&r, &["INTEL-SA-01439"]).expect_err("behind").to_string();
+        assert!(why.contains("INTEL-SA-01439: the platform is behind (sgx>=[5,5,2,2,6,1,0,5,"), "{why}");
+        let why = refuse_advisories(&r, &["INTEL-SA-01419"]).expect_err("behind").to_string();
+        assert!(why.contains("(TDX_01>=15)"), "{why}");
+        refuse_advisories(&r, &["INTEL-SA-01379"]).expect("not affected: met");
+        let why = refuse_advisories(&r, &["INTEL-SA-09999"]).expect_err("not listed").to_string();
+        assert!(why.contains("not in the baseline"), "{why}");
+        let current = result_with(Some(fixture_case(
+            "tdx_posture",
+            "the Xeon 6527P TD (2026-09-30) against the real baseline",
+        )));
+        assert_eq!(require_posture_current(&current).expect("current").level, LEVEL_TDX);
+    }
+
+    /// TDX-POSTURE: a stored TDX posture of before (`intel_tcb_level`) still
+    /// reads its old way: an advisory Intel listed is refused, one it did
+    /// not list passes.
+    #[test]
+    fn tdx_posture_a_posture_of_before_reads_its_old_way() {
+        let r = result_with(Some(serde_json::json!({
+            "baseline": null, "level": LEVEL_INTEL, "verdict": "behind",
+            "advisories": [{"id": "INTEL-SA-00001", "status": "behind", "of_interest": true}]
+        })));
         let why = refuse_advisories(&r, &["INTEL-SA-00001"]).expect_err("listed").to_string();
         assert!(why.contains("Intel lists it"), "{why}");
         refuse_advisories(&r, &["INTEL-SA-09999"]).expect("not an advisory of that level");
-        let advisories = r.advisories().expect("they read");
-        assert!(advisories.iter().any(|a| a.id == "INTEL-SA-00001" && a.of_interest));
-        assert!(advisories.iter().any(|a| a.id == "INTEL-SA-00002" && !a.of_interest));
+        assert!(r.advisories().expect("they read")[0].of_interest);
     }
 
     /// TCB-POSTURE P5b: `--require-posture current`: `current` passes,

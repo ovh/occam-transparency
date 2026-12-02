@@ -16,8 +16,11 @@
 //! (its posture's), judged by `occam_shared::tcb_baseline::snp_posture`
 //! against a baseline of that one bulletin built from the record's values:
 //! the one judging function, never a second. An Intel advisory is read from
-//! the posture verifier-svc already computed (Intel's advisory list for the
-//! matched TCB level). Information only: nothing here refuses anything.
+//! the posture verifier-svc already computed, which judges every Intel entry
+//! of the baseline like an AMD one since TDX-POSTURE (2026-12-01); one the
+//! baseline does not hold is vulnerable where Intel's standard TCB info lists
+//! it against the TD's level (`cpu_claims.intel_tcb.level.advisory_ids`),
+//! unknown otherwise. Information only: nothing here refuses anything.
 //! Blocking stays the policy modes of P8 against the baseline compiled into
 //! the decision plane.
 //!
@@ -43,7 +46,7 @@ use uuid::Uuid;
 
 use occam_shared::audit_client::AuditEntry;
 use occam_shared::tcb_baseline::{
-    self, AdvisoryStatus, AmdEntry, Baseline, Components, GenerationFix, TcbPosture,
+    self, AdvisoryStatus, AmdEntry, Baseline, Components, GenerationFix, Missing, TcbPosture, TdxLevel,
 };
 use occam_shared::types::{SnpTcbLevels, SnpTcbVersion};
 use occam_shared::{AuditAction, OccamErrorCode};
@@ -488,6 +491,8 @@ pub fn single_entry_baseline(r: &BulletinRecord) -> Baseline {
         issued: "1970-01-01".to_owned(),
         amd: vec![amd_entry_of(r)],
         intel_advisories_of_interest: Vec::new(),
+        tdx_platforms: BTreeMap::new(),
+        intel_tdx: Vec::new(),
         digest: String::new(),
     }
 }
@@ -509,6 +514,12 @@ pub struct LiveEnclave {
     pub posture: Option<TcbPosture>,
     /// The token's SEV-SNP levels, when it carries them.
     pub levels: Option<SnpTcbLevels>,
+    /// TDX: the level a posture judges, read from the token's
+    /// `cpu_claims.intel_tcb` (TDX-POSTURE).
+    pub tdx_level: Option<TdxLevel>,
+    /// TDX: the advisories Intel's standard TCB info lists against the
+    /// matched level (`cpu_claims.intel_tcb.level.advisory_ids`).
+    pub intel_advisories: Vec<String>,
     /// When.
     pub attested_at: DateTime<Utc>,
 }
@@ -527,6 +538,7 @@ struct LiveRow {
 
 impl From<LiveRow> for LiveEnclave {
     fn from(r: LiveRow) -> Self {
+        let intel = crate::rest::tcb_posture::intel_tcb_of(r.jwt.as_deref());
         Self {
             enclave_id: r.enclave_id,
             node_id: r.node_id,
@@ -536,6 +548,10 @@ impl From<LiveRow> for LiveEnclave {
             posture: r.tcb_posture.and_then(|p| serde_json::from_value(p.0).ok()),
             levels: crate::rest::tcb_posture::snp_tcb_of(r.jwt.as_deref())
                 .and_then(|v| serde_json::from_value(v).ok()),
+            tdx_level: intel.clone().and_then(|v| serde_json::from_value(v).ok()),
+            intel_advisories: intel
+                .and_then(|v| serde_json::from_value(v["level"]["advisory_ids"].clone()).ok())
+                .unwrap_or_default(),
             attested_at: r.attested_at,
         }
     }
@@ -577,7 +593,8 @@ pub struct ExposedEnclave {
     pub required: Option<Components>,
     /// What the level lacks, `vulnerable` only.
     pub missing: Option<Components>,
-    /// TDX: the advisories Intel lists against its level.
+    /// TDX: the advisories its posture lists behind, then those Intel's
+    /// standard TCB info lists against its level.
     pub advisories: Vec<String>,
     /// Its newest pass.
     pub last_attested_at: DateTime<Utc>,
@@ -606,10 +623,34 @@ pub fn judge(record: &BulletinRecord, single: Option<&Baseline>, e: &LiveEnclave
         if !e.tee_type.starts_with("TDX") {
             return None;
         }
+        // TDX-POSTURE: the posture verifier-svc computed judges every Intel
+        // entry of the baseline like an AMD one, so its status for this
+        // advisory is the exposure. An advisory the baseline does not hold is
+        // vulnerable where Intel's standard TCB info lists it against the
+        // TD's level, and unknown otherwise: that feed may lag Intel's newer
+        // evaluation, so its silence is not "met". A posture of before
+        // TDX-POSTURE (`intel_tcb_level`) listed Intel's advisories only.
+        let legacy = e.posture.as_ref().is_some_and(|p| p.level == tcb_baseline::LEVEL_INTEL);
+        let listed = e.posture.as_ref().and_then(|p| p.advisories.iter().find(|a| a.id == record.id));
         if let Some(p) = &e.posture {
-            out.advisories = p.advisories.iter().map(|a| a.id.clone()).collect();
-            out.status = if out.advisories.contains(&record.id) { EnclaveExposure::Vulnerable } else { EnclaveExposure::Met };
+            out.advisories =
+                p.advisories.iter().filter(|a| a.status == AdvisoryStatus::Behind).map(|a| a.id.clone()).collect();
         }
+        for id in &e.intel_advisories {
+            if !out.advisories.contains(id) {
+                out.advisories.push(id.clone());
+            }
+        }
+        let status = listed.map(|a| a.status);
+        out.status = if status == Some(AdvisoryStatus::Behind)
+            || (status.is_none() && e.intel_advisories.contains(&record.id))
+        {
+            EnclaveExposure::Vulnerable
+        } else if status == Some(AdvisoryStatus::Met) || (status.is_none() && legacy) {
+            EnclaveExposure::Met
+        } else {
+            EnclaveExposure::Unknown
+        };
         return Some(out);
     }
     if !e.tee_type.starts_with("SEV_SNP") {
@@ -627,7 +668,7 @@ pub fn judge(record: &BulletinRecord, single: Option<&Baseline>, e: &LiveEnclave
         Some(a) if a.status == AdvisoryStatus::Met => out.status = EnclaveExposure::Met,
         Some(a) if a.status == AdvisoryStatus::Behind => {
             out.status = EnclaveExposure::Vulnerable;
-            out.missing = a.missing;
+            out.missing = a.missing.as_ref().and_then(Missing::snp);
         }
         _ => {}
     }
@@ -740,7 +781,12 @@ pub fn action_of(record: &BulletinRecord, list: &[ExposedEnclave]) -> BulletinAc
 #[must_use]
 pub fn baseline_holds(b: &Baseline, r: &BulletinRecord) -> (bool, bool) {
     if r.vendor == "intel" {
-        return (b.intel_advisories_of_interest.contains(&r.id), false);
+        // TDX-POSTURE: an Intel advisory is held as an entry with its levels,
+        // or named among the advisories of interest. The record states no
+        // level (Intel's advisory gives none: they are read from Intel's TCB
+        // info), so it never differs from the entry.
+        let held = b.intel_tdx.iter().any(|e| e.id == r.id) || b.intel_advisories_of_interest.contains(&r.id);
+        return (held, false);
     }
     let Some(entry) = b.amd.iter().find(|e| e.id == r.id) else { return (false, false) };
     let mut differs = r.cves.iter().any(|c| !entry.cves.contains(&c.id))
@@ -1114,6 +1160,10 @@ pub fn keep_subjects(loaded: &Loaded, baseline: Option<&Baseline>) -> Vec<String
             keep.extend(e.cves.iter().cloned());
         }
         keep.extend(b.intel_advisories_of_interest.iter().cloned());
+        for e in &b.intel_tdx {
+            keep.insert(e.id.clone());
+            keep.extend(e.cves.iter().cloned());
+        }
     }
     for stored in &loaded.records {
         let r = &stored.record;
@@ -1504,14 +1554,38 @@ pub mod tests {
             platform_id: Some(platform.repeat(64)),
             posture,
             levels: lv,
+            tdx_level: None,
+            intel_advisories: Vec::new(),
             attested_at: now(),
         }
     }
 
-    fn tdx(n: u128, advisories: &[&str]) -> LiveEnclave {
+    /// A TD whose posture is judged against the embedded baseline (the lab
+    /// TD's level, Xeon 6542Y), Intel's standard feed listing `intel`.
+    fn tdx(n: u128, level: TdxLevel, intel: &[&str]) -> LiveEnclave {
         let mut e = enclave(n, "TDX", None, None, "9");
-        e.posture = Some(tcb_baseline::tdx_posture(None, "OutOfDate", &advisories.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>()));
+        e.posture = Some(tcb_baseline::tdx_posture(tcb_baseline::embedded(), &level));
+        e.tdx_level = Some(level);
+        e.intel_advisories = intel.iter().map(|s| (*s).to_owned()).collect();
         e
+    }
+
+    fn lab_6542y() -> TdxLevel {
+        TdxLevel {
+            fmspc: "b0c06f000000".into(),
+            pce_svn: 11,
+            sgx_tcb_components: vec![4, 4, 2, 2, 4, 1, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0],
+            tee_tcb_svn: Some("0c010400000000000000000000000000".into()),
+        }
+    }
+
+    fn gnr_6527p() -> TdxLevel {
+        TdxLevel {
+            fmspc: "70a06d070000".into(),
+            pce_svn: 13,
+            sgx_tcb_components: vec![8, 8, 2, 2, 7, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0],
+            tee_tcb_svn: Some("09030800000000000000000000000000".into()),
+        }
     }
 
     /// TCB-POSTURE Q9d: a record as the watch writes it is taken, AMD and Intel.
@@ -1610,15 +1684,37 @@ pub mod tests {
         assert_eq!(exposure_of(&[]).state, "no_enclave");
     }
 
-    /// TCB-POSTURE Q9d: an Intel advisory is read from the posture the
-    /// verifier computed: listed against a TD's level is vulnerable.
+    /// TCB-POSTURE Q9d, TDX-POSTURE: an Intel advisory the baseline holds is
+    /// read from the posture the verifier computed against it (the lab TD
+    /// behind on INTEL-SA-01439, the Xeon 6527P meeting it); one it does not
+    /// hold is vulnerable where Intel's standard feed lists it against the
+    /// TD's level and unknown where it does not, never met for its silence.
     #[test]
-    fn tcb_posture_q9d_intel_exposure_reads_the_verifiers_list() {
-        let r = record(&intel_01580());
-        let live = [tdx(1, &["INTEL-SA-01580", "INTEL-SA-00837"]), tdx(2, &["INTEL-SA-00837"]), enclave(3, "SEV_SNP", Some("Turin"), None, "a")];
-        let list: Vec<ExposedEnclave> = live.iter().filter_map(|e| judge(&r, None, e)).collect();
+    fn tdx_posture_intel_exposure_reads_the_posture_then_intels_list() {
+        let mut held = record(&intel_01580());
+        held.id = "INTEL-SA-01439".into();
+        let live = [tdx(1, lab_6542y(), &[]), tdx(2, gnr_6527p(), &[]), enclave(3, "SEV_SNP", Some("Turin"), None, "a")];
+        let list: Vec<ExposedEnclave> = live.iter().filter_map(|e| judge(&held, None, e)).collect();
         assert_eq!(list.iter().map(|e| e.status).collect::<Vec<_>>(), [EnclaveExposure::Vulnerable, EnclaveExposure::Met]);
+        assert!(list[0].advisories.contains(&"INTEL-SA-01439".to_owned()), "{:?}", list[0].advisories);
+        assert_eq!(action_of(&held, &list).kind, "patch_required");
+
+        let r = record(&intel_01580());
+        let live = [tdx(1, lab_6542y(), &["INTEL-SA-01580", "INTEL-SA-00837"]), tdx(2, gnr_6527p(), &["INTEL-SA-00837"])];
+        let list: Vec<ExposedEnclave> = live.iter().filter_map(|e| judge(&r, None, e)).collect();
+        assert_eq!(list.iter().map(|e| e.status).collect::<Vec<_>>(), [EnclaveExposure::Vulnerable, EnclaveExposure::Unknown]);
         assert_eq!(action_of(&r, &list).kind, "patch_required");
+
+        // A stored posture of before TDX-POSTURE: Intel's list was the posture.
+        let mut old = enclave(4, "TDX", None, None, "9");
+        old.posture = Some(TcbPosture {
+            baseline: None,
+            generation: None,
+            level: tcb_baseline::LEVEL_INTEL.to_owned(),
+            verdict: PostureVerdict::Behind,
+            advisories: Vec::new(),
+        });
+        assert_eq!(judge(&r, None, &old).map(|e| e.status), Some(EnclaveExposure::Met));
     }
 
     /// TCB-POSTURE Q9d: `in_baseline` is computed: the bulletin in service
@@ -1644,6 +1740,9 @@ pub mod tests {
         assert_eq!(effective_status(true, true, Some(&click)), "approved_for_baseline");
         assert_eq!(effective_status(false, false, None), "new");
         assert_eq!(baseline_holds(b, &record(&intel_01580())), (false, false));
+        let mut held = record(&intel_01580());
+        held.id = "INTEL-SA-01442".into();
+        assert_eq!(baseline_holds(b, &held), (true, false), "an Intel entry of the baseline");
     }
 
     /// TCB-POSTURE Q9d: the default view hides the archived, sorts the most

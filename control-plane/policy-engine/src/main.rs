@@ -1266,7 +1266,7 @@ mod tests {
         let posture = occam_shared::tcb_baseline::TcbPosture {
             baseline: None,
             generation: None,
-            level: occam_shared::tcb_baseline::LEVEL_INTEL.to_owned(),
+            level: occam_shared::tcb_baseline::LEVEL_TDX.to_owned(),
             verdict: occam_shared::tcb_baseline::PostureVerdict::Unknown,
             advisories: Vec::new(),
         };

@@ -2111,6 +2111,7 @@ pub mod tests {
             match r {
                 EnclaveRole::K8sNode
                 | EnclaveRole::CvmImage
+                | EnclaveRole::CvmChImage
                 | EnclaveRole::CvmNovaImage
                 | EnclaveRole::CvmNova
                 | EnclaveRole::CvmAgent
@@ -2891,6 +2892,12 @@ pub mod tests {
         assert_eq!(doc["tcb_baseline"]["revision"], b.revision);
         assert_eq!(doc["tcb_baseline"]["right_firmware"], serde_json::to_value(b.right_firmware()).expect("JSON"));
         assert_eq!(doc["tcb_baseline"]["amd"], serde_json::to_value(&b.amd).expect("JSON"));
+        // TDX-POSTURE: the Intel entries, the FMSPCs they cover and the right
+        // TCB per FMSPC, published as the AMD ones are.
+        assert_eq!(doc["tcb_baseline"]["intel_tdx"], serde_json::to_value(&b.intel_tdx).expect("JSON"));
+        assert_eq!(doc["tcb_baseline"]["tdx_platforms"], serde_json::to_value(&b.tdx_platforms).expect("JSON"));
+        assert_eq!(doc["tcb_baseline"]["right_tdx"], serde_json::to_value(b.right_tdx()).expect("JSON"));
+        assert!(!b.intel_tdx.is_empty(), "revision 3 holds Intel entries");
         for path in ["/eat/profile/v2", "/eat/profile/v3"] {
             let (_, _, _, profile) = served(path).await;
             assert_eq!(profile["tcb_posture"], well_known::tcb_posture_description(), "{path}");

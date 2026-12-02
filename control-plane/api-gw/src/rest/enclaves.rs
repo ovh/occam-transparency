@@ -103,13 +103,16 @@ pub struct EnclaveResponse {
     /// Human-readable name (node_id).
     pub name: String,
     pub node_id: String,
-    /// What the enclave is: `k8s_node`, `cvm_image`, `cvm_nova_image`,
-    /// `cvm_nova`, `cvm_agent`, `disk_bound_node`, `lab` or `unknown` (ENC-ROLE,
-    /// 2026-10-21; `cvm_image`, `cvm` until then, and `cvm_nova` and
-    /// `cvm_nova_image`, an occam-image cVM launched by OpenStack Nova, since
-    /// 2026-11-26; `cvm_agent`, a confidential VM of the customer's own image
-    /// with the agent installed, on any hypervisor, since 2026-11-29). Each says the platform and its protection. **Derived from the node name and the
-    /// tenant's secrets, not attested**: `occam_shared::enclave_role`, read
+    /// What the enclave is: `k8s_node`, `cvm_image`, `cvm_ch_image`,
+    /// `cvm_nova_image`, `cvm_nova`, `cvm_agent`, `disk_bound_node`, `lab` or
+    /// `unknown` (ENC-ROLE, 2026-10-21; `cvm_image`, `cvm` until then, and
+    /// `cvm_nova` and `cvm_nova_image`, an occam-image cVM launched by
+    /// OpenStack Nova, since 2026-11-26; `cvm_agent`, a confidential VM of the
+    /// customer's own image with the agent installed, on any hypervisor, since
+    /// 2026-11-29; `cvm_ch_image`, an occam-image cVM whose measurement is a
+    /// Cloud Hypervisor launch's, since 2026-12-01). Each says the platform
+    /// and its protection. **Derived from the node name, the tenant's secrets
+    /// and its whitelist, not attested**: `occam_shared::enclave_role`, read
     /// when listed, a label for a person and never a fact a decision rests on.
     pub role: EnclaveRole,
     pub tee_type: String,
@@ -1423,11 +1426,12 @@ impl EnclaveRow {
     /// its role or its custody.
     fn into_response(self, joins: &K8sJoins, custodies: &KeyCustodies) -> EnclaveResponse {
         let row = self;
+        let measurement = row.passed_jwt.as_deref().and_then(result_measurement);
         EnclaveResponse {
             key_custody: custodies.custody(row.policy_id, row.evaluated_policy_id),
             id: row.id,
             tenant_id: row.tenant_id,
-            role: joins.role(row.tenant_id, Some(&row.node_id)),
+            role: joins.role(row.tenant_id, Some(&row.node_id), measurement.as_deref()),
             name: row.node_id.clone(),
             node_id: row.node_id,
             region: row.region,
@@ -1439,7 +1443,7 @@ impl EnclaveRow {
             policy_name: row.policy_name,
             evaluated_policy_id: row.evaluated_policy_id,
             evaluated_policy_name: row.evaluated_policy_name,
-            measurement: row.passed_jwt.as_deref().and_then(result_measurement),
+            measurement,
             tcb_posture: posture_of(row.passed_posture),
             created_at: row.created_at,
             updated_at: row.updated_at,
@@ -2038,6 +2042,17 @@ mod role_tests {
             let json = serde_json::to_value(row(node).into_response(joins, &KeyCustodies::default())).unwrap();
             assert_eq!(json["role"], want, "{node}");
         }
+        // CH-ROLE (2026-12-01): the same image node whose newest passing
+        // result names one of its tenant's Cloud Hypervisor values.
+        let m = "b3".repeat(48);
+        let ch = K8sJoins::from_fact_rows([(uuid::Uuid::nil(), m.clone(), "cloud_hypervisor".to_string())]);
+        let payload = serde_json::json!({ "cpu_claims": { "measurement": m } }).to_string();
+        let mut r = row(IMAGE_NODE);
+        r.passed_jwt = Some(format!("e30.{}.c2ln", occam_shared::crypto::base64url_encode(payload.as_bytes())));
+        let json = serde_json::to_value(r.into_response(&ch, &KeyCustodies::default())).unwrap();
+        assert_eq!((json["role"].as_str(), json["measurement"].as_str()), (Some("cvm_ch_image"), Some(m.as_str())));
+        let json = serde_json::to_value(row(IMAGE_NODE).into_response(&ch, &KeyCustodies::default())).unwrap();
+        assert_eq!(json["role"], "cvm_image", "never passed: no measurement, no Cloud Hypervisor fact");
     }
 
     /// The listing and the detail carry the measurement the enclave's newest

@@ -55,11 +55,18 @@ pub const MAX_BODY: usize = 64 * 1024;
 /// No report received for longer than this: `late` (26 h: a daily timer
 /// with up to an hour of random delay, and an hour of slack).
 pub const LATE_AFTER_SECS: i64 = 26 * 3600;
-/// The five sources, in the tool's order.
-pub const SOURCES: [&str; 5] = ["nvd", "cve", "amd-index", "amd-bulletin", "intel-csaf"];
+/// The six sources, in the tool's order: `intel-pcs`, Intel's TDX TCB info
+/// published early, since TDX-POSTURE (2026-12-01).
+pub const SOURCES: [&str; 6] = ["nvd", "cve", "amd-index", "amd-bulletin", "intel-csaf", "intel-pcs"];
 /// The hosts a source address may name: the watch's `ALLOWED_HOSTS`.
-pub const SOURCE_HOSTS: [&str; 5] =
-    ["services.nvd.nist.gov", "cveawg.mitre.org", "www.amd.com", "api.github.com", "raw.githubusercontent.com"];
+pub const SOURCE_HOSTS: [&str; 6] = [
+    "services.nvd.nist.gov",
+    "cveawg.mitre.org",
+    "www.amd.com",
+    "api.github.com",
+    "raw.githubusercontent.com",
+    "api.trustedservices.intel.com",
+];
 /// The states a report may carry (`run_state` in the tool).
 pub const REPORT_STATES: [&str; 5] = ["current", "proposals_pending", "degraded", "unreachable", "disabled_air_gap"];
 /// The kinds of a source's error (`ERROR_KINDS` in the tool).
@@ -268,7 +275,7 @@ pub struct WatchReport {
     pub baseline_revision: u32,
     /// The timer's next run, as systemd computed it.
     pub next_run_at: Option<DateTime<Utc>>,
-    /// The five sources.
+    /// The six sources.
     pub sources: Vec<WatchSource>,
     /// Proposals pending review.
     pub proposals_pending: u32,
@@ -805,7 +812,8 @@ mod tests {
                 src("intel-csaf", &[
                     "https://api.github.com/repos/intel/security-center/contents/advisories",
                     "https://raw.githubusercontent.com/intel/security-center/main/advisories/"
-                ])
+                ]),
+                src("intel-pcs", &["https://api.trustedservices.intel.com/tdx/certification/v4/tcb"])
             ],
             "proposals_pending": 2,
             "proposals": [ { "id": "AMD-SB-3059", "kind": "revision" }, { "id": "INTEL-SA-01580", "kind": "intel" } ],

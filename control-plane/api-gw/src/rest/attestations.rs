@@ -33,7 +33,7 @@ use crate::middleware::auth::AuthIdentity;
 use crate::middleware::tenant_ctx::TenantCtx;
 use crate::AppState;
 
-use super::enclave_roles::K8sJoins;
+use super::enclave_roles::{EnclaveMeasurements, K8sJoins};
 use super::error_response;
 
 /// Pagination parameters.
@@ -110,12 +110,14 @@ pub struct AttestationResponse {
     pub enclave_id: Uuid,
     /// Enclave display name (node_id).
     pub enclave_name: Option<String>,
-    /// What the attested enclave is: `k8s_node`, `cvm_image`,
+    /// What the attested enclave is: `k8s_node`, `cvm_image`, `cvm_ch_image`,
     /// `cvm_nova_image`, `cvm_nova`, `cvm_agent`, `disk_bound_node`, `lab` or
     /// `unknown` (ENC-ROLE, 2026-10-21; `cvm_nova_image` since 2026-11-26,
-    /// `cvm_agent` since 2026-11-29), `unknown` too when the
-    /// enclave no longer exists. **Derived from the node name and the
-    /// tenant's secrets, not attested**: `occam_shared::enclave_role`, read
+    /// `cvm_agent` since 2026-11-29, `cvm_ch_image` since 2026-12-01),
+    /// `unknown` too when the enclave no longer exists. The enclave's role,
+    /// read from its newest passing result's measurement, not this record's.
+    /// **Derived from the node name, the tenant's secrets and its whitelist,
+    /// not attested**: `occam_shared::enclave_role`, read
     /// when listed, and in no signed result.
     pub role: EnclaveRole,
     /// Owning tenant.
@@ -508,8 +510,13 @@ async fn list_attestations(
                 Ok(joins) => joins,
                 Err(e) => return super::read_unavailable("enclaves' roles", &e),
             };
+            let enclaves: Vec<Uuid> = rows.iter().map(|r| r.enclave_id).collect();
+            let passes = match EnclaveMeasurements::read(&state.db, &enclaves).await {
+                Ok(passes) => passes,
+                Err(e) => return super::read_unavailable("enclaves' roles", &e),
+            };
             let items: Vec<AttestationResponse> =
-                rows.into_iter().map(|row| row.into_response(&joins)).collect();
+                rows.into_iter().map(|row| row.into_response(&joins, &passes)).collect();
             (
                 StatusCode::OK,
                 Json(PaginatedResponse {
@@ -568,7 +575,11 @@ async fn get_attestation(
                 Ok(joins) => joins,
                 Err(e) => return super::read_unavailable("enclave's role", &e),
             };
-            let resp: AttestationResponse = row.into_response(&joins);
+            let passes = match EnclaveMeasurements::read(&state.db, &[row.enclave_id]).await {
+                Ok(passes) => passes,
+                Err(e) => return super::read_unavailable("enclave's role", &e),
+            };
+            let resp: AttestationResponse = row.into_response(&joins, &passes);
             (StatusCode::OK, Json(resp)).into_response()
         }
         Ok(None) => error_response(
@@ -915,16 +926,17 @@ struct AttestationRow {
 }
 
 impl AttestationRow {
-    /// The response, its `role` the enclave's, derived from its node id and
-    /// `joins`, the tenant's k8s join secrets: no other way to build one, so
-    /// no handler can list a record without its role.
-    fn into_response(self, joins: &K8sJoins) -> AttestationResponse {
+    /// The response, its `role` the enclave's, derived from its node id,
+    /// `joins`, the tenant's facts, and `passes`, the measurement of the
+    /// enclave's newest passing result: no other way to build one, so no
+    /// handler can list a record without its role.
+    fn into_response(self, joins: &K8sJoins, passes: &EnclaveMeasurements) -> AttestationResponse {
         let row = self;
         let fail_code = occam_shared::fail_code::of_record(row.passed, row.fail_reason.as_deref());
         AttestationResponse {
             id: row.id,
             enclave_id: row.enclave_id,
-            role: joins.role(row.tenant_id, row.enclave_name.as_deref()),
+            role: joins.role(row.tenant_id, row.enclave_name.as_deref(), passes.of(row.enclave_id)),
             enclave_name: row.enclave_name,
             tenant_id: row.tenant_id,
             tee_type: normalize_tee_type(&row.tee_type),
@@ -1033,12 +1045,12 @@ mod purge_tests {
 
 #[cfg(test)]
 mod response_tests {
-    use super::{AttestationResponse, AttestationRow, K8sJoins};
+    use super::{AttestationResponse, AttestationRow, EnclaveMeasurements, K8sJoins};
     use occam_shared::fail_code::FailCode;
 
     /// A record's response, under no join secret.
     fn respond(row: AttestationRow) -> AttestationResponse {
-        row.into_response(&K8sJoins::default())
+        row.into_response(&K8sJoins::default(), &EnclaveMeasurements::default())
     }
 
     /// The reason attest.rs records reaches the API, and a pass carries none.
@@ -1086,7 +1098,7 @@ mod response_tests {
             ..record(true, None)
         };
         let joins = K8sJoins::from_rows([(uuid::Uuid::nil(), "0123456789ab-k8s-join".to_string())]);
-        let k8s = with_node(Some(NODE)).into_response(&joins);
+        let k8s = with_node(Some(NODE)).into_response(&joins, &EnclaveMeasurements::default());
         assert_eq!(serde_json::to_value(&k8s).unwrap()["role"], "k8s_node");
         let cvm = respond(with_node(Some(NODE)));
         assert_eq!(serde_json::to_value(&cvm).unwrap()["role"], "cvm_image");
@@ -1094,8 +1106,22 @@ mod response_tests {
         assert_eq!(serde_json::to_value(&lab).unwrap()["role"], "lab");
         let agent = respond(with_node(Some("N_occam-vm-krillbox-1-0123456789ab_7ae8d0156fe927a1f7fe4cab0c0f88ac")));
         assert_eq!(serde_json::to_value(&agent).unwrap()["role"], "cvm_agent");
-        let gone = with_node(None).into_response(&joins);
+        let gone = with_node(None).into_response(&joins, &EnclaveMeasurements::default());
         assert_eq!(serde_json::to_value(&gone).unwrap()["role"], "unknown");
+        // CH-ROLE (2026-12-01): the record's enclave's newest passing
+        // measurement is one of its tenant's Cloud Hypervisor values: the
+        // record carries `cvm_ch_image`, a failed record of it too.
+        let m = "b3".repeat(48);
+        let ch = K8sJoins::from_fact_rows([(uuid::Uuid::nil(), m.clone(), "cloud_hypervisor".to_string())]);
+        let payload = serde_json::json!({ "cpu_claims": { "measurement": m } }).to_string();
+        let jwt = format!("e30.{}.c2ln", occam_shared::crypto::base64url_encode(payload.as_bytes()));
+        let passes = EnclaveMeasurements::from_rows([(uuid::Uuid::nil(), Some(jwt))]);
+        let failed = AttestationRow { enclave_name: Some(NODE.to_owned()), ..record(false, Some("refused")) };
+        assert_eq!(failed.enclave_id, uuid::Uuid::nil(), "the fixture's enclave");
+        let r = failed.into_response(&ch, &passes);
+        assert_eq!(serde_json::to_value(&r).unwrap()["role"], "cvm_ch_image");
+        let r = with_node(Some(NODE)).into_response(&ch, &EnclaveMeasurements::default());
+        assert_eq!(serde_json::to_value(&r).unwrap()["role"], "cvm_image", "never passed");
     }
 
     /// A record of `passed`, recorded with `fail_reason`.
@@ -1585,7 +1611,7 @@ mod pg_integration {
                 .map_err(|e| format!("page {filter:?}: {e}"))?;
             let codes: Vec<Option<FailCode>> = listed
                 .into_iter()
-                .map(|row| row.into_response(&K8sJoins::default()).fail_code)
+                .map(|row| row.into_response(&K8sJoins::default(), &EnclaveMeasurements::default()).fail_code)
                 .collect();
             let every_code_wanted = filter
                 .fail_code
