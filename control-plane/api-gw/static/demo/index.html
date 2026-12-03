@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-3gaqFRgJrPyNN+l3JmF1xW5TDMpZTSFZ8e2Y3ataRPA=' 'sha256-Sg1ZSJ6wEz5aVZRUX88NxXgiQfFGaWfRpyGZHgTiM68='; style-src 'sha256-6ka2Kg2x6ztT/cFi9LeKsw4ZM4ZcXEdanGD2a5dXuAo=' 'sha256-F4N+0fD8AXO5fJF5ZDkQLBJC7ooiFrZP8unKnZyfQzk='; img-src data:; font-src data:; connect-src 'self' https://occam-eu-west-gra.occam-lab.ovh; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-iXj0bdKk2DUKRhoHAI/CotUctSayFGhfi34Y5DGxMYE=' 'sha256-Sg1ZSJ6wEz5aVZRUX88NxXgiQfFGaWfRpyGZHgTiM68='; style-src 'sha256-6ka2Kg2x6ztT/cFi9LeKsw4ZM4ZcXEdanGD2a5dXuAo=' 'sha256-F4N+0fD8AXO5fJF5ZDkQLBJC7ooiFrZP8unKnZyfQzk='; img-src data:; font-src data:; connect-src 'self' https://occam-eu-west-gra.occam-lab.ovh; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <title>oCCAM · démo publique · public demo</title>
 <style>
@@ -3062,9 +3062,9 @@ EOF</pre>
   var DEMO_CVMS = {
     snp: {
       label: "AMD SEV-SNP", teeType: "SEV_SNP", feedTee: "SEV-SNP",
-      image: "4a8150f45629",
-      measurement: "d9a8d37e2cccf6fe04ca58676afa6eb1750aab53d5c06aeba5eb037281bb8253f526b1246cb89de8f66891fa6fe23d02",
-      rootHash: "7e34c7d5745c6271139a69fb8b6db8d380b7a1a12e73cda498d20cd64753085b",
+      image: "f19d54c223f9",
+      measurement: "bf4fd00ede349ce993aa51371af5ba83562e3dcd4f6548d689a0f2f4aaeb99ffe2d28424616e2cccbc164538d9c770a0",
+      rootHash: "b78c9a03a21199e4c1b6b66d60f870c075d5d6306d5ab6b8f3e24496f6b1f57f",
       keyMode: "customer",
       // The relay (DEMO-6): in this image; the page asks it at relayPath.
       relay: true, relayPath: "/demo/v1/attest",
@@ -3085,9 +3085,9 @@ EOF</pre>
     },
     tdx: {
       label: "Intel TDX", teeType: "TDX", feedTee: "TDX",
-      image: "f381bbf4879c",
-      measurement: "845401cbefe76e05fa1677483cc9ec1190abc6ef25dffabbf43db99f490bad471b0bb4a90a9006459c777353e8f69148",
-      rootHash: "42cc62944519231b3b146f922e9a2b55d620a1ec586ea6db53b995372f6bd86b",
+      image: "e8c8e2d69c5c",
+      measurement: "d328703ad20a32ca1aa15720d954357caaefc69b5a15bd639d01d3e135d1a3ed450ba6a533ac0758fbb4a99796205feb",
+      rootHash: "54a538c7fb055f76202a473441a34496a1c5a082ad77c744f534b9520bb5741d",
       keyMode: "customer",
       // The relay (2026-11-02, the user's decision: Q-D-11 decided, a relay in the TD): the TD pinned
       // here was built by tools/demo-cvms.py migrate-customer tdx that day, with the relay, and pinned by
@@ -3128,10 +3128,10 @@ EOF</pre>
     relay: { path: "/demo/v1/k8s/attest", namespace: "occam-demo", container: "relay",
       image: "sha256:23feba73017a2afd935c5729b0d6e7a76009bc311abe6c48ec2aac76a64be69f", domain: "occam/demo-k8s-visitor/v1" },
     pools: [
-      { id: "snp", label: "AMD SEV-SNP", teeType: "SEV_SNP", feedTee: "SEV-SNP", image: "72f3cc167634", profile: "snp-epyc-v4-4c-8g",
-        measurement: "5e8bcd122ed219d9cab673947b186959d9789132074a1a54543a5a33441333fe3fdc46721bc1bcce37d93daca50a065c" },
-      { id: "tdx", label: "Intel TDX", teeType: "TDX", feedTee: "TDX", image: "479d37cc3bfe", profile: "tdx-u2510-4c-8g",
-        measurement: "4b895bc246b076c5049c87e64f3964f19937d4f78e5ad4b4a458ebd27eabb274e1c59d3800168739ff3eb86ea9ed8edc" }
+      { id: "snp", label: "AMD SEV-SNP", teeType: "SEV_SNP", feedTee: "SEV-SNP", image: "14b80fe324d5", profile: "snp-epyc-v4-4c-8g",
+        measurement: "d2234b17938c94d7ea1d2e0515c34fde2a6b65694d7f9de3878f5754f99a9db88b6cf5be55d42ae8af1e144fac766eef" },
+      { id: "tdx", label: "Intel TDX", teeType: "TDX", feedTee: "TDX", image: "b5e664306c25", profile: "tdx-u2510-4c-8g",
+        measurement: "04ac26452d1c8314b4d28764f2fcb56eb0ba9603f097cfc65e5dd3f78c25f226724375d4b5c454c3b9429f60aa685771" }
     ]
   };
   // French by default, whatever the browser's language says (the user's request of 2026-10-15);
