@@ -454,6 +454,17 @@ pub struct EnrollRequest {
     /// Requires `encryption_pubkey`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encryption_pubkey_xwing: Option<Vec<u8>>,
+    /// The enclave's MLKEM1024-P384 public key (1665 bytes), registered
+    /// beside the P-256 and X-Wing keys since 2026-12-02 (lot PQ-4-KEM, the
+    /// user's decision "ML-KEM-1024 instead of 768"): a release wraps to it
+    /// with [`crate::secret_wrap`] v3, never v2 or v1 then.
+    ///
+    /// SECURITY: covered with the other keys by the enrolment binding v4
+    /// ([`crate::enrolment_binding::enrolment_binding_v4`]), each key
+    /// length-prefixed. Absent for an agent of before, whose binding stays v3
+    /// or v2. Requires `encryption_pubkey`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encryption_pubkey_mlkem1024p384: Option<Vec<u8>>,
     /// Bootstrap token signe HMAC-SHA256 - requis pour l'auto-provisioning.
     ///
     /// Format : "<payload_b64url>.<sig_hex>" ou le payload encode au moins
@@ -1173,6 +1184,17 @@ pub struct AttestationClaims {
     /// skipped when absent, so a result without it keeps its bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enclave_encryption_key_xwing: Option<String>,
+    /// The enclave's MLKEM1024-P384 public key (1665 bytes, base64url),
+    /// present only when the attestation quote committed to it beside the
+    /// other keys (`occam_shared::attest_binding::committed_keys`) and the
+    /// service held it to the key registered at enrolment (2026-12-02, lot
+    /// PQ-4-KEM).
+    ///
+    /// A share releaser wraps to it with `secret_wrap` v3 whenever it is
+    /// present, never v2 or v1 then. Absent for an agent of before; the claim
+    /// is skipped when absent, so a result without it keeps its bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enclave_encryption_key_mlkem1024p384: Option<String>,
     /// Audience : les Relying Parties auxquels ce resultat est destine.
     ///
     /// SECURITY : son absence n'etait pas qu'un manque d'interoperabilite.
@@ -2177,6 +2199,11 @@ pub struct MtlsIdentity {
     /// registered beside the P-256 one, bound with it by the enrolment
     /// binding v3. In memory only, zeroized on drop, redacted by `Debug`.
     pub encryption_xwing_seed: Option<[u8; 32]>,
+    /// The 32-byte seed of the MLKEM1024-P384 key a released secret is
+    /// wrapped to with `secret_wrap` v3 (2026-12-02, lot PQ-4-KEM): its public
+    /// half was registered beside the others, bound with them by the
+    /// enrolment binding v4. In memory only, redacted by `Debug`.
+    pub encryption_mlkem1024p384_seed: Option<[u8; 32]>,
 }
 
 impl fmt::Debug for MtlsIdentity {

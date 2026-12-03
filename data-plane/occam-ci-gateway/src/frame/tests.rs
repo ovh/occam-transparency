@@ -1,7 +1,8 @@
 //! The framing and HPKE under it, held to the published vectors
 //! (`tests/fixtures/hpke_ohttp_vectors.json`, copied by
-//! `tools/testdata/ci-gateway-vectors.py`): RFC 9180's for the gateway's
-//! suite and two others, RFC 9458's Appendix A byte for byte, and the `ohttp`
+//! `tools/testdata/ci-gateway-vectors.py`): `draft-ietf-hpke-pq-05` A.6 for
+//! the gateway's one suite, RFC 9180's for three classical suites the
+//! framing is held on, RFC 9458's Appendix A byte for byte, and the `ohttp`
 //! crate in both directions on the suites it supports.
 
 use super::*;
@@ -34,7 +35,7 @@ fn clamp_x25519(mut k: Vec<u8>) -> Vec<u8> {
     k
 }
 
-fn rfc9180_one<A: hpke::aead::Aead, K: hpke::Kem>(v: &serde_json::Value) {
+fn rfc9180_one<A: hpke::aead::Aead, F: hpke::kdf::Kdf, K: hpke::Kem>(v: &serde_json::Value) {
     let (sk_derived, pk_derived) = K::derive_keypair(&hx(&v["ikmR"]));
     let published = hx(&v["skRm"]);
     let expected = if v["kem_id"].as_u64() == Some(32) { clamp_x25519(published) } else { published };
@@ -42,8 +43,7 @@ fn rfc9180_one<A: hpke::aead::Aead, K: hpke::Kem>(v: &serde_json::Value) {
     assert_eq!(pk_derived.to_bytes().to_vec(), hx(&v["pkRm"]));
     let sk = K::PrivateKey::from_bytes(&hx(&v["skRm"])).expect("skRm");
     let enc = K::EncappedKey::from_bytes(&hx(&v["enc"])).expect("enc");
-    let mut ctx = hpke::setup_receiver::<A, hpke::kdf::HkdfSha256, K>(&hpke::OpModeR::Base, &sk, &enc, &hx(&v["info"]))
-        .expect("SetupBaseR");
+    let mut ctx = hpke::setup_receiver::<A, F, K>(&hpke::OpModeR::Base, &sk, &enc, &hx(&v["info"])).expect("SetupBaseR");
     for e in v["encryptions"].as_array().expect("encryptions") {
         assert_eq!(ctx.open(&hx(&e["ct"]), &hx(&e["aad"])).expect("Open"), hx(&e["pt"]));
     }
@@ -55,49 +55,53 @@ fn rfc9180_one<A: hpke::aead::Aead, K: hpke::Kem>(v: &serde_json::Value) {
     }
 }
 
-/// RFC 9180's vectors through the `hpke` crate, the calls `open` makes:
-/// DHKEM(P-256) with the gateway's KDF and AEAD (the key schedule and
-/// AES-256-GCM of the one suite), P-256 with AES-128-GCM (A.3.1), X25519
-/// (A.1.1). The gateway's KEM is X-Wing, held to its own vectors below.
+/// RFC 9180's vectors through the `hpke` crate, the calls `open` makes, on
+/// the classical suites the framing is held on below: DHKEM(P-256) with
+/// HKDF-SHA256 and AES-256-GCM (A.3's, the suite of CI-2b), P-256 with
+/// AES-128-GCM (A.3.1), X25519 (A.1.1, RFC 9458's example). The gateway's
+/// one suite is held to its own vector below.
 #[test]
-fn hpke_meets_the_rfc_9180_vectors_of_the_gateways_suite() {
+fn hpke_meets_the_rfc_9180_vectors_of_the_framings_suites() {
     let f = vectors();
     let mut ran = Vec::new();
     for v in f["rfc9180"].as_array().expect("rfc9180") {
         let suite = (v["kem_id"].as_u64(), v["kdf_id"].as_u64(), v["aead_id"].as_u64());
         match suite {
-            (Some(16), Some(1), Some(2)) => rfc9180_one::<hpke::aead::AesGcm256, hpke::kem::DhP256HkdfSha256>(v),
-            (Some(16), Some(1), Some(1)) => rfc9180_one::<hpke::aead::AesGcm128, hpke::kem::DhP256HkdfSha256>(v),
-            (Some(32), Some(1), Some(1)) => rfc9180_one::<hpke::aead::AesGcm128, hpke::kem::X25519HkdfSha256>(v),
+            (Some(16), Some(1), Some(2)) => {
+                rfc9180_one::<hpke::aead::AesGcm256, hpke::kdf::HkdfSha256, hpke::kem::DhP256HkdfSha256>(v);
+            }
+            (Some(16), Some(1), Some(1)) => {
+                rfc9180_one::<hpke::aead::AesGcm128, hpke::kdf::HkdfSha256, hpke::kem::DhP256HkdfSha256>(v);
+            }
+            (Some(32), Some(1), Some(1)) => {
+                rfc9180_one::<hpke::aead::AesGcm128, hpke::kdf::HkdfSha256, hpke::kem::X25519HkdfSha256>(v);
+            }
             other => panic!("an unexpected suite {other:?}"),
         }
         ran.push((suite.1, suite.2));
     }
     assert_eq!(ran.len(), 3);
-    let ours = (Some(u64::from(crate::keys::KDF_ID)), Some(u64::from(crate::keys::AEAD_ID)));
-    assert!(ran.contains(&ours), "the gateway's own KDF and AEAD");
 }
 
-/// `draft-ietf-hpke-pq-05` Appendix A.5 (MLKEM768-X25519, HKDF-SHA256,
-/// ChaCha20Poly1305), copied from the hpke WG's test-vectors.json: X-Wing's
-/// DeriveKeyPair, its decapsulation, the key schedule, every encryption and
-/// every export, through the `hpke` calls `open` makes. The draft publishes
-/// no X-Wing vector with AES-256-GCM; the AEAD and the key schedule of the
-/// one suite are held by RFC 9180's above, and the KEM is held here.
+/// `draft-ietf-hpke-pq-05` Appendix A.6 (MLKEM1024-P384, HKDF-SHA384,
+/// AES-256-GCM: exactly the gateway's one suite), copied from the hpke WG's
+/// test-vectors.json: the KEM's DeriveKeyPair, its decapsulation, the key
+/// schedule, every encryption and every export, through the `hpke` calls
+/// `open` makes, with the suite's own types.
 #[test]
-fn hpke_meets_the_draft_hpke_pq_vectors_of_x_wing() {
+fn hpke_meets_the_draft_hpke_pq_vectors_of_the_one_suite() {
     let f = vectors();
     let pq = f["hpke_pq"].as_array().expect("hpke_pq");
-    assert_eq!(pq.len(), 1, "A.5, the one X-Wing vector with HKDF-SHA256");
+    assert_eq!(pq.len(), 1, "A.6, the one MLKEM1024-P384 vector");
     let v = &pq[0];
     assert_eq!(v["kem_id"].as_u64(), Some(u64::from(crate::keys::KEM_ID)), "the gateway's KEM");
     assert_eq!(v["kdf_id"].as_u64(), Some(u64::from(crate::keys::KDF_ID)), "the gateway's KDF");
-    assert_eq!(v["aead_id"].as_u64(), Some(3), "ChaCha20Poly1305, the draft's");
+    assert_eq!(v["aead_id"].as_u64(), Some(u64::from(crate::keys::AEAD_ID)), "the gateway's AEAD");
     assert_eq!(hx(&v["pkRm"]).len(), crate::keys::PK_LEN);
     assert_eq!(hx(&v["enc"]).len(), crate::keys::ENC_LEN);
     assert_eq!(v["encryptions"].as_array().expect("e").len(), 10);
     assert_eq!(v["exports"].as_array().expect("x").len(), 5);
-    rfc9180_one::<hpke::aead::ChaCha20Poly1305, crate::keys::SuiteKem>(v);
+    rfc9180_one::<crate::keys::SuiteAead, crate::keys::SuiteKdf, crate::keys::SuiteKem>(v);
 }
 
 /// RFC 9458 Appendix A through `open` and `seal_with`: the request opened
@@ -112,7 +116,7 @@ fn the_rfc_9458_example_opens_and_seals_byte_for_byte() {
     let sk = <hpke::kem::X25519HkdfSha256 as hpke::Kem>::PrivateKey::from_bytes(&hx(&a["server_sk"])).expect("sk");
     let pk = hpke::kem::X25519HkdfSha256::sk_to_pk(&sk);
     assert_eq!(pk.to_bytes()[..], hx(&a["key_config"])[3..35], "the configuration carries the key's public half");
-    let opened = open::<hpke::kem::X25519HkdfSha256, hpke::aead::AesGcm128>(&sk, &request, 32, 16).expect("opens");
+    let opened = open::<hpke::kem::X25519HkdfSha256, hpke::kdf::HkdfSha256, hpke::aead::AesGcm128>(&sk, &request, 32, 16).expect("opens");
     assert_eq!(opened.plaintext, hx(&a["request"]));
     assert_eq!(opened.enc, hx(&a["client_ephemeral_pk"]));
     assert_eq!(opened.responder.secret, hx(&a["exported_secret"]));
@@ -133,7 +137,7 @@ fn a_tampered_request_does_not_open() {
     let a = &f["rfc9458"];
     let request = hx(&a["encapsulated_request"]);
     let sk = <hpke::kem::X25519HkdfSha256 as hpke::Kem>::PrivateKey::from_bytes(&hx(&a["server_sk"])).expect("sk");
-    let open = |r: &[u8]| open::<hpke::kem::X25519HkdfSha256, hpke::aead::AesGcm128>(&sk, r, 32, 16).err();
+    let open = |r: &[u8]| open::<hpke::kem::X25519HkdfSha256, hpke::kdf::HkdfSha256, hpke::aead::AesGcm128>(&sk, r, 32, 16).err();
     assert_eq!(open(&request[..20]), Some(FrameError::Truncated));
     for at in [0, 2, 10, request.len() - 1] {
         let mut t = request.clone();
@@ -144,10 +148,10 @@ fn a_tampered_request_does_not_open() {
 
 #[test]
 fn a_response_nonce_of_another_length_is_refused() {
-    let r = Responder { secret: vec![1; 32], chunked_secret: vec![1; 32], enc: vec![2; 65] };
+    let r = Responder { secret: vec![1; 32], chunked_secret: vec![1; 32], enc: vec![2; 65], kdf: ResponseKdf::Sha384 };
     assert_eq!(r.seal_with(b"x", &[0; 16]), Err(FrameError::KeyLength));
     assert_eq!(r.seal(b"x").expect("sealed").len(), 32 + 1 + 16, "nonce, ciphertext, tag");
-    let odd = Responder { secret: vec![1; 24], chunked_secret: vec![1; 24], enc: vec![2; 65] };
+    let odd = Responder { secret: vec![1; 24], chunked_secret: vec![1; 24], enc: vec![2; 65], kdf: ResponseKdf::Sha384 };
     assert_eq!(odd.seal(b"x"), Err(FrameError::KeyLength));
 }
 
@@ -173,7 +177,7 @@ fn library_against_the_framing<A: hpke::aead::Aead, K: hpke::Kem>(kem: ohttp::hp
     let client = ohttp::ClientRequest::from_encoded_config(&encoded).expect("client");
     let (request, client_response) = client.encapsulate(b"inner request").expect("encapsulated");
     assert_eq!(request[..HEADER_LEN], header[..]);
-    let opened = open::<K, A>(&sk, &request, enc_len, 16).expect("ohttp's request opens here");
+    let opened = open::<K, hpke::kdf::HkdfSha256, A>(&sk, &request, enc_len, 16).expect("ohttp's request opens here");
     assert_eq!(opened.plaintext, b"inner request");
     let sealed = opened.responder.seal(b"inner response").expect("sealed");
     assert_eq!(client_response.decapsulate(&sealed).expect("our answer opens in ohttp"), b"inner response");
@@ -190,7 +194,7 @@ fn library_against_the_framing<A: hpke::aead::Aead, K: hpke::Kem>(kem: ohttp::hp
     let sealed = server_response.encapsulate(b"theirs").expect("their answer");
     let mut secret = vec![0u8; 16];
     ctx.export(RESPONSE_LABEL, &mut secret).expect("export");
-    assert_eq!(crate::testkit::response_open(&secret, &enc, &sealed).expect("opens"), b"theirs");
+    assert_eq!(crate::testkit::response_open_with(ResponseKdf::Sha256, &secret, &enc, &sealed).expect("opens"), b"theirs");
 }
 
 #[test]
@@ -208,27 +212,34 @@ fn the_framing_meets_the_ohttp_library_on_x25519_and_p256() {
 }
 
 /// The gateway's suite end to end through `open` and the tests' client:
-/// the response secret is AES-256-GCM's 32 bytes, its nonce 32 bytes.
+/// the response secret is AES-256-GCM's 32 bytes, its nonce 32 bytes, the
+/// response keys HKDF-SHA384's.
 #[test]
 fn the_gateways_suite_round_trips() {
-    use crate::keys::{ENC_LEN, NK, SuiteAead, SuiteKem};
+    use crate::keys::{ENC_LEN, NK, SuiteAead, SuiteKdf, SuiteKem};
     let (sk, pk) = SuiteKem::derive_keypair(&[3u8; 32]);
     let config = crate::keys::key_config(3, &pk.to_bytes());
     let (request, client) = crate::testkit::encapsulate(&config, b"prompt");
     assert_eq!(request.len(), HEADER_LEN + ENC_LEN + 6 + 16);
-    let opened = open::<SuiteKem, SuiteAead>(&sk, &request, ENC_LEN, NK).expect("opens");
+    let opened = open::<SuiteKem, SuiteKdf, SuiteAead>(&sk, &request, ENC_LEN, NK).expect("opens");
     assert_eq!(opened.plaintext, b"prompt");
-    assert_eq!(opened.enc.len(), 1120);
+    assert_eq!(opened.enc.len(), 1665);
     assert_eq!(opened.responder.secret.len(), 32);
+    assert_eq!(opened.responder.kdf, ResponseKdf::Sha384, "the response derived with the suite's KDF");
     let sealed = opened.responder.seal(b"answer").expect("sealed");
     assert_eq!(sealed.len(), 32 + 6 + 16);
     assert_eq!(client.open(&sealed).expect("opens"), b"answer");
-    // Opened as AES-128-GCM, the same request does not open: the suite is
-    // what the header names, and info binds the header.
-    assert!(open::<SuiteKem, hpke::aead::AesGcm128>(&sk, &request, ENC_LEN, 16).is_err());
-    // Nor with another X-Wing key.
+    assert!(
+        crate::testkit::response_open_with(ResponseKdf::Sha256, &opened.responder.secret, &opened.enc, &sealed).is_none(),
+        "a response keyed with HKDF-SHA256 is not the one suite's"
+    );
+    // Opened as AES-128-GCM, or under HKDF-SHA256, the same request does not
+    // open: the suite is what the header names, and info binds the header.
+    assert!(open::<SuiteKem, SuiteKdf, hpke::aead::AesGcm128>(&sk, &request, ENC_LEN, 16).is_err());
+    assert!(open::<SuiteKem, hpke::kdf::HkdfSha256, SuiteAead>(&sk, &request, ENC_LEN, NK).is_err());
+    // Nor with another MLKEM1024-P384 key.
     let (other, _) = SuiteKem::derive_keypair(&[4u8; 32]);
-    assert!(open::<SuiteKem, SuiteAead>(&other, &request, ENC_LEN, NK).is_err());
+    assert!(open::<SuiteKem, SuiteKdf, SuiteAead>(&other, &request, ENC_LEN, NK).is_err());
 }
 
 // -- The proxy's envelope (CI-3a's occam.ohttp) --------------------------
@@ -236,8 +247,8 @@ fn the_gateways_suite_round_trips() {
 const SDK_VECTORS: &str = include_str!("../../tests/fixtures/sdk_ohttp_vectors.json");
 
 /// The Python SDK's requests (`tools/testdata/ci-gateway-sdk-vectors.py`,
-/// `occam.hpke_xwing` over `cryptography`'s ML-KEM-768 and X25519) open with
-/// the gateway's X-Wing key and framing, read as the routes they
+/// `occam.hpke_mlkem1024p384` over `cryptography`'s ML-KEM-1024 and P-384)
+/// open with the gateway's MLKEM1024-P384 key and framing, read as the routes they
 /// name with the headers the proxy carries; the gateway's seal with the same
 /// response nonce is the SDK's byte for byte, and `bhttp`'s encoding of the
 /// answer is the SDK's encoding.
@@ -246,15 +257,20 @@ fn the_sdks_requests_open_here_and_our_answers_are_its_bytes() {
     let f: serde_json::Value = serde_json::from_str(SDK_VECTORS).expect("JSON");
     let ikm: [u8; 32] = hx(&f["ikm"]).try_into().expect("32 bytes");
     let (sk, pk) = crate::keys::SuiteKem::derive_keypair(&ikm);
-    assert_eq!(pk.to_bytes().to_vec(), hx(&f["public_key"]), "DeriveKeyPair agrees with pyhpke");
+    assert_eq!(pk.to_bytes().to_vec(), hx(&f["public_key"]), "DeriveKeyPair agrees with the SDK's");
     let key_id = u8::try_from(f["key_id"].as_u64().expect("key_id")).expect("u8");
     assert_eq!(crate::keys::key_config(key_id, &pk.to_bytes()), hx(&f["key_config"]), "the key configuration is the SDK's");
     let cases = f["cases"].as_array().expect("cases");
     assert_eq!(cases.len(), 2);
     for c in cases {
         let name = c["name"].as_str().expect("name");
-        let opened = open::<crate::keys::SuiteKem, crate::keys::SuiteAead>(&sk, &hx(&c["enc_request"]), crate::keys::ENC_LEN, crate::keys::NK)
-            .expect(name);
+        let opened = open::<crate::keys::SuiteKem, crate::keys::SuiteKdf, crate::keys::SuiteAead>(
+            &sk,
+            &hx(&c["enc_request"]),
+            crate::keys::ENC_LEN,
+            crate::keys::NK,
+        )
+        .expect(name);
         assert_eq!(opened.plaintext, hx(&c["request"]), "{name}");
         let inner = crate::relay::parse_inner(&opened.plaintext).expect(name);
         assert_eq!((inner.method, inner.path), (c["method"].as_str().expect("m"), c["path"].as_str().expect("p")), "{name}");
@@ -306,7 +322,8 @@ fn plaintexts(v: &serde_json::Value) -> Vec<Vec<u8>> {
 fn the_drafts_chunked_response_is_sealed_byte_for_byte() {
     let f = chunked();
     let a = &f["draft_example"];
-    let mut sealer = ChunkSealer::new(&hx(&a["secret"]), &hx(&a["enc"]), &hx(&a["response_nonce"])).expect("sealer");
+    let mut sealer =
+        ChunkSealer::new(ResponseKdf::Sha256, &hx(&a["secret"]), &hx(&a["enc"]), &hx(&a["response_nonce"])).expect("sealer");
     let base: [u8; NN] = hx(&a["aead_nonce"]).try_into().expect("12 bytes");
     let nonces: Vec<Vec<u8>> = (0..3).map(|i| chunk_nonce(&base, i).to_vec()).collect();
     assert_eq!(nonces, plaintexts(&a["chunk_nonces"]), "nonce XOR counter");
@@ -332,8 +349,13 @@ fn the_sdks_stream_opens_here_and_our_chunks_are_its_bytes() {
     assert_eq!(cases.len(), 2);
     for c in cases {
         let name = c["name"].as_str().expect("name");
-        let opened = open::<crate::keys::SuiteKem, crate::keys::SuiteAead>(&sk, &hx(&c["enc_request"]), crate::keys::ENC_LEN, crate::keys::NK)
-            .expect(name);
+        let opened = open::<crate::keys::SuiteKem, crate::keys::SuiteKdf, crate::keys::SuiteAead>(
+            &sk,
+            &hx(&c["enc_request"]),
+            crate::keys::ENC_LEN,
+            crate::keys::NK,
+        )
+        .expect(name);
         assert_eq!(opened.plaintext, hx(&c["request"]), "{name}");
         let inner = crate::relay::parse_inner(&opened.plaintext).expect(name);
         assert!(inner.stream, "{name}: the stream not asked");
@@ -369,8 +391,8 @@ fn the_sdks_stream_opens_here_and_our_chunks_are_its_bytes() {
 
 fn sealed_three() -> (Vec<u8>, Vec<Vec<u8>>, Vec<u8>, Vec<u8>) {
     let secret = vec![7u8; 32];
-    let enc = vec![9u8; 1120];
-    let mut sealer = ChunkSealer::new(&secret, &enc, &[5u8; 32]).expect("sealer");
+    let enc = vec![9u8; 1665];
+    let mut sealer = ChunkSealer::new(ResponseKdf::Sha384, &secret, &enc, &[5u8; 32]).expect("sealer");
     let parts = vec![
         sealer.seal(b"head", false).expect("a"),
         sealer.seal(b"data: 1\n\n", false).expect("b"),
@@ -417,10 +439,10 @@ fn a_chunk_passed_off_as_final_does_not_open() {
 
 #[test]
 fn nothing_is_sealed_after_the_final_chunk() {
-    let mut sealer = ChunkSealer::new(&[1u8; 32], &[2u8; 8], &[3u8; 32]).expect("sealer");
+    let mut sealer = ChunkSealer::new(ResponseKdf::Sha384, &[1u8; 32], &[2u8; 8], &[3u8; 32]).expect("sealer");
     sealer.seal(b"", true).expect("final");
     assert_eq!(sealer.seal(b"more", false), Err(FrameError::Seal));
-    assert_eq!(ChunkSealer::new(&[1u8; 32], &[2u8; 8], &[3u8; 16]).err(), Some(FrameError::KeyLength));
+    assert_eq!(ChunkSealer::new(ResponseKdf::Sha384, &[1u8; 32], &[2u8; 8], &[3u8; 16]).err(), Some(FrameError::KeyLength));
 }
 
 #[test]
@@ -431,21 +453,21 @@ fn a_varint_is_the_shortest_quic_form() {
     assert_eq!(varint(16_383), vec![0x7f, 0xff]);
     assert_eq!(varint(16_384), vec![0x80, 0, 0x40, 0]);
     assert_eq!(varint(1 << 30), vec![0xc0, 0, 0, 0, 0x40, 0, 0, 0]);
-    let mut sealer = ChunkSealer::new(&[1u8; 32], &[2u8; 8], &[3u8; 32]).expect("sealer");
+    let mut sealer = ChunkSealer::new(ResponseKdf::Sha384, &[1u8; 32], &[2u8; 8], &[3u8; 32]).expect("sealer");
     let big = sealer.seal(&[0u8; 100], false).expect("sealed");
     assert_eq!(big[..2], [0x40, 116], "a 116-byte chunk's length on two bytes");
 }
 
 #[test]
 fn the_chunked_secret_is_the_drafts_label_and_not_the_whole_responses() {
-    use crate::keys::{NK, SuiteAead, SuiteKem};
+    use crate::keys::{NK, SuiteAead, SuiteKdf, SuiteKem};
     assert_eq!(CHUNKED_RESPONSE_LABEL, b"message/bhttp chunked response");
     assert_eq!(FINAL_AAD, b"final");
     assert_eq!(MAX_CHUNK, 16_384);
     let (sk, pk) = SuiteKem::derive_keypair(&[3u8; 32]);
     let config = crate::keys::key_config(3, &pk.to_bytes());
     let (request, _) = crate::testkit::encapsulate(&config, b"prompt");
-    let opened = open::<SuiteKem, SuiteAead>(&sk, &request, crate::keys::ENC_LEN, NK).expect("opens");
+    let opened = open::<SuiteKem, SuiteKdf, SuiteAead>(&sk, &request, crate::keys::ENC_LEN, NK).expect("opens");
     assert_eq!(opened.responder.chunked_secret.len(), 32);
     assert_ne!(opened.responder.chunked_secret, opened.responder.secret);
 }

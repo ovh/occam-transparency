@@ -155,7 +155,7 @@ pub const OHTTP_MALFORMED: Refusal =
 pub const OHTTP_SUITE_REFUSED: Refusal = Refusal::new(
     422,
     "ohttp_suite_refused",
-    "the only suite accepted is X-Wing (MLKEM768-X25519), HKDF-SHA256, AES-256-GCM",
+    "the only suite accepted is MLKEM1024-P384, HKDF-SHA384, AES-256-GCM",
 );
 /// No such key.
 pub const OHTTP_KEY_UNKNOWN: Refusal =

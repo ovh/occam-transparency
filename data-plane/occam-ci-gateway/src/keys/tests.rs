@@ -27,14 +27,15 @@ fn enc_of(request: &[u8]) -> &[u8] {
 }
 
 #[test]
-fn the_key_configuration_is_the_one_suites_1225_bytes() {
+fn the_key_configuration_is_the_one_suites_1674_bytes() {
     let r = ring();
     let c = r.current();
     assert_eq!(c.config.len(), KEY_CONFIG_LEN);
     assert_eq!(c.config[0], 7);
-    assert_eq!(KEY_CONFIG_LEN, 1225);
-    assert_eq!(c.config[1..3], [0x64, 0x7a], "X-Wing, and no other KEM");
-    assert_eq!(c.config[3 + PK_LEN..], [0x00, 0x04, 0x00, 0x01, 0x00, 0x02]);
+    assert_eq!((KEY_CONFIG_LEN, PK_LEN, ENC_LEN), (1674, 1665, 1665));
+    assert_eq!(c.config[1..3], [0x00, 0x51], "MLKEM1024-P384, and no other KEM");
+    assert_eq!(c.config[3 + PK_LEN..], [0x00, 0x04, 0x00, 0x02, 0x00, 0x02], "HKDF-SHA384, AES-256-GCM, and no other pair");
+    assert_eq!(c.config[3 + 1568], 0x04, "the P-384 half an uncompressed point");
     assert_eq!((c.not_after, c.accept_until), (T0 + DAY, T0 + DAY + GRACE));
     assert!(c.current);
     // The binding accepts exactly these bytes (CI-2a's one function).
@@ -48,7 +49,7 @@ fn the_configuration_carries_the_derived_public_key() {
     let (_, pk) = SuiteKem::derive_keypair(&derived_key(7));
     assert_eq!(pk.to_bytes().len(), PK_LEN);
     assert_eq!(c.config[3..3 + PK_LEN], pk.to_bytes()[..]);
-    assert_eq!(key_config(9, &pk.to_bytes()), [&[9u8, 0x64, 0x7a][..], &pk.to_bytes(), &[0, 4, 0, 1, 0, 2]].concat());
+    assert_eq!(key_config(9, &pk.to_bytes()), [&[9u8, 0x00, 0x51][..], &pk.to_bytes(), &[0, 4, 0, 2, 0, 2]].concat());
 }
 
 #[test]
@@ -139,7 +140,7 @@ fn a_short_request_is_malformed() {
 fn another_suite_is_refused_before_the_key() {
     let r = ring();
     let request = encapsulate(&r.current().config, b"x");
-    for (at, value) in [(1, 0x20), (4, 0x02), (6, 0x01), (6, 0x03)] {
+    for (at, value) in [(1, 0x20), (4, 0x01), (6, 0x01), (6, 0x03)] {
         let mut other = request.clone();
         other[at] = value;
         assert_eq!(r.find(&other).err(), Some(error::OHTTP_SUITE_REFUSED), "byte {at} = {value:#x}");
@@ -161,8 +162,26 @@ fn a_classical_suite_is_refused_no_downgrade() {
         classical[1..3].copy_from_slice(&kem.to_be_bytes());
         assert_eq!(r.find(&classical).err(), Some(error::OHTTP_SUITE_REFUSED), "kem {kem:#06x}");
         let short = [&classical[..HEADER_LEN], &[4u8; 65 + 16][..]].concat();
-        assert_eq!(r.find(&short).err(), Some(error::OHTTP_MALFORMED), "a P-256 sized request is too short for X-Wing");
+        assert_eq!(r.find(&short).err(), Some(error::OHTTP_MALFORMED), "a P-256 sized request is too short for MLKEM1024-P384");
     }
+}
+
+/// PQ-4-KEM-CI (2026-12-03): one suite at a time (Q-PQ-1). A request naming
+/// X-Wing, the suite of 2026-10-24 to 2026-12-03 (`0x647a`, HKDF-SHA256,
+/// AES-256-GCM), is refused as another suite whatever its key id; one of
+/// X-Wing's own size (an `enc` of 1120 bytes, a short prompt) is shorter than
+/// the shortest request of the one suite, and refused as malformed first.
+#[test]
+fn the_x_wing_suite_is_refused_one_suite_at_a_time() {
+    let r = ring();
+    let header = [7u8, 0x64, 0x7a, 0x00, 0x01, 0x00, 0x02];
+    let long = [&header[..], &[5u8; ENC_LEN + TAG_LEN + 64][..]].concat();
+    assert_eq!(r.find(&long).err(), Some(error::OHTTP_SUITE_REFUSED));
+    let x_wing_sized = [&header[..], &[5u8; 1120 + 16 + 8][..]].concat();
+    assert_eq!(r.find(&x_wing_sized).err(), Some(error::OHTTP_MALFORMED));
+    let mut request = encapsulate(&r.current().config, b"x");
+    request[1..3].copy_from_slice(&[0x64, 0x7a]);
+    assert_eq!(r.find(&request).err(), Some(error::OHTTP_SUITE_REFUSED), "the one suite's request relabelled X-Wing");
 }
 
 #[test]

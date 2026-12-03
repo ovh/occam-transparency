@@ -63,7 +63,11 @@ prometheus.workspace = true
 # Without it this crate compiled in the workspace build alone, where the
 # inference gateway's features unified it in, and not as `cargo test -p
 # occam-shared` (found by the watch cases of PQ-2, 2026-10-24: BUILD).
-hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "mlkem", "x25519", "hkdfsha2", "aes"] }
+hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "mlkem", "x25519", "nistp", "hkdfsha2", "aes"] }
+# `nistp` since secret_wrap v3 (2026-12-02, lot PQ-4-KEM): hpke exports
+# `kem::MlKem1024P384` (KEM 0x0051, draft-ietf-hpke-pq-05) only under `mlkem`
+# AND `nistp`, over RustCrypto's `p384` 0.14 (in Cargo.lock already, through
+# the inference gateway's tests); HKDF-SHA384 is `hkdfsha2`'s.
 # Certificate construction (src/x509.rs). Already used by verifier-svc;
 # the PKI needs it to build a TBSCertificate the KMS can sign.
 x509-cert = { version = "0.3", features = ["pem"] }
@@ -79,4 +83,4 @@ tokio = { workspace = true, features = ["test-util"] }
 # The anchor of secret_wrap v2's fixture is draft-ietf-hpke-pq-05 A.5.1,
 # whose AEAD is ChaCha20Poly1305: enabled for the tests only (resolver 2 does
 # not unify a dev-dependency's features into a release build).
-hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "mlkem", "x25519", "hkdfsha2", "aes", "chacha"] }
+hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "mlkem", "x25519", "nistp", "hkdfsha2", "aes", "chacha"] }

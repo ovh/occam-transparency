@@ -210,6 +210,8 @@ impl ResultIssuer for AgentIssuer {
         // The X-Wing key beside it (2026-10-24, lot PQ-2): the result names
         // both, so the workload's Relying Party can wrap with v2.
         let xwing = self.cert_store.encryption_xwing_key().await.map(|k| k.public_key());
+        // And the MLKEM1024-P384 key (2026-12-02, lot PQ-4-KEM), for a v3 wrap.
+        let mlkem = self.cert_store.encryption_mlkem1024p384_key().await.map(|k| k.public_key());
         let result = self
             .client
             .attest_with_keys(
@@ -217,7 +219,7 @@ impl ResultIssuer for AgentIssuer {
                 enclave_id,
                 self.engine.as_ref(),
                 pubkey.as_deref(),
-                xwing.as_deref(),
+                crate::bootstrap::attestation::PqKeys { xwing: xwing.as_deref(), mlkem1024p384: mlkem.as_deref() },
                 Some(nonce),
             )
             .await
@@ -672,6 +674,7 @@ mod tests {
                     private_key: vec![0xBE, 0xEF],
                     encryption_private_key: Some(key),
                     encryption_xwing_seed: None,
+                    encryption_mlkem1024p384_seed: None,
                 },
                 enclave_id: Uuid::new_v4(),
                 ca_chain_pem: Vec::new(),

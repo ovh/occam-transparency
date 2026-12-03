@@ -215,6 +215,16 @@ pub struct AttestRequest {
     /// `encryption_pubkey`.
     #[serde(default)]
     pub encryption_pubkey_xwing: Option<String>,
+    /// The enclave's MLKEM1024-P384 public key (1665 bytes, base64url), sent
+    /// beside `encryption_pubkey` by an agent that registered one
+    /// (2026-12-02, lot PQ-4-KEM). The quote then commits to every key
+    /// (`attest_binding::committed_keys`, set v2), it must be the key the
+    /// enclave registered at enrolment (`enclaves.encryption_pubkey_mlkem1024p384`),
+    /// and the result names it in `enclave_encryption_key_mlkem1024p384`,
+    /// which a share releaser wraps to with `secret_wrap` v3. Refused without
+    /// `encryption_pubkey`.
+    #[serde(default)]
+    pub encryption_pubkey_mlkem1024p384: Option<String>,
     /// The evidence of the enclave's GPUs (B300-05, AI-EVD-04), absent for a
     /// CPU agent.
     ///
@@ -269,6 +279,22 @@ fn requested_xwing_key(req: &AttestRequest) -> Result<Option<Vec<u8>>, &'static 
         .map_err(|_| "encryption_pubkey_xwing is not base64url")?;
     occam_shared::secret_wrap::validate_recipient_key_v2(&raw)
         .map_err(|_| "encryption_pubkey_xwing is not a 1216-byte X-Wing public key")?;
+    Ok(Some(raw))
+}
+
+/// The MLKEM1024-P384 key a request says its quote commits to (2026-12-02,
+/// lot PQ-4-KEM), checked as [`requested_xwing_key`] checks the X-Wing key.
+fn requested_mlkem1024p384_key(req: &AttestRequest) -> Result<Option<Vec<u8>>, &'static str> {
+    let Some(b64) = req.encryption_pubkey_mlkem1024p384.as_deref() else {
+        return Ok(None);
+    };
+    if req.encryption_pubkey.is_none() {
+        return Err("encryption_pubkey_mlkem1024p384 was sent without encryption_pubkey");
+    }
+    let raw = occam_shared::crypto::base64url_decode(b64)
+        .map_err(|_| "encryption_pubkey_mlkem1024p384 is not base64url")?;
+    occam_shared::secret_wrap::validate_recipient_key_v3(&raw)
+        .map_err(|_| "encryption_pubkey_mlkem1024p384 is not a 1665-byte MLKEM1024-P384 public key")?;
     Ok(Some(raw))
 }
 
@@ -815,9 +841,18 @@ async fn attest_handler(
             return error_response(StatusCode::BAD_REQUEST, OccamErrorCode::ValidationFailed, why);
         }
     };
-    let committed = encryption_key
-        .as_deref()
-        .map(|p256| occam_shared::attest_binding::committed_keys(p256, xwing_key.as_deref()));
+    // The MLKEM1024-P384 key (2026-12-02, lot PQ-4-KEM): the quote commits
+    // to the set v2 of every key when it is sent.
+    let mlkem_key = match requested_mlkem1024p384_key(&req) {
+        Ok(k) => k,
+        Err(why) => {
+            tracing::warn!(enclave_id = %req.enclave_id, why, "attest: refused an unusable MLKEM1024-P384 key");
+            return error_response(StatusCode::BAD_REQUEST, OccamErrorCode::ValidationFailed, why);
+        }
+    };
+    let committed = encryption_key.as_deref().map(|p256| {
+        occam_shared::attest_binding::committed_keys(p256, xwing_key.as_deref(), mlkem_key.as_deref())
+    });
     let expected_binding = match expected_binding(&req, committed.as_deref(), gpu.as_ref()) {
         Ok(binding) => binding,
         Err(BindingRefusal::Evidence(refused)) => {
@@ -840,7 +875,7 @@ async fn attest_handler(
     // Scope query to the authenticated tenant to prevent cross-tenant lookups.
     let enclave: Result<Option<EnclaveRow>, sqlx::Error> = sqlx::query_as(
         "SELECT id, tenant_id, node_id, tee_type, policy_id, encryption_pubkey, \
-                encryption_pubkey_xwing FROM enclaves \
+                encryption_pubkey_xwing, encryption_pubkey_mlkem1024p384 FROM enclaves \
          WHERE id = $1 AND tenant_id = $2 AND status != 'revoked'",
     )
     .bind(req.enclave_id)
@@ -886,6 +921,20 @@ async fn attest_handler(
             StatusCode::BAD_REQUEST,
             OccamErrorCode::ValidationFailed,
             XWING_KEY_NOT_REGISTERED,
+        );
+    }
+    // The MLKEM1024-P384 key (2026-12-02), held the same way: REQUIRED when
+    // the enclave registered one, or the result would name the weaker keys
+    // alone and a release would go back in v2, a downgrade.
+    if !xwing_key_agrees(mlkem_key.as_deref(), enclave.encryption_pubkey_mlkem1024p384.as_deref()) {
+        tracing::warn!(
+            enclave_id = %req.enclave_id,
+            "attest: encryption_pubkey_mlkem1024p384 is not the enclave's registered key"
+        );
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            OccamErrorCode::ValidationFailed,
+            MLKEM1024P384_KEY_NOT_REGISTERED,
         );
     }
 
@@ -1073,6 +1122,7 @@ async fn attest_handler(
                 signed_policy: signed_policy.clone(),
                 encryption_key: encryption_key.as_deref(),
                 encryption_key_xwing: xwing_key.as_deref(),
+                encryption_key_mlkem1024p384: mlkem_key.as_deref(),
                 nonce: req.nonce.clone(),
                 ttl_secs,
             },
@@ -1635,6 +1685,9 @@ struct EnclaveRow {
     /// The X-Wing key its enrolment quote committed to beside it (binding
     /// v3, 2026-10-24), held to the request's the same way.
     encryption_pubkey_xwing: Option<Vec<u8>>,
+    /// The MLKEM1024-P384 key its enrolment quote committed to (binding v4,
+    /// 2026-12-02), held to the request's the same way.
+    encryption_pubkey_mlkem1024p384: Option<Vec<u8>>,
 }
 
 /// Why an attestation is refused when no policy decides it: the tenant signs
@@ -1709,6 +1762,11 @@ const KEY_NOT_REGISTERED: &str =
 /// (2026-10-24, lot PQ-2).
 const XWING_KEY_NOT_REGISTERED: &str =
     "encryption_pubkey_xwing is not the X-Wing key this enclave registered at enrolment";
+
+/// The refusal of a request whose MLKEM1024-P384 key is not the enclave's
+/// own (2026-12-02, lot PQ-4-KEM).
+const MLKEM1024P384_KEY_NOT_REGISTERED: &str =
+    "encryption_pubkey_mlkem1024p384 is not the MLKEM1024-P384 key this enclave registered at enrolment";
 
 /// What decides an attestation for a tenant that signs no policy set: the
 /// policy the enclave is bound to, or - bound to none - a refusal, as the
@@ -2186,6 +2244,9 @@ struct ResultInputs<'a> {
     /// The enclave's X-Wing key the quote committed to beside it, when it
     /// did (2026-10-24, lot PQ-2).
     encryption_key_xwing: Option<&'a [u8]>,
+    /// The enclave's MLKEM1024-P384 key the quote committed to beside them,
+    /// when it did (2026-12-02, lot PQ-4-KEM).
+    encryption_key_mlkem1024p384: Option<&'a [u8]>,
     /// Nonce echoed from the request.
     nonce: Option<String>,
     /// Lifetime of the result, from [`result_ttl_secs`].
@@ -2259,6 +2320,8 @@ fn result_claims(
     // hardware vouched for, in a result the measured decision plane signs.
     claims.enclave_encryption_key = inputs.encryption_key.map(occam_shared::crypto::base64url_encode);
     claims.enclave_encryption_key_xwing = inputs.encryption_key_xwing.map(occam_shared::crypto::base64url_encode);
+    claims.enclave_encryption_key_mlkem1024p384 =
+        inputs.encryption_key_mlkem1024p384.map(occam_shared::crypto::base64url_encode);
     if let Some(gpu) = gpu {
         if let Err(refused) = into_composite(&mut claims, issuer, gpu) {
             tracing::error!(%enclave_id, %refused, "attest: no result issued - the composite's GPU claims are refused");
@@ -3514,6 +3577,7 @@ mod refused_tee_type_tests {
             signed_policy: None,
             encryption_key: None,
             encryption_key_xwing: None,
+            encryption_key_mlkem1024p384: None,
             nonce: None,
             ttl_secs: 3600,
         }
@@ -4073,6 +4137,7 @@ mod composite_bytes_tests {
             }),
             encryption_key: Some(&key),
             encryption_key_xwing: None,
+            encryption_key_mlkem1024p384: None,
             nonce: f["nonce"].as_str().map(str::to_owned),
             ttl_secs: 3600,
         };
@@ -4427,7 +4492,7 @@ mod xwing_key_tests {
         let req = request(Some(b64(&xwing_key())), true);
         let p256 = requested_encryption_key(&req).expect("a key").expect("present");
         let x = xwing_key();
-        let set = occam_shared::attest_binding::committed_keys(&p256, Some(&x));
+        let set = occam_shared::attest_binding::committed_keys(&p256, Some(&x), None);
         let with = expected_binding(&req, Some(&set), None).expect("a binding");
         assert_eq!(
             with,
@@ -4439,7 +4504,7 @@ mod xwing_key_tests {
         );
         let alone = expected_binding(&req, Some(&p256), None).expect("a binding");
         assert_ne!(with, alone, "an X-Wing key that moves nothing in the quote is bound to nothing");
-        assert_eq!(occam_shared::attest_binding::committed_keys(&p256, None), p256);
+        assert_eq!(occam_shared::attest_binding::committed_keys(&p256, None, None), p256);
     }
 
     /// The handler's wiring, read in its source: the binding is computed over
@@ -4450,11 +4515,66 @@ mod xwing_key_tests {
         let source = include_str!("attest.rs");
         let production = source.split("#[cfg(test)]").next().expect("the production part");
         for line in [
-            "occam_shared::attest_binding::committed_keys(p256, xwing_key.as_deref())",
+            "occam_shared::attest_binding::committed_keys(p256, xwing_key.as_deref(), mlkem_key.as_deref())",
             "expected_binding(&req, committed.as_deref(), gpu.as_ref())",
             "xwing_key_agrees(xwing_key.as_deref(), enclave.encryption_pubkey_xwing.as_deref())",
             "encryption_key_xwing: xwing_key.as_deref(),",
             "claims.enclave_encryption_key_xwing = inputs.encryption_key_xwing.map(",
+        ] {
+            assert_eq!(production.matches(line).count(), 1, "{line}");
+        }
+    }
+
+    fn mlkem_request(key: Option<serde_json::Value>, with_p256: bool) -> AttestRequest {
+        let mut req = request(None, with_p256);
+        req.encryption_pubkey_mlkem1024p384 =
+            key.map(|v| v.as_str().expect("a string").to_owned());
+        req
+    }
+
+    fn mlkem_key() -> Vec<u8> {
+        occam_shared::secret_wrap::MlKem1024P384SecretKey::from_seed([0x32; 32]).public_key()
+    }
+
+    /// PQ-4-KEM (2026-12-02): the MLKEM1024-P384 key is read, checked and
+    /// refused as the X-Wing key is.
+    #[test]
+    fn the_mlkem1024_p384_key_is_read_and_refused_for_its_reason() {
+        assert_eq!(requested_mlkem1024p384_key(&mlkem_request(None, true)), Ok(None));
+        assert_eq!(
+            requested_mlkem1024p384_key(&mlkem_request(Some(b64(&mlkem_key())), true)),
+            Ok(Some(mlkem_key()))
+        );
+        let refusals = [
+            (
+                mlkem_request(Some(b64(&mlkem_key())), false),
+                "encryption_pubkey_mlkem1024p384 was sent without encryption_pubkey",
+            ),
+            (mlkem_request(Some(serde_json::json!("+++")), true), "encryption_pubkey_mlkem1024p384 is not base64url"),
+            (
+                mlkem_request(Some(b64(&mlkem_key()[..1664])), true),
+                "encryption_pubkey_mlkem1024p384 is not a 1665-byte MLKEM1024-P384 public key",
+            ),
+            (
+                mlkem_request(Some(b64(&xwing_key())), true),
+                "encryption_pubkey_mlkem1024p384 is not a 1665-byte MLKEM1024-P384 public key",
+            ),
+        ];
+        for (req, why) in refusals {
+            assert_eq!(requested_mlkem1024p384_key(&req), Err(why));
+        }
+    }
+
+    /// The handler's wiring for the MLKEM1024-P384 key, read in its source.
+    #[test]
+    fn the_handler_binds_holds_and_names_the_mlkem1024_p384_key() {
+        let source = include_str!("attest.rs");
+        let production = source.split("#[cfg(test)]").next().expect("the production part");
+        for line in [
+            "let mlkem_key = match requested_mlkem1024p384_key(&req) {",
+            "xwing_key_agrees(mlkem_key.as_deref(), enclave.encryption_pubkey_mlkem1024p384.as_deref())",
+            "encryption_key_mlkem1024p384: mlkem_key.as_deref(),",
+            "inputs.encryption_key_mlkem1024p384.map(occam_shared::crypto::base64url_encode);",
         ] {
             assert_eq!(production.matches(line).count(), 1, "{line}");
         }

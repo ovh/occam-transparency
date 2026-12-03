@@ -85,6 +85,32 @@
 //! answer to "is v1 still accepted?": a tenant's setting, or the cutover
 //! ([`DEFAULT_V2_CUTOVER_UNIX`], 2027-01-01T00:00:00Z, the user's decision
 //! of 2026-10-24).
+//!
+//! # v3: HPKE with MLKEM1024-P384 (2026-12-02, lot PQ-4-KEM)
+//!
+//! The user's decision of 2026-12-02, "ML-KEM-1024 instead of 768", after the
+//! NSA's advisory of that day (CNSA 2.0 approves ML-KEM-1024, not 768), hybrid
+//! always (`docs/specs/pq-cnsa2-study.md`, section 6):
+//!
+//! ```text
+//! suite      KEM 0x0051 MLKEM1024-P384, KDF 0x0002 HKDF-SHA384,
+//!            AEAD 0x0002 AES-256-GCM
+//! mode       base (0x00), single-shot
+//! info       "occam/secret-wrap/v3" || recipient_pk      (1665 bytes)
+//! aad        empty
+//! wire       {"v": 3, "enc": base64url(1665 bytes), "ct": base64url(ct || tag)}
+//! ```
+//!
+//! The suite is exactly that of `draft-ietf-hpke-pq-05` Appendix A.6, the
+//! published vector the three halves are held to
+//! (`control-plane/shared/tests/fixtures/secret_wrap_v3.json`,
+//! `tools/testdata/secret-wrap-v3-vectors.py`): `hpke` here, its `nistp`
+//! feature over RustCrypto's `ml-kem` and `p384`; `clients/occam-verify`'s
+//! own key schedule over the same two; `occam.secret_wrap` over
+//! `cryptography`. The recipient key is the enclave's third key, registered
+//! beside the P-256 and X-Wing keys at enrolment (binding v4). [`wrap_for`]
+//! picks v3 whenever it is registered; [`v3_required`] is the tenant's
+//! one-way floor, with no date for every tenant.
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -382,17 +408,42 @@ pub struct WrappedSecretV2 {
     pub ct: String,
 }
 
-/// A wrapped secret of either version, as the release answers it.
+/// A wrapped secret of any version, as the release answers it.
 ///
-/// Untagged: a v1 form carries `epk` and `nonce`, a v2 form `enc`; the `v`
-/// field of each is checked again by its unwrap.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// A v1 form carries `epk` and `nonce`; a v2 and a v3 form both carry `enc`
+/// and `ct` and differ by `v` alone, so they are read by `v` (a hand-written
+/// [`serde::Deserialize`]): an HPKE form whose `v` is 3 is [`Wrapped::V3`],
+/// any other is [`Wrapped::V2`], whose unwrap refuses a `v` that is not 2.
+/// Written untagged, each form exactly as its struct writes it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(untagged)]
 pub enum Wrapped {
     /// ECIES over P-256.
     V1(WrappedSecret),
     /// HPKE with X-Wing.
     V2(WrappedSecretV2),
+    /// HPKE with MLKEM1024-P384 (2026-12-02, lot PQ-4-KEM).
+    V3(WrappedSecretV3),
+}
+
+/// The two shapes a wrapped form has on the wire, before `v` decides.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum WrappedShape {
+    Ecies(WrappedSecret),
+    Hpke(WrappedSecretV2),
+}
+
+impl<'de> serde::Deserialize<'de> for Wrapped {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(match WrappedShape::deserialize(deserializer)? {
+            WrappedShape::Ecies(w) => Self::V1(w),
+            WrappedShape::Hpke(w) if w.v == 3 => {
+                Self::V3(WrappedSecretV3 { v: w.v, enc: w.enc, ct: w.ct })
+            }
+            WrappedShape::Hpke(w) => Self::V2(w),
+        })
+    }
 }
 
 impl Wrapped {
@@ -402,6 +453,7 @@ impl Wrapped {
         match self {
             Self::V1(w) => w.v,
             Self::V2(w) => w.v,
+            Self::V3(w) => w.v,
         }
     }
 }
@@ -437,16 +489,17 @@ fn xwing_public(pubkey: &[u8]) -> Result<<V2Kem as hpke::Kem>::PublicKey, WrapEr
 /// the seal so that a failing source is an error and never a panic.
 ///
 /// `hpke` takes a `rand_core` generator whose error is `Infallible`; this
-/// one serves the 64 bytes X-Wing draws and records any draw beyond them,
-/// which [`wrap_v2`] then refuses rather than sealing with bytes it did not
-/// draw from the system.
-struct Drawn {
-    bytes: Zeroizing<[u8; ENCAP_RANDOMNESS_LEN]>,
+/// one serves the `N` bytes the KEM draws (64 for X-Wing, 80 for
+/// MLKEM1024-P384: ML-KEM's 32 and P-384's 48) and records any draw beyond
+/// them, which the seal then refuses rather than sealing with bytes it did
+/// not draw from the system.
+struct Drawn<const N: usize> {
+    bytes: Zeroizing<[u8; N]>,
     used: usize,
     overdrawn: bool,
 }
 
-impl hpke::rand_core::TryRng for Drawn {
+impl<const N: usize> hpke::rand_core::TryRng for Drawn<N> {
     type Error = std::convert::Infallible;
 
     fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
@@ -463,7 +516,7 @@ impl hpke::rand_core::TryRng for Drawn {
 
     fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
         let end = self.used + dst.len();
-        if end > ENCAP_RANDOMNESS_LEN {
+        if end > N {
             self.overdrawn = true;
             dst.fill(0);
             return Ok(());
@@ -474,7 +527,7 @@ impl hpke::rand_core::TryRng for Drawn {
     }
 }
 
-impl hpke::rand_core::TryCryptoRng for Drawn {}
+impl<const N: usize> hpke::rand_core::TryCryptoRng for Drawn<N> {}
 
 /// Encrypt `plaintext` to an enclave's X-Wing key (v2).
 ///
@@ -497,7 +550,7 @@ fn seal_v2(
 ) -> Result<WrappedSecretV2, WrapError> {
     use hpke::Serializable as _;
     let recipient = xwing_public(recipient_pubkey)?;
-    let mut rng = Drawn { bytes: randomness, used: 0, overdrawn: false };
+    let mut rng = Drawn::<ENCAP_RANDOMNESS_LEN> { bytes: randomness, used: 0, overdrawn: false };
     let (enc, ct) = hpke::single_shot_seal_with_rng::<V2Aead, V2Kdf, V2Kem>(
         &hpke::OpModeS::Base,
         &recipient,
@@ -572,53 +625,277 @@ pub fn open_v2_with_info(
     .map_err(|_| WrapError::DecryptionFailed)
 }
 
-/// Decrypt a wrapped secret with the enclave's keys: v2 with its X-Wing key,
-/// v1 with its P-256 key only when it holds no X-Wing key.
-///
-/// A v2 form needs the X-Wing key; without one it is [`WrapError::Malformed`]
-/// (this enclave never registered a key it could have been wrapped to). A v1
-/// form to an enclave that holds an X-Wing key is [`WrapError::Downgrade`]
-/// (S-WRAPV1, 2026-11-07): [`wrap_for`], the one decision of every sender,
-/// never wraps v1 to such an enclave, so the v1 form came from something that
-/// chose the weaker scheme.
+// =============================================================================
+// v3: HPKE base mode, MLKEM1024-P384, HKDF-SHA384, AES-256-GCM
+// =============================================================================
+
+type V3Kem = hpke::kem::MlKem1024P384;
+type V3Kdf = hpke::kdf::HkdfSha384;
+type V3Aead = hpke::aead::AesGcm256;
+
+/// Domain separation of v3. A change here is a wire-format change.
+const DOMAIN_V3: &[u8] = b"occam/secret-wrap/v3";
+
+/// The HPKE KEM identifier of MLKEM1024-P384 (`draft-ietf-hpke-pq-05`).
+pub const V3_KEM_ID: u16 = 0x0051;
+/// The HPKE KDF identifier of HKDF-SHA384.
+pub const V3_KDF_ID: u16 = 0x0002;
+/// The HPKE AEAD identifier of AES-256-GCM.
+pub const V3_AEAD_ID: u16 = 0x0002;
+
+/// An MLKEM1024-P384 public key: the ML-KEM-1024 encapsulation key (1568),
+/// then the uncompressed P-384 point (97).
+pub const MLKEM1024P384_PUBKEY_LEN: usize = 1665;
+
+/// An MLKEM1024-P384 encapsulation (`enc`): ML-KEM-1024's ciphertext (1568),
+/// then the uncompressed ephemeral P-384 point (97).
+pub const MLKEM1024P384_ENC_LEN: usize = 1665;
+
+/// An MLKEM1024-P384 private key: its seed.
+pub const MLKEM1024P384_SEED_LEN: usize = 32;
+
+/// The randomness one MLKEM1024-P384 encapsulation draws: ML-KEM-1024's 32
+/// bytes, then P-384's 48 (one scalar; a candidate at or above the group
+/// order, about one in 2^190, draws again and is refused as an overdraw).
+const ENCAP_RANDOMNESS_LEN_V3: usize = 80;
+
+/// An enclave's MLKEM1024-P384 private key, its 32-byte seed (expanded by
+/// SHAKE256 into the ML-KEM-1024 `d || z` and the P-384 scalar,
+/// `draft-ietf-hpke-pq-05` section 4). Zeroized on drop.
+#[derive(Clone)]
+pub struct MlKem1024P384SecretKey(Zeroizing<[u8; MLKEM1024P384_SEED_LEN]>);
+
+impl std::fmt::Debug for MlKem1024P384SecretKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MlKem1024P384SecretKey(..)")
+    }
+}
+
+impl MlKem1024P384SecretKey {
+    /// The key whose seed is `seed`.
+    #[must_use]
+    pub fn from_seed(seed: [u8; MLKEM1024P384_SEED_LEN]) -> Self {
+        Self(Zeroizing::new(seed))
+    }
+
+    /// A fresh key from the system random source.
+    ///
+    /// # Errors
+    ///
+    /// [`WrapError::NoRandomness`] when the random source fails.
+    pub fn generate() -> Result<Self, WrapError> {
+        let mut seed = Zeroizing::new([0u8; MLKEM1024P384_SEED_LEN]);
+        fill_random(seed.as_mut()).map_err(|_| WrapError::NoRandomness)?;
+        Ok(Self(seed))
+    }
+
+    /// The seed, for a caller that keeps the key (never logged).
+    #[must_use]
+    pub fn seed(&self) -> &[u8; MLKEM1024P384_SEED_LEN] {
+        &self.0
+    }
+
+    fn private(&self) -> <V3Kem as hpke::Kem>::PrivateKey {
+        use hpke::Deserializable as _;
+        // The seed's expansion rejection-samples the P-384 scalar from one
+        // 48-byte candidate: a candidate of zero or at least the order, about
+        // one seed in 2^190, panics inside `hpke`. Never met in practice.
+        <V3Kem as hpke::Kem>::PrivateKey::from_bytes(self.0.as_ref())
+            .expect("a 32-byte seed is an MLKEM1024-P384 private key")
+    }
+
+    /// The 1665-byte public key a sender wraps to.
+    #[must_use]
+    pub fn public_key(&self) -> Vec<u8> {
+        use hpke::Serializable as _;
+        <V3Kem as hpke::Kem>::sk_to_pk(&self.private()).to_bytes().to_vec()
+    }
+}
+
+/// A secret wrapped with v3, in the shape the API returns.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WrappedSecretV3 {
+    /// Scheme version: `3`.
+    pub v: u8,
+    /// The MLKEM1024-P384 encapsulation, base64url, 1665 bytes.
+    pub enc: String,
+    /// The AES-256-GCM output with its tag, base64url.
+    pub ct: String,
+}
+
+/// `info` of v3: the domain, then the recipient's whole public key.
+fn info_v3(recipient: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(DOMAIN_V3.len() + recipient.len());
+    v.extend_from_slice(DOMAIN_V3);
+    v.extend_from_slice(recipient);
+    v
+}
+
+/// Is this a key [`wrap_v3`] could encrypt to? Called at enrolment, as
+/// [`validate_recipient_key_v2`] is.
 ///
 /// # Errors
 ///
-/// As [`unwrap`] and [`unwrap_v2`], and [`WrapError::Downgrade`].
+/// [`WrapError::BadRecipientKey`] if the bytes are not a 1665-byte
+/// MLKEM1024-P384 public key: a well-formed ML-KEM-1024 key, then an
+/// uncompressed point on P-384.
+pub fn validate_recipient_key_v3(pubkey: &[u8]) -> Result<(), WrapError> {
+    mlkem1024p384_public(pubkey).map(|_| ())
+}
+
+fn mlkem1024p384_public(pubkey: &[u8]) -> Result<<V3Kem as hpke::Kem>::PublicKey, WrapError> {
+    use hpke::Deserializable as _;
+    if pubkey.len() != MLKEM1024P384_PUBKEY_LEN {
+        return Err(WrapError::BadRecipientKey);
+    }
+    <V3Kem as hpke::Kem>::PublicKey::from_bytes(pubkey).map_err(|_| WrapError::BadRecipientKey)
+}
+
+/// Encrypt `plaintext` to an enclave's MLKEM1024-P384 key (v3).
+///
+/// ```text
+/// suite      KEM 0x0051 MLKEM1024-P384, KDF 0x0002 HKDF-SHA384,
+///            AEAD 0x0002 AES-256-GCM (draft-ietf-hpke-pq-05 A.6's suite)
+/// mode       base (0x00), single-shot (RFC 9180 section 6.1)
+/// info       "occam/secret-wrap/v3" || recipient_pk      (1665 bytes)
+/// aad        empty
+/// wire       {"v": 3, "enc": base64url(1665 bytes), "ct": base64url(ct || tag)}
+/// ```
+///
+/// # Errors
+///
+/// [`WrapError::BadRecipientKey`] if the key is not an MLKEM1024-P384 public
+/// key, [`WrapError::NoRandomness`] if the system random source fails.
+pub fn wrap_v3(recipient_pubkey: &[u8], plaintext: &[u8]) -> Result<WrappedSecretV3, WrapError> {
+    let mut randomness = Zeroizing::new([0u8; ENCAP_RANDOMNESS_LEN_V3]);
+    fill_random(randomness.as_mut()).map_err(|_| WrapError::NoRandomness)?;
+    seal_v3(recipient_pubkey, plaintext, randomness)
+}
+
+/// [`wrap_v3`] with the encapsulation's randomness given: the tests' entry,
+/// and the place a draw beyond those 80 bytes is refused.
+fn seal_v3(
+    recipient_pubkey: &[u8],
+    plaintext: &[u8],
+    randomness: Zeroizing<[u8; ENCAP_RANDOMNESS_LEN_V3]>,
+) -> Result<WrappedSecretV3, WrapError> {
+    use hpke::Serializable as _;
+    let recipient = mlkem1024p384_public(recipient_pubkey)?;
+    let mut rng = Drawn::<ENCAP_RANDOMNESS_LEN_V3> { bytes: randomness, used: 0, overdrawn: false };
+    let (enc, ct) = hpke::single_shot_seal_with_rng::<V3Aead, V3Kdf, V3Kem>(
+        &hpke::OpModeS::Base,
+        &recipient,
+        &info_v3(recipient_pubkey),
+        plaintext,
+        &[],
+        &mut rng,
+    )
+    .map_err(|_| WrapError::BadRecipientKey)?;
+    if rng.overdrawn || rng.used != ENCAP_RANDOMNESS_LEN_V3 {
+        return Err(WrapError::NoRandomness);
+    }
+    Ok(WrappedSecretV3 {
+        v: 3,
+        enc: base64url_encode(&enc.to_bytes()),
+        ct: base64url_encode(&ct),
+    })
+}
+
+/// Decrypt a v3 wrapped secret with the enclave's MLKEM1024-P384 key.
+///
+/// # Errors
+///
+/// [`WrapError::Malformed`] for a form that does not parse (another version,
+/// not base64url, `enc` not 1665 bytes or not an encapsulation, `ct` shorter
+/// than a tag), and [`WrapError::DecryptionFailed`] for anything else.
+pub fn unwrap_v3(
+    recipient_secret: &MlKem1024P384SecretKey,
+    wrapped: &WrappedSecretV3,
+) -> Result<Zeroizing<Vec<u8>>, WrapError> {
+    use hpke::Deserializable as _;
+    if wrapped.v != 3 {
+        return Err(WrapError::Malformed);
+    }
+    let enc = base64url_decode(&wrapped.enc).map_err(|_| WrapError::Malformed)?;
+    let ct = base64url_decode(&wrapped.ct).map_err(|_| WrapError::Malformed)?;
+    if enc.len() != MLKEM1024P384_ENC_LEN || ct.len() < TAG_LEN {
+        return Err(WrapError::Malformed);
+    }
+    let encapped =
+        <V3Kem as hpke::Kem>::EncappedKey::from_bytes(&enc).map_err(|_| WrapError::Malformed)?;
+    hpke::single_shot_open::<V3Aead, V3Kdf, V3Kem>(
+        &hpke::OpModeR::Base,
+        &recipient_secret.private(),
+        &encapped,
+        &info_v3(&recipient_secret.public_key()),
+        &ct,
+        &[],
+    )
+    .map(Zeroizing::new)
+    .map_err(|_| WrapError::DecryptionFailed)
+}
+
+/// Decrypt a wrapped secret with the enclave's keys: each version with its
+/// key, never a weaker version than the strongest key the enclave holds.
+///
+/// A v3 form needs the MLKEM1024-P384 key and a v2 form the X-Wing key;
+/// without it the form is [`WrapError::Malformed`] (this enclave never
+/// registered a key it could have been wrapped to). A v1 form to an enclave
+/// that holds an X-Wing or an MLKEM1024-P384 key, and a v2 form to one that
+/// holds an MLKEM1024-P384 key, are [`WrapError::Downgrade`] (S-WRAPV1,
+/// 2026-11-07, extended by PQ-4-KEM): [`wrap_for`], the one decision of every
+/// sender, never chooses them for such an enclave, so the form came from
+/// something that chose the weaker scheme.
+///
+/// # Errors
+///
+/// As [`unwrap`], [`unwrap_v2`] and [`unwrap_v3`], and [`WrapError::Downgrade`].
 pub fn unwrap_any(
     p256: &SecretKey,
     xwing: Option<&XWingSecretKey>,
+    mlkem1024p384: Option<&MlKem1024P384SecretKey>,
     wrapped: &Wrapped,
 ) -> Result<Zeroizing<Vec<u8>>, WrapError> {
-    match (wrapped, xwing) {
-        (Wrapped::V1(_), Some(_)) => Err(WrapError::Downgrade),
-        (Wrapped::V1(w), None) => unwrap(p256, w),
-        (Wrapped::V2(w), Some(key)) => unwrap_v2(key, w),
-        (Wrapped::V2(_), None) => Err(WrapError::Malformed),
+    match (wrapped, xwing, mlkem1024p384) {
+        (Wrapped::V3(w), _, Some(key)) => unwrap_v3(key, w),
+        (Wrapped::V2(_) | Wrapped::V1(_), _, Some(_)) | (Wrapped::V1(_), Some(_), None) => {
+            Err(WrapError::Downgrade)
+        }
+        (Wrapped::V2(w), Some(key), None) => unwrap_v2(key, w),
+        (Wrapped::V3(_), _, None) | (Wrapped::V2(_), None, None) => Err(WrapError::Malformed),
+        (Wrapped::V1(w), None, None) => unwrap(p256, w),
     }
 }
 
 /// How a released secret goes back to an enclave, given the keys it
 /// registered: the one decision of the version.
 ///
-/// v2 to its X-Wing key whenever it registered one (never v1 then: no
-/// downgrade), v1 to its P-256 key otherwise, `None` (the clear form over
-/// TLS) when it registered neither. For api-gw and any other sender.
+/// v3 to its MLKEM1024-P384 key whenever it registered one, else v2 to its
+/// X-Wing key whenever it registered one, else v1 to its P-256 key, `None`
+/// (the clear form over TLS) when it registered none: never a weaker version
+/// than the strongest key (no downgrade). For api-gw and any other sender.
 ///
 /// # Errors
 ///
-/// [`WrapError::BadRecipientKey`] for a registered key that does not parse,
-/// [`WrapError::NoRandomness`] if the random source fails. An empty key
-/// counts as none.
+/// [`WrapError::BadRecipientKey`] for the chosen key when it does not parse
+/// (never a fall back to a weaker version), [`WrapError::NoRandomness`] if
+/// the random source fails. An empty key counts as none.
 pub fn wrap_for(
     p256: Option<&[u8]>,
     xwing: Option<&[u8]>,
+    mlkem1024p384: Option<&[u8]>,
     plaintext: &[u8],
 ) -> Result<Option<Wrapped>, WrapError> {
-    match (p256.filter(|k| !k.is_empty()), xwing.filter(|k| !k.is_empty())) {
-        (_, Some(x)) => wrap_v2(x, plaintext).map(|w| Some(Wrapped::V2(w))),
-        (Some(p), None) => wrap(p, plaintext).map(|w| Some(Wrapped::V1(w))),
-        (None, None) => Ok(None),
+    match (
+        p256.filter(|k| !k.is_empty()),
+        xwing.filter(|k| !k.is_empty()),
+        mlkem1024p384.filter(|k| !k.is_empty()),
+    ) {
+        (_, _, Some(k)) => wrap_v3(k, plaintext).map(|w| Some(Wrapped::V3(w))),
+        (_, Some(x), None) => wrap_v2(x, plaintext).map(|w| Some(Wrapped::V2(w))),
+        (Some(p), None, None) => wrap(p, plaintext).map(|w| Some(Wrapped::V1(w))),
+        (None, None, None) => Ok(None),
     }
 }
 
@@ -647,11 +924,34 @@ pub const fn v2_required(tenant_requires: bool, now_unix: i64, cutover_unix: i64
     tenant_requires || now_unix >= cutover_unix
 }
 
-/// What [`wrap_for`] would answer is allowed under [`v2_required`]: only an
-/// enclave with an X-Wing key passes when v2 is required.
+/// What [`wrap_for`] would answer is allowed under the tenant's floor.
+///
+/// When v3 is required ([`v3_required`]) only an enclave with an
+/// MLKEM1024-P384 key passes; when v2 is required ([`v2_required`]) an
+/// enclave with an X-Wing or an MLKEM1024-P384 key passes (v3 is stronger
+/// than the floor v2 sets, and [`wrap_for`] picks it); else every enclave.
 #[must_use]
-pub fn release_allowed(v2_is_required: bool, xwing: Option<&[u8]>) -> bool {
-    !v2_is_required || xwing.is_some_and(|k| !k.is_empty())
+pub fn release_allowed(
+    v2_is_required: bool,
+    v3_is_required: bool,
+    xwing: Option<&[u8]>,
+    mlkem1024p384: Option<&[u8]>,
+) -> bool {
+    let has = |k: Option<&[u8]>| k.is_some_and(|k| !k.is_empty());
+    if v3_is_required {
+        return has(mlkem1024p384);
+    }
+    !v2_is_required || has(xwing) || has(mlkem1024p384)
+}
+
+/// Whether a release to this tenant requires v3: its setting alone.
+///
+/// No date decides it for every tenant, unlike v2's cutover (Q-PQ4K-1 of
+/// `docs/specs/pq-cnsa2-study.md`). When it does, an enclave that registered
+/// no MLKEM1024-P384 key receives nothing: no v2 or v1 wrap, no clear form.
+#[must_use]
+pub const fn v3_required(tenant_requires_v3: bool) -> bool {
+    tenant_requires_v3
 }
 
 #[cfg(test)]
@@ -1038,10 +1338,10 @@ mod tests {
         let v1 = Wrapped::V1(wrap(&pubkey(&p256), b"one").expect("wraps"));
         let v2 = Wrapped::V2(wrap_v2(&x.public_key(), b"two").expect("wraps"));
         // S-WRAPV1: v1 to an enclave holding an X-Wing key is a downgrade.
-        assert_eq!(unwrap_any(&p256, Some(&x), &v1).unwrap_err(), WrapError::Downgrade);
-        assert_eq!(unwrap_any(&p256, None, &v1).expect("v1").as_slice(), b"one");
-        assert_eq!(unwrap_any(&p256, Some(&x), &v2).expect("v2").as_slice(), b"two");
-        assert_eq!(unwrap_any(&p256, None, &v2).unwrap_err(), WrapError::Malformed);
+        assert_eq!(unwrap_any(&p256, Some(&x), None, &v1).unwrap_err(), WrapError::Downgrade);
+        assert_eq!(unwrap_any(&p256, None, None, &v1).expect("v1").as_slice(), b"one");
+        assert_eq!(unwrap_any(&p256, Some(&x), None, &v2).expect("v2").as_slice(), b"two");
+        assert_eq!(unwrap_any(&p256, None, None, &v2).unwrap_err(), WrapError::Malformed);
     }
 
     #[test]
@@ -1050,16 +1350,16 @@ mod tests {
         let p256 = recipient();
         let x = seed_of(&f, "alice");
         let (pp, xp) = (pubkey(&p256), x.public_key());
-        assert!(matches!(wrap_for(Some(&pp), Some(&xp), b"s"), Ok(Some(Wrapped::V2(_)))));
-        assert!(matches!(wrap_for(None, Some(&xp), b"s"), Ok(Some(Wrapped::V2(_)))));
-        assert!(matches!(wrap_for(Some(&pp), None, b"s"), Ok(Some(Wrapped::V1(_)))));
-        assert!(matches!(wrap_for(Some(&pp), Some(&[]), b"s"), Ok(Some(Wrapped::V1(_)))));
-        assert!(matches!(wrap_for(None, None, b"s"), Ok(None)));
-        assert!(matches!(wrap_for(Some(&[]), None, b"s"), Ok(None)));
+        assert!(matches!(wrap_for(Some(&pp), Some(&xp), None, b"s"), Ok(Some(Wrapped::V2(_)))));
+        assert!(matches!(wrap_for(None, Some(&xp), None, b"s"), Ok(Some(Wrapped::V2(_)))));
+        assert!(matches!(wrap_for(Some(&pp), None, None, b"s"), Ok(Some(Wrapped::V1(_)))));
+        assert!(matches!(wrap_for(Some(&pp), Some(&[]), None, b"s"), Ok(Some(Wrapped::V1(_)))));
+        assert!(matches!(wrap_for(None, None, None, b"s"), Ok(None)));
+        assert!(matches!(wrap_for(Some(&[]), None, Some(&[]), b"s"), Ok(None)));
         // A registered X-Wing key that does not parse is an error, never a
         // fall back to v1.
         assert_eq!(
-            wrap_for(Some(&pp), Some(&[1u8; 10]), b"s").unwrap_err(),
+            wrap_for(Some(&pp), Some(&[1u8; 10]), None, b"s").unwrap_err(),
             WrapError::BadRecipientKey
         );
     }
@@ -1075,10 +1375,234 @@ mod tests {
             crate::enrolment_credential::parse_cutover("2027-01-01T00:00:00Z"),
             Some(cut)
         );
-        assert!(release_allowed(false, None));
-        assert!(!release_allowed(true, None));
-        assert!(!release_allowed(true, Some(&[])));
-        assert!(release_allowed(true, Some(&[1u8])));
+        assert!(release_allowed(false, false, None, None));
+        assert!(!release_allowed(true, false, None, None));
+        assert!(!release_allowed(true, false, Some(&[]), None));
+        assert!(release_allowed(true, false, Some(&[1u8]), None));
+    }
+
+    // ---- v3, held to its own fixture (2026-12-02, lot PQ-4-KEM) --------------
+
+    const FIXTURE_V3: &str = include_str!("../tests/fixtures/secret_wrap_v3.json");
+
+    fn fixture_v3() -> serde_json::Value {
+        serde_json::from_str(FIXTURE_V3).expect("the v3 fixture is JSON")
+    }
+
+    fn v3_key_of(f: &serde_json::Value, name: &str) -> MlKem1024P384SecretKey {
+        let r = f["v3"]["recipients"]
+            .as_array()
+            .expect("recipients")
+            .iter()
+            .find(|r| r["name"] == name)
+            .expect("the recipient is listed");
+        MlKem1024P384SecretKey::from_seed(hex(&r["seed"]).try_into().expect("32 bytes"))
+    }
+
+    fn v3_form(v: &serde_json::Value) -> WrappedSecretV3 {
+        serde_json::from_value(v.clone()).expect("a v3 wrapped form")
+    }
+
+    #[test]
+    fn v3_the_draft_a6_vector_through_the_hpke_crate() {
+        // draft-ietf-hpke-pq-05 A.6.1, copied from the draft's text by the
+        // generator: MLKEM1024-P384, HKDF-SHA384, AES-256-GCM, v3's suite
+        // exactly. DeriveKeyPair, the public key, and the first two
+        // encryptions opened by one receiver context.
+        use hpke::{Deserializable as _, Kem as _, Serializable as _};
+        let a = &fixture_v3()["anchor"];
+        assert_eq!(a["suite"]["kem_id"], V3_KEM_ID);
+        assert_eq!(a["suite"]["kdf_id"], V3_KDF_ID);
+        assert_eq!(a["suite"]["aead_id"], V3_AEAD_ID);
+        let (sk, pk) = V3Kem::derive_keypair(&hex(&a["ikmR"]));
+        assert_eq!(sk.to_bytes().to_vec(), hex(&a["skRm"]));
+        assert_eq!(pk.to_bytes().to_vec(), hex(&a["pkRm"]));
+        let key = MlKem1024P384SecretKey::from_seed(hex(&a["skRm"]).try_into().expect("32 bytes"));
+        assert_eq!(key.public_key(), hex(&a["pkRm"]));
+        let enc = <V3Kem as hpke::Kem>::EncappedKey::from_bytes(&hex(&a["enc"])).expect("enc");
+        let mut ctx = hpke::setup_receiver::<V3Aead, V3Kdf, V3Kem>(
+            &hpke::OpModeR::Base,
+            &sk,
+            &enc,
+            &hex(&a["info"]),
+        )
+        .expect("decapsulates");
+        let encryptions = a["encryptions"].as_array().expect("encryptions");
+        assert_eq!(encryptions.len(), 2);
+        for e in encryptions {
+            let pt = ctx.open(&hex(&e["ct"]), &hex(&e["aad"])).expect("opens");
+            assert_eq!(pt, hex(&e["pt"]), "sequence {}", e["sequence"]);
+        }
+    }
+
+    #[test]
+    fn v3_the_recipients_are_derive_key_pair_of_their_ikm() {
+        use hpke::{Kem as _, Serializable as _};
+        let f = fixture_v3();
+        for r in f["v3"]["recipients"].as_array().expect("recipients") {
+            let (sk, pk) = V3Kem::derive_keypair(&hex(&r["ikm"]));
+            assert_eq!(sk.to_bytes().to_vec(), hex(&r["seed"]));
+            assert_eq!(pk.to_bytes().to_vec(), hex(&r["public_key"]));
+            let key = v3_key_of(&f, r["name"].as_str().expect("name"));
+            assert_eq!(key.public_key(), hex(&r["public_key"]));
+            assert_eq!(key.public_key().len(), MLKEM1024P384_PUBKEY_LEN);
+        }
+    }
+
+    #[test]
+    fn v3_the_fixtures_accepted_vectors_open() {
+        let f = fixture_v3();
+        assert_eq!(f["v3"]["suite"]["kem_id"], V3_KEM_ID);
+        assert_eq!(f["v3"]["suite"]["kdf_id"], V3_KDF_ID);
+        assert_eq!(f["v3"]["suite"]["aead_id"], V3_AEAD_ID);
+        assert_eq!(f["v3"]["domain"].as_str(), Some("occam/secret-wrap/v3"));
+        let accepted = f["v3"]["accepted"].as_array().expect("accepted");
+        assert_eq!(accepted.len(), 3);
+        for a in accepted {
+            let key = v3_key_of(&f, a["recipient"].as_str().expect("recipient"));
+            assert_eq!(info_v3(&key.public_key()), hex(&a["info"]), "{}", a["name"]);
+            let pt = unwrap_v3(&key, &v3_form(&a["wrapped"])).expect("opens");
+            assert_eq!(pt.to_vec(), hex(&a["plaintext"]), "{}", a["name"]);
+        }
+    }
+
+    #[test]
+    fn v3_the_fixtures_refused_vectors_are_refused_for_their_reason() {
+        let f = fixture_v3();
+        let refused = f["v3"]["refused"].as_array().expect("refused");
+        assert_eq!(refused.len(), 12);
+        for r in refused {
+            let key = v3_key_of(&f, r["recipient"].as_str().expect("recipient"));
+            let want = match r["error"].as_str() {
+                Some("malformed") => WrapError::Malformed,
+                Some("decryption_failed") => WrapError::DecryptionFailed,
+                other => panic!("unknown error {other:?}"),
+            };
+            let form = v3_form(&r["wrapped"]);
+            assert_eq!(unwrap_v3(&key, &form).unwrap_err(), want, "{}", r["name"]);
+        }
+    }
+
+    #[test]
+    fn v3_a_wrap_opens_and_names_its_version() {
+        let f = fixture_v3();
+        let key = v3_key_of(&f, "alice");
+        let w = wrap_v3(&key.public_key(), b"a weights key").expect("wraps");
+        assert_eq!(w.v, 3);
+        assert_eq!(base64url_decode(&w.enc).expect("b64").len(), MLKEM1024P384_ENC_LEN);
+        assert_eq!(unwrap_v3(&key, &w).expect("opens").as_slice(), b"a weights key");
+        let other = v3_key_of(&f, "bob");
+        assert_eq!(unwrap_v3(&other, &w).unwrap_err(), WrapError::DecryptionFailed);
+    }
+
+    #[test]
+    fn v3_the_seal_uses_the_randomness_it_is_given_and_no_more() {
+        // Deterministic given its 80 bytes (ML-KEM-1024's 32, P-384's 48):
+        // an encapsulation that drew more or fewer would be refused.
+        let key = v3_key_of(&fixture_v3(), "alice");
+        let pk = key.public_key();
+        let one = || Zeroizing::new([0x42u8; ENCAP_RANDOMNESS_LEN_V3]);
+        let a = seal_v3(&pk, b"x", one()).expect("seals");
+        let b = seal_v3(&pk, b"x", one()).expect("seals");
+        assert_eq!(a, b);
+        let c = seal_v3(&pk, b"x", Zeroizing::new([0x43u8; ENCAP_RANDOMNESS_LEN_V3])).expect("seals");
+        assert_ne!(a.enc, c.enc);
+        assert_eq!(unwrap_v3(&key, &a).expect("opens").as_slice(), b"x");
+    }
+
+    #[test]
+    fn v3_two_wraps_of_one_secret_differ_and_hide_the_plaintext() {
+        let key = v3_key_of(&fixture_v3(), "alice");
+        let a = wrap_v3(&key.public_key(), b"correct-horse-battery-staple").expect("wraps");
+        let b = wrap_v3(&key.public_key(), b"correct-horse-battery-staple").expect("wraps");
+        assert_ne!(a.enc, b.enc);
+        assert_ne!(a.ct, b.ct);
+        let wire = serde_json::to_string(&Wrapped::V3(a)).expect("serialises");
+        assert!(!wire.contains("correct-horse"));
+        assert!(wire.starts_with("{\"v\":3,\"enc\":"), "{wire}");
+    }
+
+    #[test]
+    fn v3_a_key_that_is_not_mlkem1024_p384_is_refused() {
+        let key = v3_key_of(&fixture_v3(), "alice");
+        let pk = key.public_key();
+        assert!(validate_recipient_key_v3(&pk).is_ok());
+        let mut off_curve = pk.clone();
+        off_curve[MLKEM1024P384_PUBKEY_LEN - 1] ^= 1;
+        let bad_keys = [
+            pk[..MLKEM1024P384_PUBKEY_LEN - 1].to_vec(),
+            [pk.clone(), vec![0]].concat(),
+            vec![],
+            vec![0xffu8; MLKEM1024P384_PUBKEY_LEN],
+            off_curve,
+            seed_of(&fixture(), "alice").public_key(),
+        ];
+        for bad in bad_keys {
+            assert_eq!(validate_recipient_key_v3(&bad).unwrap_err(), WrapError::BadRecipientKey);
+            assert_eq!(wrap_v3(&bad, b"x").unwrap_err(), WrapError::BadRecipientKey);
+        }
+    }
+
+    #[test]
+    fn v3_and_v2_forms_parse_by_their_version() {
+        let f3 = fixture_v3();
+        let v3: Wrapped =
+            serde_json::from_value(f3["v3"]["accepted"][0]["wrapped"].clone()).expect("parses");
+        assert!(matches!(v3, Wrapped::V3(_)) && v3.version() == 3);
+        let again = serde_json::to_value(&v3).expect("serialises");
+        assert_eq!(again, f3["v3"]["accepted"][0]["wrapped"]);
+        let v2: Wrapped =
+            serde_json::from_value(fixture()["v2"]["accepted"][0]["wrapped"].clone()).expect("parses");
+        assert!(matches!(v2, Wrapped::V2(_)) && v2.version() == 2);
+        // Any other v on an HPKE form stays a V2, whose unwrap refuses it.
+        let v9: Wrapped =
+            serde_json::from_value(serde_json::json!({"v": 9, "enc": "AA", "ct": "AA"})).expect("parses");
+        assert!(matches!(v9, Wrapped::V2(_)) && v9.version() == 9);
+    }
+
+    #[test]
+    fn unwrap_any_never_opens_a_weaker_version_than_the_strongest_key() {
+        let p256 = recipient();
+        let x = seed_of(&fixture(), "alice");
+        let k = v3_key_of(&fixture_v3(), "alice");
+        let v1 = Wrapped::V1(wrap(&pubkey(&p256), b"one").expect("wraps"));
+        let v2 = Wrapped::V2(wrap_v2(&x.public_key(), b"two").expect("wraps"));
+        let v3 = Wrapped::V3(wrap_v3(&k.public_key(), b"three").expect("wraps"));
+        assert_eq!(unwrap_any(&p256, Some(&x), Some(&k), &v3).expect("v3").as_slice(), b"three");
+        assert_eq!(unwrap_any(&p256, None, Some(&k), &v3).expect("v3").as_slice(), b"three");
+        assert_eq!(unwrap_any(&p256, Some(&x), None, &v3).unwrap_err(), WrapError::Malformed);
+        assert_eq!(unwrap_any(&p256, Some(&x), Some(&k), &v2).unwrap_err(), WrapError::Downgrade);
+        assert_eq!(unwrap_any(&p256, Some(&x), Some(&k), &v1).unwrap_err(), WrapError::Downgrade);
+        assert_eq!(unwrap_any(&p256, None, Some(&k), &v1).unwrap_err(), WrapError::Downgrade);
+        assert_eq!(unwrap_any(&p256, Some(&x), None, &v2).expect("v2").as_slice(), b"two");
+    }
+
+    #[test]
+    fn wrap_for_takes_v3_whenever_an_mlkem1024_p384_key_is_registered() {
+        let p256 = recipient();
+        let (pp, xp) = (pubkey(&p256), seed_of(&fixture(), "alice").public_key());
+        let kp = v3_key_of(&fixture_v3(), "alice").public_key();
+        assert!(matches!(wrap_for(Some(&pp), Some(&xp), Some(&kp), b"s"), Ok(Some(Wrapped::V3(_)))));
+        assert!(matches!(wrap_for(None, None, Some(&kp), b"s"), Ok(Some(Wrapped::V3(_)))));
+        assert!(matches!(wrap_for(Some(&pp), Some(&xp), Some(&[]), b"s"), Ok(Some(Wrapped::V2(_)))));
+        // A registered MLKEM1024-P384 key that does not parse is an error,
+        // never a fall back to v2 or v1.
+        assert_eq!(
+            wrap_for(Some(&pp), Some(&xp), Some(&[1u8; 10]), b"s").unwrap_err(),
+            WrapError::BadRecipientKey
+        );
+    }
+
+    #[test]
+    fn v3_is_required_by_the_tenant_alone_and_v3_meets_the_v2_floor() {
+        assert!(v3_required(true));
+        assert!(!v3_required(false));
+        let (x, k) = (Some(&[1u8][..]), Some(&[2u8][..]));
+        assert!(!release_allowed(false, true, x, None));
+        assert!(!release_allowed(true, true, x, Some(&[])));
+        assert!(release_allowed(false, true, None, k));
+        assert!(release_allowed(true, false, None, k));
+        assert!(release_allowed(true, true, x, k));
     }
 
     // ---- open_v2_with_info, held to the okms key mode's fixture -------------

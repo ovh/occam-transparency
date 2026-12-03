@@ -11,13 +11,15 @@
 //! measured 2026-10-22), not the AES-256-GCM of the suite Q-CI-01 decided,
 //! and its other backend is NSS, C. So the framing, about forty lines of
 //! byte layout and one key derivation, is here, written to be generic over
-//! the suite, and held three ways: to RFC 9458's Appendix A byte for byte
-//! (X25519, AES-128-GCM), to the `ohttp` crate in both directions on the
-//! suites it supports (tests only), and, for the gateway's suite, to RFC
-//! 9180's vectors (its key schedule and AES-256-GCM) and to
-//! `draft-ietf-hpke-pq-05` Appendix A.5 (X-Wing) through the same `hpke`
-//! calls. Since the suite became X-Wing (Q-PQ-1, 2026-10-24), `ohttp` 0.8.0
-//! could not carry it whole anyway: it has no X-Wing.
+//! the suite (its KEM, its KDF, its AEAD), and held three ways: to RFC
+//! 9458's Appendix A byte for byte (X25519, HKDF-SHA256, AES-128-GCM), to
+//! the `ohttp` crate in both directions on the suites it supports (tests
+//! only), and, for the gateway's suite, to `draft-ietf-hpke-pq-05` Appendix
+//! A.6 (MLKEM1024-P384, HKDF-SHA384, AES-256-GCM: exactly the one suite)
+//! through the same `hpke` calls. Since the suite became post-quantum
+//! (X-Wing on 2026-10-24, Q-PQ-1; MLKEM1024-P384 on 2026-12-03,
+//! PQ-4-KEM-CI), `ohttp` 0.8.0 could not carry it whole anyway: it has
+//! neither KEM.
 //!
 //! # The layout
 //!
@@ -26,10 +28,13 @@
 //! info     = "message/bhttp request" ‖ 0x00 ‖ the 7-byte header
 //! secret   = context.Export("message/bhttp response", max(Nn, Nk))
 //! response = response_nonce(max(Nn, Nk)) ‖ AEAD-Seal(key, nonce, "", plaintext)
-//!   prk   = HKDF-Extract(salt = enc ‖ response_nonce, secret)
-//!   key   = HKDF-Expand(prk, "key", Nk)
-//!   nonce = HKDF-Expand(prk, "nonce", Nn)
+//!   prk   = Extract(salt = enc ‖ response_nonce, secret)
+//!   key   = Expand(prk, "key", Nk)
+//!   nonce = Expand(prk, "nonce", Nn)
 //! ```
+//!
+//! `Extract` and `Expand` are the suite's KDF (RFC 9458 section 4.4):
+//! HKDF-SHA384 for the one suite, HKDF-SHA256 for RFC 9458's example.
 //!
 //! # A streamed response (CI-2d)
 //!
@@ -71,6 +76,29 @@ pub const HEADER_LEN: usize = 7;
 /// AES-GCM's nonce length.
 const NN: usize = 12;
 
+/// The hash of a response's key derivation: the suite's KDF (RFC 9458
+/// section 4.4), HKDF-SHA384 for the one suite, HKDF-SHA256 for the RFC's
+/// example and the `ohttp` crate's suites.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResponseKdf {
+    /// HKDF-SHA256, KDF `0x0001`.
+    Sha256,
+    /// HKDF-SHA384, KDF `0x0002`.
+    Sha384,
+}
+
+impl ResponseKdf {
+    /// The response KDF of the HPKE KDF `kdf_id`, if it is one of the two.
+    #[must_use]
+    pub const fn of(kdf_id: u16) -> Option<Self> {
+        match kdf_id {
+            0x0001 => Some(Self::Sha256),
+            0x0002 => Some(Self::Sha384),
+            _ => None,
+        }
+    }
+}
+
 /// Why a request does not open, or a response cannot be sealed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameError {
@@ -82,6 +110,8 @@ pub enum FrameError {
     Open,
     /// The response key length is not AES-GCM's 16 or 32.
     KeyLength,
+    /// The suite's KDF is neither HKDF-SHA256 nor HKDF-SHA384.
+    Kdf,
     /// The response AEAD failed.
     Seal,
 }
@@ -102,6 +132,7 @@ pub struct Responder {
     secret: Vec<u8>,
     chunked_secret: Vec<u8>,
     enc: Vec<u8>,
+    kdf: ResponseKdf,
 }
 
 impl Drop for Responder {
@@ -121,20 +152,28 @@ pub struct Opened {
     pub responder: Responder,
 }
 
-/// Open `request` with `sk` under the suite `K`, `A` (HKDF-SHA256), the
-/// response key `nk` bytes (`Nk` of `A`).
+/// Open `request` with `sk` under the suite `K`, `F`, `A`, the response key
+/// `nk` bytes (`Nk` of `A`), the response derived with `F` as well.
 ///
 /// # Errors
 ///
-/// `Truncated`, `Enc`, `Open`.
-pub fn open<K: KemTrait, A: hpke::aead::Aead>(sk: &K::PrivateKey, request: &[u8], enc_len: usize, nk: usize) -> Result<Opened, FrameError> {
+/// `Kdf`, `Truncated`, `Enc`, `Open`.
+pub fn open<K: KemTrait, F: hpke::kdf::Kdf, A: hpke::aead::Aead>(
+    sk: &K::PrivateKey,
+    request: &[u8],
+    enc_len: usize,
+    nk: usize,
+) -> Result<Opened, FrameError> {
+    // `KDF_ID` is the `hpke` crate's own identifier of `F` (public, hidden
+    // from its documentation): the response is derived with the same KDF.
+    let kdf = ResponseKdf::of(F::KDF_ID).ok_or(FrameError::Kdf)?;
     if request.len() < HEADER_LEN + enc_len {
         return Err(FrameError::Truncated);
     }
     let (header, rest) = request.split_at(HEADER_LEN);
     let (enc, ct) = rest.split_at(enc_len);
     let encapped = K::EncappedKey::from_bytes(enc).map_err(|_| FrameError::Enc)?;
-    let mut ctx = hpke::setup_receiver::<A, hpke::kdf::HkdfSha256, K>(&hpke::OpModeR::Base, sk, &encapped, &info(header))
+    let mut ctx = hpke::setup_receiver::<A, F, K>(&hpke::OpModeR::Base, sk, &encapped, &info(header))
         .map_err(|_| FrameError::Open)?;
     let plaintext = ctx.open(ct, b"").map_err(|_| FrameError::Open)?;
     let mut secret = vec![0u8; nk.max(NN)];
@@ -148,6 +187,7 @@ pub fn open<K: KemTrait, A: hpke::aead::Aead>(sk: &K::PrivateKey, request: &[u8]
             secret,
             chunked_secret,
             enc: enc.to_vec(),
+            kdf,
         },
     })
 }
@@ -171,7 +211,7 @@ impl Responder {
     /// `KeyLength`, `Seal`.
     pub fn seal_with(&self, response: &[u8], response_nonce: &[u8]) -> Result<Vec<u8>, FrameError> {
         let nk = self.secret.len();
-        let (mut key, iv) = response_keys(&self.secret, &self.enc, response_nonce)?;
+        let (mut key, iv) = response_keys(self.kdf, &self.secret, &self.enc, response_nonce)?;
         let nonce = aes_gcm::Nonce::from(iv);
         let ct = match nk {
             16 => aes_gcm::Aes128Gcm::new_from_slice(&key).map_err(|_| FrameError::Seal)?.encrypt(&nonce, response),
@@ -195,7 +235,7 @@ impl Responder {
     pub fn chunked(&self) -> Result<ChunkSealer, FrameError> {
         let mut nonce = vec![0u8; self.chunked_secret.len()];
         rand::rand_core::UnwrapErr(rand::rngs::SysRng).fill_bytes(&mut nonce);
-        ChunkSealer::new(&self.chunked_secret, &self.enc, &nonce)
+        ChunkSealer::new(self.kdf, &self.chunked_secret, &self.enc, &nonce)
     }
 
     /// The same with this `response_nonce` (the vectors' path).
@@ -205,25 +245,34 @@ impl Responder {
     /// `KeyLength`, `Seal`.
     #[cfg(test)]
     pub fn chunked_with(&self, response_nonce: &[u8]) -> Result<ChunkSealer, FrameError> {
-        ChunkSealer::new(&self.chunked_secret, &self.enc, response_nonce)
+        ChunkSealer::new(self.kdf, &self.chunked_secret, &self.enc, response_nonce)
     }
 }
 
 /// RFC 9458 section 4.4's key and nonce, for a whole response and a
-/// chunked one alike: `HKDF-Extract(enc ‖ response_nonce, secret)`, then
-/// "key" (as long as the secret) and "nonce" (Nn).
-fn response_keys(secret: &[u8], enc: &[u8], response_nonce: &[u8]) -> Result<(Vec<u8>, [u8; NN]), FrameError> {
+/// chunked one alike: the suite's `Extract(enc ‖ response_nonce, secret)`,
+/// then "key" (as long as the secret) and "nonce" (Nn).
+fn response_keys(kdf: ResponseKdf, secret: &[u8], enc: &[u8], response_nonce: &[u8]) -> Result<(Vec<u8>, [u8; NN]), FrameError> {
     let nk = secret.len();
     if response_nonce.len() != nk {
         return Err(FrameError::KeyLength);
     }
     let mut salt = enc.to_vec();
     salt.extend_from_slice(response_nonce);
-    let hk = hkdf::Hkdf::<sha2::Sha256>::new(Some(&salt), secret);
     let mut key = vec![0u8; nk];
-    hk.expand(b"key", &mut key).map_err(|_| FrameError::Seal)?;
     let mut iv = [0u8; NN];
-    hk.expand(b"nonce", &mut iv).map_err(|_| FrameError::Seal)?;
+    match kdf {
+        ResponseKdf::Sha256 => {
+            let hk = hkdf::Hkdf::<sha2::Sha256>::new(Some(&salt), secret);
+            hk.expand(b"key", &mut key).map_err(|_| FrameError::Seal)?;
+            hk.expand(b"nonce", &mut iv).map_err(|_| FrameError::Seal)?;
+        }
+        ResponseKdf::Sha384 => {
+            let hk = hkdf::Hkdf::<sha2::Sha384>::new(Some(&salt), secret);
+            hk.expand(b"key", &mut key).map_err(|_| FrameError::Seal)?;
+            hk.expand(b"nonce", &mut iv).map_err(|_| FrameError::Seal)?;
+        }
+    }
     Ok((key, iv))
 }
 
@@ -267,14 +316,14 @@ pub fn varint(n: u64) -> Vec<u8> {
 }
 
 impl ChunkSealer {
-    /// From an exported chunked secret, the request's `enc` and the response
-    /// nonce (as long as the secret).
+    /// From the suite's response KDF, an exported chunked secret, the
+    /// request's `enc` and the response nonce (as long as the secret).
     ///
     /// # Errors
     ///
     /// `KeyLength`, `Seal`.
-    pub fn new(secret: &[u8], enc: &[u8], response_nonce: &[u8]) -> Result<Self, FrameError> {
-        let (mut key, nonce) = response_keys(secret, enc, response_nonce)?;
+    pub fn new(kdf: ResponseKdf, secret: &[u8], enc: &[u8], response_nonce: &[u8]) -> Result<Self, FrameError> {
+        let (mut key, nonce) = response_keys(kdf, secret, enc, response_nonce)?;
         let aead = match secret.len() {
             16 => ChunkAead::A128(Box::new(aes_gcm::Aes128Gcm::new_from_slice(&key).map_err(|_| FrameError::Seal)?)),
             32 => ChunkAead::A256(Box::new(aes_gcm::Aes256Gcm::new_from_slice(&key).map_err(|_| FrameError::Seal)?)),

@@ -122,7 +122,7 @@ async fn run() -> Result<(), String> {
             listen = %listen,
             key_id = key.key_id,
             not_after = key.not_after,
-            "ci-gateway: listening, one HPKE key in memory (X-Wing, HKDF-SHA256, AES-256-GCM)"
+            "ci-gateway: listening, one HPKE key in memory (MLKEM1024-P384, HKDF-SHA384, AES-256-GCM)"
         );
     }
     tokio::spawn(server::keep_published(Arc::clone(&state)));

@@ -143,6 +143,35 @@ pub const XWING_KEY_ALONE_MESSAGE: &str =
 pub const XWING_KEY_INVALID_MESSAGE: &str =
     "encryption_pubkey_xwing is not a 1216-byte X-Wing public key";
 
+/// Why an enrolment carrying `encryption_pubkey_mlkem1024p384: []` is
+/// refused (400).
+pub const EMPTY_MLKEM1024P384_KEY_MESSAGE: &str =
+    "encryption_pubkey_mlkem1024p384 is empty: send the 1665-byte MLKEM1024-P384 public key the \
+     quote commits to, or omit the field";
+
+/// Why an enrolment carrying an MLKEM1024-P384 key without a P-256 key is
+/// refused (400): the binding v4 commits to every key, and a release falls
+/// back to none.
+pub const MLKEM1024P384_KEY_ALONE_MESSAGE: &str =
+    "encryption_pubkey_mlkem1024p384 was sent without encryption_pubkey: send both keys, or neither";
+
+/// Why an enrolment whose MLKEM1024-P384 key does not parse is refused (400).
+pub const MLKEM1024P384_KEY_INVALID_MESSAGE: &str =
+    "encryption_pubkey_mlkem1024p384 is not a 1665-byte MLKEM1024-P384 public key";
+
+/// The MLKEM1024-P384 key's shape (2026-12-02, lot PQ-4-KEM), as
+/// [`xwing_key_shape_refusal`] for the X-Wing key.
+const fn mlkem1024p384_key_shape_refusal(
+    p256: Option<&[u8]>,
+    mlkem1024p384: Option<&[u8]>,
+) -> Option<&'static str> {
+    match (p256, mlkem1024p384) {
+        (_, Some([])) => Some(EMPTY_MLKEM1024P384_KEY_MESSAGE),
+        (None, Some(_)) => Some(MLKEM1024P384_KEY_ALONE_MESSAGE),
+        _ => None,
+    }
+}
+
 /// The X-Wing key's shape, before anything else is read (2026-10-24, lot
 /// PQ-2): `None` when the request is acceptable on that ground.
 const fn xwing_key_shape_refusal(p256: Option<&[u8]>, xwing: Option<&[u8]>) -> Option<&'static str> {
@@ -656,6 +685,10 @@ pub struct EnclaveRecord {
     /// `secret_wrap` v2 (2026-10-24, lot PQ-2), when the agent registered
     /// one beside its P-256 key, both bound by the enrolment binding v3.
     pub encryption_pubkey_xwing: Option<Vec<u8>>,
+    /// The MLKEM1024-P384 public key (1665 bytes) a release wraps to with
+    /// `secret_wrap` v3 (2026-12-02, lot PQ-4-KEM), when the agent registered
+    /// one, every key bound by the enrolment binding v4.
+    pub encryption_pubkey_mlkem1024p384: Option<Vec<u8>>,
 }
 
 /// One agent leaf certificate, as `agent_certificates` stores it.
@@ -847,13 +880,15 @@ pub trait EnclaveStore: Send + Sync {
     /// a P-256 key is offered, the stored X-Wing key becomes the request's,
     /// `None` included, since an agent that enrolled again without one holds
     /// no X-Wing key any more and a v2 wrap to the old one would reach
-    /// nobody; when no P-256 key is offered both are left alone.
+    /// nobody; when no P-256 key is offered both are left alone. The
+    /// MLKEM1024-P384 key (2026-12-02) moves the same way.
     async fn renew_cert(
         &self,
         enclave_id: Uuid,
         new_cert_expires_at: chrono::DateTime<Utc>,
         encryption_pubkey: Option<&[u8]>,
         encryption_pubkey_xwing: Option<&[u8]>,
+        encryption_pubkey_mlkem1024p384: Option<&[u8]>,
     ) -> Result<(), EnrollmentError>;
 
     /// `cert_ttl_secs` from the policy that governs this enclave, if any.
@@ -1441,6 +1476,7 @@ impl EnclaveStore for InMemoryEnclaveStore {
         new_cert_expires_at: chrono::DateTime<Utc>,
         encryption_pubkey: Option<&[u8]>,
         encryption_pubkey_xwing: Option<&[u8]>,
+        encryption_pubkey_mlkem1024p384: Option<&[u8]>,
     ) -> Result<(), EnrollmentError> {
         let mut guard = self.records.write().await;
         if let Some(rec) = guard.iter_mut().find(|r| r.enclave_id == enclave_id) {
@@ -1455,6 +1491,8 @@ impl EnclaveStore for InMemoryEnclaveStore {
             if let Some(key) = encryption_pubkey {
                 rec.encryption_pubkey = Some(key.to_vec());
                 rec.encryption_pubkey_xwing = encryption_pubkey_xwing.map(<[u8]>::to_vec);
+                rec.encryption_pubkey_mlkem1024p384 =
+                    encryption_pubkey_mlkem1024p384.map(<[u8]>::to_vec);
             }
         }
         drop(guard);
@@ -2651,6 +2689,19 @@ where
             );
             return Err(EnrollmentError::SelfAttestationFailed { reason: reason.to_owned() });
         }
+        // The MLKEM1024-P384 key (2026-12-02, lot PQ-4-KEM): the same rules.
+        if let Some(reason) = mlkem1024p384_key_shape_refusal(
+            req.encryption_pubkey.as_deref(),
+            req.encryption_pubkey_mlkem1024p384.as_deref(),
+        ) {
+            tracing::warn!(
+                request_id = %request_id,
+                node_id = %req.node_id,
+                reason,
+                "Enrolment refused: the MLKEM1024-P384 encryption key"
+            );
+            return Err(EnrollmentError::SelfAttestationFailed { reason: reason.to_owned() });
+        }
         // The CSR (F-ENRCSR, 2026-10-23): not PKCS#10, or its self-signature
         // does not verify, refused 400 with a reason that names it, before
         // the nonce is spent and before anything is audited or counted on a
@@ -2672,13 +2723,14 @@ where
         // a nonce, and a v1 quote sent with one fails the comparison.
         let nonce = self.checked_enrolment_nonce(req, request_id)?;
         // What a credential's proof of possession signs (2026-10-05): the
-        // same binding the quote committed to (v2, or v3 with an X-Wing key),
-        // through the one function.
+        // same binding the quote committed to (v2, v3 with an X-Wing key, v4
+        // with an MLKEM1024-P384 key), through the one function.
         let binding = occam_shared::enrolment_binding::enrolment_binding_for(
             &nonce,
             &req.csr,
             &encryption_pubkey,
             req.encryption_pubkey_xwing.as_deref(),
+            req.encryption_pubkey_mlkem1024p384.as_deref(),
         );
         Ok(CheckedRequest { nonce, encryption_pubkey, binding })
     }
@@ -2711,12 +2763,14 @@ where
         // itself had been verified against AMD's VCEK.
         //
         // v3 when the agent registers an X-Wing key, v2 otherwise
-        // (2026-10-24): `enrolment_user_data_for` is the agent's choice too.
+        // (2026-10-24), v4 with an MLKEM1024-P384 key (2026-12-02):
+        // `enrolment_user_data_for` is the agent's choice too.
         let user_data = occam_shared::enrolment_binding::enrolment_user_data_for(
             nonce,
             &req.csr,
             encryption_pubkey,
             req.encryption_pubkey_xwing.as_deref(),
+            req.encryption_pubkey_mlkem1024p384.as_deref(),
         );
         // A composite node enrols on its CPU quote (B300-13, AI-EVD-04,
         // AI-EVD-05): verifier-svc is asked for its CPU half
@@ -2754,6 +2808,15 @@ where
         {
             return Err(EnrollmentError::SelfAttestationFailed {
                 reason: XWING_KEY_INVALID_MESSAGE.to_owned(),
+            });
+        }
+        if req
+            .encryption_pubkey_mlkem1024p384
+            .as_deref()
+            .is_some_and(|k| occam_shared::secret_wrap::validate_recipient_key_v3(k).is_err())
+        {
+            return Err(EnrollmentError::SelfAttestationFailed {
+                reason: MLKEM1024P384_KEY_INVALID_MESSAGE.to_owned(),
             });
         }
 
@@ -3475,9 +3538,11 @@ where
                     // stored from the node's first. `binding` above is
                     // SHA256(csr ‖ encryption_pubkey) and was verified against
                     // the quote, so this arrives proven. The X-Wing key with
-                    // it (binding v3), absent included: see the trait.
+                    // it (binding v3), absent included: see the trait; the
+                    // MLKEM1024-P384 key too (binding v4, 2026-12-02).
                     req.encryption_pubkey.as_deref(),
                     req.encryption_pubkey_xwing.as_deref(),
+                    req.encryption_pubkey_mlkem1024p384.as_deref(),
                 )
                 .await?;
 
@@ -3574,6 +3639,7 @@ where
             encryption_pubkey: req.encryption_pubkey.clone(),
             // Bound with it by the binding v3 (2026-10-24).
             encryption_pubkey_xwing: req.encryption_pubkey_xwing.clone(),
+            encryption_pubkey_mlkem1024p384: req.encryption_pubkey_mlkem1024p384.clone(),
         };
 
         self.enclave_store.insert(&record).await?;
@@ -3826,6 +3892,7 @@ mod tests {
             csr: test_csr(),
             encryption_pubkey: None,
             encryption_pubkey_xwing: None,
+            encryption_pubkey_mlkem1024p384: None,
             bootstrap_token: None,
             enrolment_nonce: Some(fresh_enrolment_nonce()),
             enrolment_authorization: None,
@@ -4235,6 +4302,7 @@ mod tests {
             csr: test_csr(),
             encryption_pubkey: None,
             encryption_pubkey_xwing: None,
+            encryption_pubkey_mlkem1024p384: None,
             bootstrap_token: None,
             enrolment_nonce: Some(fresh_enrolment_nonce()),
             enrolment_authorization: None,
@@ -4486,9 +4554,16 @@ mod tests {
             new_cert_expires_at: chrono::DateTime<Utc>,
             encryption_pubkey: Option<&[u8]>,
             encryption_pubkey_xwing: Option<&[u8]>,
+            encryption_pubkey_mlkem1024p384: Option<&[u8]>,
         ) -> Result<(), EnrollmentError> {
             self.inner
-                .renew_cert(enclave_id, new_cert_expires_at, encryption_pubkey, encryption_pubkey_xwing)
+                .renew_cert(
+                    enclave_id,
+                    new_cert_expires_at,
+                    encryption_pubkey,
+                    encryption_pubkey_xwing,
+                    encryption_pubkey_mlkem1024p384,
+                )
                 .await
         }
         async fn policy_cert_ttl(
@@ -5539,6 +5614,7 @@ mod tests {
             &req.csr,
             &p,
             Some(&x),
+            None,
         );
         assert_ne!(
             v3,
@@ -5619,6 +5695,119 @@ mod tests {
         for (p, x, why) in cases {
             req.encryption_pubkey = p;
             req.encryption_pubkey_xwing = x;
+            let err = svc.enroll(Some(tenant_id), &fresh(&req)).await.unwrap_err();
+            assert!(
+                matches!(&err, EnrollmentError::SelfAttestationFailed { reason } if reason == why),
+                "got {err:?}"
+            );
+        }
+        assert_eq!(store.records.read().await.len(), 0, "a refused enrolment stored an enclave");
+    }
+
+    /// An MLKEM1024-P384 public key, deterministic from a seed (2026-12-02).
+    fn mlkem_key(seed: u8) -> Vec<u8> {
+        occam_shared::secret_wrap::MlKem1024P384SecretKey::from_seed([seed; 32]).public_key()
+    }
+
+    async fn stored_mlkem(
+        store: &std::sync::Arc<InMemoryEnclaveStore>,
+        enclave_id: Uuid,
+    ) -> Option<Vec<u8>> {
+        store
+            .find_by_id(enclave_id)
+            .await
+            .expect("the store answers")
+            .expect("the enclave is enrolled")
+            .encryption_pubkey_mlkem1024p384
+    }
+
+    /// PQ-4-KEM (2026-12-02): with an MLKEM1024-P384 key the quote is
+    /// verified against the binding v4 - nonce, CSR and every key - and a v3
+    /// quote (the X-Wing key alone) is refused: an MLKEM1024-P384 key the
+    /// quote did not commit to would receive every release.
+    #[tokio::test]
+    async fn a_quote_bound_with_v4_enrols_and_one_bound_with_v3_is_refused() {
+        let (mut req, mrenclave) = make_request();
+        let (p, x, k) = (p256_point(0x81), xwing_key(0x82), mlkem_key(0x83));
+        req.encryption_pubkey = Some(p.clone());
+        req.encryption_pubkey_xwing = Some(x.clone());
+        req.encryption_pubkey_mlkem1024p384 = Some(k.clone());
+        let v4 = occam_shared::enrolment_binding::enrolment_user_data_for(
+            &nonce_of(&req),
+            &req.csr,
+            &p,
+            Some(&x),
+            Some(&k),
+        );
+        let v3 = occam_shared::enrolment_binding::enrolment_user_data_for(&nonce_of(&req), &req.csr, &p, Some(&x), None);
+        assert_ne!(v4, v3, "with an MLKEM1024-P384 key the binding is v4");
+        let (svc, registry, tenant_store) = service_bound_to(&v4);
+        let tenant_id = create_tenant(&tenant_store).await;
+        registry.add(tenant_id, mrenclave).await.unwrap();
+        svc.enroll(Some(tenant_id), &req).await.expect("a v4 quote enrols");
+
+        let (mut req, mrenclave) = make_request();
+        req.encryption_pubkey = Some(p.clone());
+        req.encryption_pubkey_xwing = Some(x.clone());
+        let v3 = occam_shared::enrolment_binding::enrolment_user_data_for(&nonce_of(&req), &req.csr, &p, Some(&x), None);
+        req.encryption_pubkey_mlkem1024p384 = Some(k);
+        let (svc, registry, tenant_store) = service_bound_to(&v3);
+        let tenant_id = create_tenant(&tenant_store).await;
+        registry.add(tenant_id, mrenclave).await.unwrap();
+        let err = svc.enroll(Some(tenant_id), &req).await.unwrap_err();
+        assert!(matches!(err, EnrollmentError::SelfAttestationFailed { .. }), "got {err:?}");
+    }
+
+    /// PQ-4-KEM: the MLKEM1024-P384 key is stored, replaced, kept when no key
+    /// is offered, and cleared by an enrolment that offers a P-256 key
+    /// without one, as the X-Wing key is.
+    #[tokio::test]
+    async fn the_mlkem1024_p384_key_moves_with_the_p256_key() {
+        let (svc, registry, store, tenant_store) = make_service();
+        let tenant_id = create_tenant(&tenant_store).await;
+        let (mut req, mrenclave) = make_request();
+        registry.add(tenant_id, mrenclave).await.unwrap();
+
+        req.encryption_pubkey = Some(p256_point(0x84));
+        req.encryption_pubkey_xwing = Some(xwing_key(0x85));
+        req.encryption_pubkey_mlkem1024p384 = Some(mlkem_key(0x86));
+        let enrolled = svc.enroll(Some(tenant_id), &fresh(&req)).await.unwrap();
+        assert_eq!(stored_mlkem(&store, enrolled.enclave_id).await, Some(mlkem_key(0x86)));
+
+        req.encryption_pubkey = Some(p256_point(0x87));
+        req.encryption_pubkey_mlkem1024p384 = Some(mlkem_key(0x88));
+        svc.enroll(Some(tenant_id), &fresh(&req)).await.unwrap();
+        assert_eq!(stored_mlkem(&store, enrolled.enclave_id).await, Some(mlkem_key(0x88)));
+
+        req.encryption_pubkey = None;
+        req.encryption_pubkey_xwing = None;
+        req.encryption_pubkey_mlkem1024p384 = None;
+        svc.enroll(Some(tenant_id), &fresh(&req)).await.unwrap();
+        assert_eq!(stored_mlkem(&store, enrolled.enclave_id).await, Some(mlkem_key(0x88)));
+
+        req.encryption_pubkey = Some(p256_point(0x89));
+        svc.enroll(Some(tenant_id), &fresh(&req)).await.unwrap();
+        assert_eq!(stored_mlkem(&store, enrolled.enclave_id).await, None);
+    }
+
+    /// PQ-4-KEM: an empty MLKEM1024-P384 key, one without a P-256 key, and
+    /// 1665 bytes that are not such a key (an X-Wing key among them) are each
+    /// refused with their own reason, and nothing is stored.
+    #[tokio::test]
+    async fn a_malformed_mlkem1024_p384_key_is_refused_with_its_reason() {
+        let (svc, registry, store, tenant_store) = make_service();
+        let tenant_id = create_tenant(&tenant_store).await;
+        let (mut req, mrenclave) = make_request();
+        registry.add(tenant_id, mrenclave).await.unwrap();
+        let cases = [
+            (Some(p256_point(0x8a)), Some(Vec::new()), EMPTY_MLKEM1024P384_KEY_MESSAGE),
+            (None, Some(mlkem_key(0x8b)), MLKEM1024P384_KEY_ALONE_MESSAGE),
+            (Some(p256_point(0x8c)), Some(vec![0xffu8; 1665]), MLKEM1024P384_KEY_INVALID_MESSAGE),
+            (Some(p256_point(0x8d)), Some(xwing_key(0x8e)), MLKEM1024P384_KEY_INVALID_MESSAGE),
+        ];
+        for (p, k, why) in cases {
+            req.encryption_pubkey = p;
+            req.encryption_pubkey_mlkem1024p384 = k;
             let err = svc.enroll(Some(tenant_id), &fresh(&req)).await.unwrap_err();
             assert!(
                 matches!(&err, EnrollmentError::SelfAttestationFailed { reason } if reason == why),

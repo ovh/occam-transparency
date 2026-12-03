@@ -268,6 +268,19 @@ impl CertStore {
             .map(occam_shared::secret_wrap::XWingSecretKey::from_seed)
     }
 
+    /// The MLKEM1024-P384 key registered beside the others (2026-12-02, lot
+    /// PQ-4-KEM): what a v3 wrap opens with. `None` for an identity stored
+    /// without one. The same rules: never logged, never persisted.
+    pub async fn encryption_mlkem1024p384_key(
+        &self,
+    ) -> Option<occam_shared::secret_wrap::MlKem1024P384SecretKey> {
+        let guard = self.identity.read().await;
+        guard
+            .as_ref()
+            .and_then(|s| s.identity.encryption_mlkem1024p384_seed)
+            .map(occam_shared::secret_wrap::MlKem1024P384SecretKey::from_seed)
+    }
+
     /// Get a clone of the CA chain, as the PEM bundle the CP sent.
     ///
     /// Named `ca_cert_der` until 2026-09-15, which is what sent the caller to
@@ -309,6 +322,7 @@ mod tests {
                 private_key: vec![0xBE, 0xEF],
                 encryption_private_key: None,
                 encryption_xwing_seed: None,
+                encryption_mlkem1024p384_seed: None,
             },
             enclave_id: Uuid::new_v4(),
             ca_chain_pem: b"-----BEGIN CERTIFICATE-----".to_vec(),
@@ -378,6 +392,7 @@ mod tests {
                 private_key: leaf.signing_key.serialize_der(),
                 encryption_private_key: None,
                 encryption_xwing_seed: None,
+                encryption_mlkem1024p384_seed: None,
             },
             enclave_id: Uuid::new_v4(),
             ca_chain_pem: ca.cert.pem().into_bytes(),

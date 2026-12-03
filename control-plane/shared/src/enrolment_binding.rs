@@ -236,22 +236,83 @@ pub fn enrolment_binding_v3(
     hasher.finalize().into()
 }
 
+/// Domain of the binding v4 (2026-12-02, lot PQ-4-KEM).
+const V4_DOMAIN: &[u8] = b"occam/enrolment/v4\0";
+
+/// The binding v4 (2026-12-02, lot PQ-4-KEM, the user's decision of that
+/// day, "ML-KEM-1024 instead of 768").
+///
+/// The enclave registers an MLKEM1024-P384 key ([`crate::secret_wrap`] v3)
+/// beside its P-256 and X-Wing keys, and the quote commits to the three, each
+/// length-prefixed; an X-Wing key the enclave does not hold is written with
+/// length 0 (the prefixes keep that unambiguous).
+///
+/// ```text
+/// binding_v4 = SHA256( "occam/enrolment/v4\0" ‖ nonce (32)
+///                      ‖ u32_be(len(csr_der))  ‖ csr_der
+///                      ‖ u32_be(len(p256_key)) ‖ p256_key
+///                      ‖ u32_be(len(xwing_key)) ‖ xwing_key      (may be empty)
+///                      ‖ u32_be(len(mlkem1024p384_key)) ‖ mlkem1024p384_key )
+/// ```
+///
+/// A sister of v3, never an edit of it: v3's vectors and every agent of
+/// before keep their bytes. Re-run the test vector outside Rust with:
+///
+/// ```text
+/// python -c "
+/// import hashlib, struct
+/// lp = lambda b: struct.pack('>I', len(b)) + b
+/// nonce = bytes.fromhex('000000006b49d200010203040506070862d08433df39d1d4e3ed995a587d605d')
+/// csr = b'a PKCS#10 CertificationRequest'; p = bytes([4] * 65)
+/// x = bytes(range(256)) * 4 + bytes(range(192))
+/// k = bytes(range(256)) * 6 + bytes(range(129))
+/// print(hashlib.sha256(b'occam/enrolment/v4\0' + nonce + lp(csr) + lp(p) + lp(x) + lp(k)).hexdigest())"
+/// ```
+///
+/// which prints `88e7050cc8e2835c8c8eabea68d60c807373b3e06261f4e87827e5917b9b9dc8`
+/// (and `f670c25be8d35fa13fd352cda47b662dbb02a96a428e73fc793e3ecc08f53be8`
+/// with `lp(b'')` in place of `lp(x)`).
+///
+/// # Panics
+///
+/// Never in practice: a CSR or a key of 4 GiB or more is not one.
+#[must_use]
+pub fn enrolment_binding_v4(
+    nonce: &[u8; NONCE_LEN],
+    csr_der: &[u8],
+    p256_pubkey: &[u8],
+    xwing_pubkey: &[u8],
+    mlkem1024p384_pubkey: &[u8],
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(V4_DOMAIN);
+    hasher.update(nonce);
+    for part in [csr_der, p256_pubkey, xwing_pubkey, mlkem1024p384_pubkey] {
+        let len = u32::try_from(part.len()).expect("a part shorter than 4 GiB");
+        hasher.update(len.to_be_bytes());
+        hasher.update(part);
+    }
+    hasher.finalize().into()
+}
+
 /// The binding the quote of an enrolment commits to.
 ///
-/// v3 when the agent registers an X-Wing key, v2 otherwise: the one choice
-/// the agent and enrollment-svc both make, so that they cannot pick different
-/// versions.
+/// v4 when the agent registers an MLKEM1024-P384 key, else v3 when it
+/// registers an X-Wing key, else v2: the one choice the agent and
+/// enrollment-svc both make, so that they cannot pick different versions.
 #[must_use]
 pub fn enrolment_binding_for(
     nonce: &[u8; NONCE_LEN],
     csr_der: &[u8],
     p256_pubkey: &[u8],
     xwing_pubkey: Option<&[u8]>,
+    mlkem1024p384_pubkey: Option<&[u8]>,
 ) -> [u8; 32] {
-    xwing_pubkey.map_or_else(
-        || enrolment_binding_v2(nonce, csr_der, p256_pubkey),
-        |x| enrolment_binding_v3(nonce, csr_der, p256_pubkey, x),
-    )
+    match (xwing_pubkey, mlkem1024p384_pubkey) {
+        (x, Some(k)) => enrolment_binding_v4(nonce, csr_der, p256_pubkey, x.unwrap_or_default(), k),
+        (Some(x), None) => enrolment_binding_v3(nonce, csr_der, p256_pubkey, x),
+        (None, None) => enrolment_binding_v2(nonce, csr_der, p256_pubkey),
+    }
 }
 
 /// [`enrolment_binding_for`] in the 64-byte block the quote commits to: the
@@ -262,11 +323,86 @@ pub fn enrolment_user_data_for(
     csr_der: &[u8],
     p256_pubkey: &[u8],
     xwing_pubkey: Option<&[u8]>,
+    mlkem1024p384_pubkey: Option<&[u8]>,
 ) -> [u8; 64] {
     let mut user_data = [0u8; 64];
-    user_data[..32]
-        .copy_from_slice(&enrolment_binding_for(nonce, csr_der, p256_pubkey, xwing_pubkey));
+    user_data[..32].copy_from_slice(&enrolment_binding_for(
+        nonce,
+        csr_der,
+        p256_pubkey,
+        xwing_pubkey,
+        mlkem1024p384_pubkey,
+    ));
     user_data
+}
+
+#[cfg(test)]
+mod v4_tests {
+    use super::*;
+
+    const NONCE: [u8; NONCE_LEN] = [7u8; NONCE_LEN];
+
+    fn pattern(len: usize) -> Vec<u8> {
+        (0..=255u8).cycle().take(len).collect()
+    }
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex")).collect()
+    }
+
+    #[test]
+    fn v4_vectors_computed_outside_rust() {
+        let nonce: [u8; NONCE_LEN] = unhex("000000006b49d200010203040506070862d08433df39d1d4e3ed995a587d605d")
+            .try_into()
+            .expect("32 bytes");
+        let mut x = pattern(1024);
+        x.extend(0..192u8);
+        let mut k = pattern(1536);
+        k.extend(0..129u8);
+        let csr = b"a PKCS#10 CertificationRequest";
+        assert_eq!(
+            enrolment_binding_v4(&nonce, csr, &[4u8; 65], &x, &k).to_vec(),
+            unhex("88e7050cc8e2835c8c8eabea68d60c807373b3e06261f4e87827e5917b9b9dc8")
+        );
+        assert_eq!(
+            enrolment_binding_v4(&nonce, csr, &[4u8; 65], &[], &k).to_vec(),
+            unhex("f670c25be8d35fa13fd352cda47b662dbb02a96a428e73fc793e3ecc08f53be8")
+        );
+    }
+
+    #[test]
+    fn v4_each_key_changes_it_and_v4_is_never_v3() {
+        let (csr, p, x, k) = (b"csr", [4u8; 65], pattern(1216), pattern(1665));
+        let base = enrolment_binding_v4(&NONCE, csr, &p, &x, &k);
+        let mut k2 = k.clone();
+        k2[1664] ^= 1;
+        let mut x2 = x.clone();
+        x2[0] ^= 1;
+        assert_ne!(base, enrolment_binding_v4(&NONCE, csr, &p, &x, &k2));
+        assert_ne!(base, enrolment_binding_v4(&NONCE, csr, &p, &x2, &k));
+        assert_ne!(base, enrolment_binding_v3(&NONCE, csr, &p, &x));
+        assert_ne!(base, enrolment_binding_v3(&NONCE, csr, &p, &[x.as_slice(), &k].concat()));
+        // The boundary between the X-Wing key and the MLKEM1024-P384 key.
+        let mut x3 = x;
+        x3.push(k[0]);
+        assert_ne!(base, enrolment_binding_v4(&NONCE, csr, &p, &x3, &k[1..]));
+    }
+
+    #[test]
+    fn the_choice_is_v4_with_an_mlkem1024_p384_key() {
+        let (csr, p, x, k) = (b"csr", [4u8; 65], pattern(1216), pattern(1665));
+        assert_eq!(
+            enrolment_binding_for(&NONCE, csr, &p, Some(&x), Some(&k)),
+            enrolment_binding_v4(&NONCE, csr, &p, &x, &k)
+        );
+        assert_eq!(
+            enrolment_binding_for(&NONCE, csr, &p, None, Some(&k)),
+            enrolment_binding_v4(&NONCE, csr, &p, &[], &k)
+        );
+        let block = enrolment_user_data_for(&NONCE, csr, &p, Some(&x), Some(&k));
+        assert_eq!(&block[..32], &enrolment_binding_v4(&NONCE, csr, &p, &x, &k)[..]);
+        assert!(block[32..].iter().all(|b| *b == 0));
+    }
 }
 
 #[cfg(test)]
@@ -340,15 +476,15 @@ mod v3_tests {
         let p = [4u8; 65];
         let x = xwing();
         assert_eq!(
-            enrolment_binding_for(&NONCE, csr, &p, Some(&x)),
+            enrolment_binding_for(&NONCE, csr, &p, Some(&x), None),
             enrolment_binding_v3(&NONCE, csr, &p, &x)
         );
-        assert_eq!(enrolment_binding_for(&NONCE, csr, &p, None), enrolment_binding_v2(&NONCE, csr, &p));
-        let block = enrolment_user_data_for(&NONCE, csr, &p, Some(&x));
+        assert_eq!(enrolment_binding_for(&NONCE, csr, &p, None, None), enrolment_binding_v2(&NONCE, csr, &p));
+        let block = enrolment_user_data_for(&NONCE, csr, &p, Some(&x), None);
         assert_eq!(&block[..32], &enrolment_binding_v3(&NONCE, csr, &p, &x)[..]);
         assert!(block[32..].iter().all(|b| *b == 0));
         assert_eq!(
-            enrolment_user_data_for(&NONCE, csr, &p, None),
+            enrolment_user_data_for(&NONCE, csr, &p, None, None),
             enrolment_user_data_v2(&NONCE, csr, &p)
         );
     }

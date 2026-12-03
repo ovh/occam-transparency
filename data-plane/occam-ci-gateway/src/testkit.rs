@@ -297,9 +297,9 @@ pub const fn derived_key(key_id: u8) -> [u8; 32] {
     [key_id; 32]
 }
 
-/// A client of the one suite (X-Wing, HKDF-SHA256, AES-256-GCM), the
-/// proxy's role, written in the test from RFC 9458 sections 4.3 and 4.4: the
-/// `ohttp` crate has neither X-Wing nor AES-256-GCM.
+/// A client of the one suite (MLKEM1024-P384, HKDF-SHA384, AES-256-GCM),
+/// the proxy's role, written in the test from RFC 9458 sections 4.3 and 4.4:
+/// the `ohttp` crate has neither this KEM nor AES-256-GCM.
 pub struct Client {
     secret: Vec<u8>,
     chunked_secret: Vec<u8>,
@@ -310,15 +310,19 @@ pub struct Client {
 pub fn encapsulate(config: &[u8], inner: &[u8]) -> (Vec<u8>, Client) {
     use hpke::{Deserializable as _, Serializable as _};
     assert_eq!(config.len(), crate::keys::KEY_CONFIG_LEN, "a configuration of the one suite");
-    assert_eq!(config[1..3], crate::keys::KEM_ID.to_be_bytes(), "X-Wing");
-    let pk = <hpke::kem::XWing as hpke::Kem>::PublicKey::from_bytes(&config[3..3 + crate::keys::PK_LEN]).expect("an X-Wing key");
+    assert_eq!(config[1..3], crate::keys::KEM_ID.to_be_bytes(), "MLKEM1024-P384");
+    let pk = <hpke::kem::MlKem1024P384 as hpke::Kem>::PublicKey::from_bytes(&config[3..3 + crate::keys::PK_LEN])
+        .expect("an MLKEM1024-P384 key");
     let [k0, k1] = crate::keys::KEM_ID.to_be_bytes();
-    let header = [config[0], k0, k1, 0x00, 0x01, 0x00, 0x02];
+    let header = [config[0], k0, k1, 0x00, 0x02, 0x00, 0x02];
     let mut info = b"message/bhttp request\0".to_vec();
     info.extend_from_slice(&header);
-    let (encapped, mut ctx) =
-        hpke::setup_sender::<hpke::aead::AesGcm256, hpke::kdf::HkdfSha256, hpke::kem::XWing>(&hpke::OpModeS::Base, &pk, &info)
-            .expect("SetupBaseS");
+    let (encapped, mut ctx) = hpke::setup_sender::<hpke::aead::AesGcm256, hpke::kdf::HkdfSha384, hpke::kem::MlKem1024P384>(
+        &hpke::OpModeS::Base,
+        &pk,
+        &info,
+    )
+    .expect("SetupBaseS");
     let ct = ctx.seal(inner, b"").expect("seal");
     let mut secret = vec![0u8; 32];
     ctx.export(b"message/bhttp response", &mut secret).expect("export");
@@ -370,7 +374,8 @@ fn read_varint(body: &[u8], at: &mut usize) -> Option<u64> {
 }
 
 /// `draft-ietf-ohai-chunked-ohttp-05` section 6.2 read in the test, apart
-/// from the gateway's sealer: the response nonce, then length-prefixed
+/// from the gateway's sealer, on the one suite (its response keys derived
+/// with HKDF-SHA384, the suite's KDF): the response nonce, then length-prefixed
 /// chunks opened in order (nonce XOR counter, AAD empty), then the chunk of
 /// length 0 to the end, opened with the AAD `"final"`. A body that ends
 /// before its final chunk is `finished: false`; a chunk that does not open
@@ -388,7 +393,7 @@ pub fn open_chunked(secret: &[u8], enc: &[u8], body: &[u8]) -> Result<ChunksOpen
     let (response_nonce, mut rest) = body.split_at(nk);
     let mut salt = enc.to_vec();
     salt.extend_from_slice(response_nonce);
-    let hk = hkdf::Hkdf::<sha2::Sha256>::new(Some(&salt), secret);
+    let hk = hkdf::Hkdf::<sha2::Sha384>::new(Some(&salt), secret);
     let mut key = vec![0u8; nk];
     hk.expand(b"key", &mut key).map_err(|_| "short")?;
     let mut base = [0u8; 12];
@@ -423,10 +428,17 @@ pub fn open_chunked(secret: &[u8], enc: &[u8], body: &[u8]) -> Result<ChunksOpen
     Ok(out)
 }
 
-/// RFC 9458 section 4.4 read in the test: the response nonce of
-/// `max(Nn, Nk)` bytes, HKDF-SHA256 over `enc ‖ response_nonce` and the
-/// exported secret, "key" and "nonce", AES-GCM (16 or 32 bytes of key).
+/// RFC 9458 section 4.4 read in the test, on the one suite: the response
+/// nonce of `max(Nn, Nk)` bytes, HKDF-SHA384 (the suite's KDF) over
+/// `enc ‖ response_nonce` and the exported secret, "key" and "nonce",
+/// AES-GCM (16 or 32 bytes of key).
 pub fn response_open(secret: &[u8], enc: &[u8], sealed: &[u8]) -> Option<Vec<u8>> {
+    response_open_with(crate::frame::ResponseKdf::Sha384, secret, enc, sealed)
+}
+
+/// The same with the response KDF `kdf`: HKDF-SHA256 for the `ohttp` crate's suites
+/// and RFC 9458's example.
+pub fn response_open_with(kdf: crate::frame::ResponseKdf, secret: &[u8], enc: &[u8], sealed: &[u8]) -> Option<Vec<u8>> {
     use aes_gcm::aead::{Aead as _, KeyInit as _};
     let key_len = secret.len();
     if sealed.len() < key_len {
@@ -435,11 +447,17 @@ pub fn response_open(secret: &[u8], enc: &[u8], sealed: &[u8]) -> Option<Vec<u8>
     let (response_nonce, ct) = sealed.split_at(key_len);
     let mut salt = enc.to_vec();
     salt.extend_from_slice(response_nonce);
-    let hk = hkdf::Hkdf::<sha2::Sha256>::new(Some(&salt), secret);
     let mut key = vec![0u8; key_len];
-    hk.expand(b"key", &mut key).ok()?;
     let mut iv = [0u8; 12];
-    hk.expand(b"nonce", &mut iv).ok()?;
+    if kdf == crate::frame::ResponseKdf::Sha256 {
+        let hk = hkdf::Hkdf::<sha2::Sha256>::new(Some(&salt), secret);
+        hk.expand(b"key", &mut key).ok()?;
+        hk.expand(b"nonce", &mut iv).ok()?;
+    } else {
+        let hk = hkdf::Hkdf::<sha2::Sha384>::new(Some(&salt), secret);
+        hk.expand(b"key", &mut key).ok()?;
+        hk.expand(b"nonce", &mut iv).ok()?;
+    }
     let nonce = aes_gcm::Nonce::from(iv);
     match key_len {
         16 => aes_gcm::Aes128Gcm::new_from_slice(&key).ok()?.decrypt(&nonce, ct).ok(),

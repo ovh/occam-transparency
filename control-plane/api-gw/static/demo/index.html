@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-n++W9zwRny0bBQ5tF1iqfpb9e6ndDNmtDFOuijapS/E=' 'sha256-ihwCg028mD4l03BvKLVg3/iZxDo/hXNxbjLF+EPshbE='; style-src 'sha256-6ka2Kg2x6ztT/cFi9LeKsw4ZM4ZcXEdanGD2a5dXuAo=' 'sha256-F4N+0fD8AXO5fJF5ZDkQLBJC7ooiFrZP8unKnZyfQzk='; img-src data:; font-src data:; connect-src 'self' https://occam-eu-west-gra.occam-lab.ovh; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-3gaqFRgJrPyNN+l3JmF1xW5TDMpZTSFZ8e2Y3ataRPA=' 'sha256-Sg1ZSJ6wEz5aVZRUX88NxXgiQfFGaWfRpyGZHgTiM68='; style-src 'sha256-6ka2Kg2x6ztT/cFi9LeKsw4ZM4ZcXEdanGD2a5dXuAo=' 'sha256-F4N+0fD8AXO5fJF5ZDkQLBJC7ooiFrZP8unKnZyfQzk='; img-src data:; font-src data:; connect-src 'self' https://occam-eu-west-gra.occam-lab.ovh; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <title>oCCAM · démo publique · public demo</title>
 <style>
@@ -1231,12 +1231,12 @@ button.primary:hover:not(:disabled)::after { transform: translateX(3px); }
   <!--k8s--><p class="lead ms-lead m-simple p-k8s"><span class="fr">Un cluster Kubernetes dont chaque nœud est une machine confidentielle. Le serveur Kubernetes, lui, n'est pas digne de confiance : rien de ce qu'il dit ne compte. Vérifiez un pod en cinq étapes.</span><span class="en">A Kubernetes cluster whose every node is a confidential machine. The Kubernetes server is not trusted: nothing it says counts. Check a pod in five steps.</span></p><!--/k8s-->
   <div class="cpd m-detail" id="cpd">
     <p><span class="cpd-k"><span class="fr">Plan de contrôle</span><span class="en">Control plane</span></span><code class="origin" id="origin">-</code><span class="cp-note" id="origin-note"></span></p>
-    <p><span class="cpd-k"><span class="fr">VM de démo</span><span class="en">Demo VM</span></span><span class="cp-note"><span class="p-snp"><span class="fr">VM confidentielle AMD SEV-SNP sur un serveur Bare Metal EPYC Turin · verdict signé par le vérificateur oCCAM</span><span class="en">AMD SEV-SNP confidential VM on an EPYC Turin Bare Metal server · verdict signed by the oCCAM verifier</span></span><span class="p-tdx"><span class="fr">VM confidentielle Intel TDX (une TD) sur un serveur Bare Metal Xeon · verdict signé par le vérificateur oCCAM, en AMD SEV-SNP</span><span class="en">Intel TDX confidential VM (a TD) on a Xeon Bare Metal server · verdict signed by the oCCAM verifier, on AMD SEV-SNP</span></span><!--k8s--><span class="p-k8s"><span class="fr">Kubernetes confidentiel · les nœuds du cluster de démo, lus dans le flux public (non signé) · serveur Kubernetes hors confiance</span><span class="en">Confidential Kubernetes · the demo cluster's nodes, read from the public feed (unsigned) · Kubernetes server untrusted</span></span><!--/k8s--><!--b300--><span class="p-b300"><span class="fr">Intel TDX et 8 GPU NVIDIA B300 · conversation chiffrée en HPKE X-Wing par votre navigateur, vers la passerelle attestée</span><span class="en">Intel TDX and 8 NVIDIA B300 GPUs · conversation encrypted with HPKE X-Wing by your browser, to the attested gateway</span></span><!--/b300--></span></p>
+    <p><span class="cpd-k"><span class="fr">VM de démo</span><span class="en">Demo VM</span></span><span class="cp-note"><span class="p-snp"><span class="fr">VM confidentielle AMD SEV-SNP sur un serveur Bare Metal EPYC Turin · verdict signé par le vérificateur oCCAM</span><span class="en">AMD SEV-SNP confidential VM on an EPYC Turin Bare Metal server · verdict signed by the oCCAM verifier</span></span><span class="p-tdx"><span class="fr">VM confidentielle Intel TDX (une TD) sur un serveur Bare Metal Xeon · verdict signé par le vérificateur oCCAM, en AMD SEV-SNP</span><span class="en">Intel TDX confidential VM (a TD) on a Xeon Bare Metal server · verdict signed by the oCCAM verifier, on AMD SEV-SNP</span></span><!--k8s--><span class="p-k8s"><span class="fr">Kubernetes confidentiel · les nœuds du cluster de démo, lus dans le flux public (non signé) · serveur Kubernetes hors confiance</span><span class="en">Confidential Kubernetes · the demo cluster's nodes, read from the public feed (unsigned) · Kubernetes server untrusted</span></span><!--/k8s--><!--b300--><span class="p-b300"><span class="fr">Intel TDX et 8 GPU NVIDIA B300 · conversation chiffrée en HPKE ML-KEM-1024 par votre navigateur, vers la passerelle attestée</span><span class="en">Intel TDX and 8 NVIDIA B300 GPUs · conversation encrypted with HPKE ML-KEM-1024 by your browser, to the attested gateway</span></span><!--/b300--></span></p>
   </div>
   <!--b300-->
   <section class="b3 p-b300" id="b300" aria-labelledby="b3-title">
     <h2 class="flat m-detail" id="b3-title"><span class="fr">IA confidentielle sur NVIDIA HGX B300</span><span class="en">Confidential AI on NVIDIA HGX B300</span></h2>
-    <p class="ci-intro m-detail"><span class="fr"><b>En direct.</b> Posez une question à un modèle d'IA (Qwen3) qui tourne dans une VM confidentielle Intel TDX à 8 GPU NVIDIA B300. Avant d'envoyer le moindre octet, votre navigateur vérifie le vérificateur oCCAM, puis la VM et ses GPU (les cartes ci-dessous). Ensuite seulement, il chiffre votre question en HPKE X-Wing, post-quantique hybride, vers la clé de la passerelle attestée. Rien ne quitte votre navigateur en clair : l'ingress et l'hôte ne voient que du chiffré, et la réponse revient chiffrée. La conversation reste dans cet onglet, nulle part ailleurs.</span><span class="en"><b>Live.</b> Ask a question to an AI model (Qwen3) running in an Intel TDX confidential VM with 8 NVIDIA B300 GPUs. Before sending a single byte, your browser checks the oCCAM verifier, then the VM and its GPUs (the cards below). Only then does it encrypt your question with hybrid post-quantum HPKE X-Wing, to the attested gateway's key. Nothing leaves your browser in clear: the ingress and the host see ciphertext only, and the answer comes back encrypted. The conversation stays in this tab, nowhere else.</span></p>
+    <p class="ci-intro m-detail"><span class="fr"><b>En direct.</b> Posez une question à un modèle d'IA (Qwen3) qui tourne dans une VM confidentielle Intel TDX à 8 GPU NVIDIA B300. Avant d'envoyer le moindre octet, votre navigateur vérifie le vérificateur oCCAM, puis la VM et ses GPU (les cartes ci-dessous). Ensuite seulement, il chiffre votre question en HPKE ML-KEM-1024 et P-384, post-quantique hybride, vers la clé de la passerelle attestée. Rien ne quitte votre navigateur en clair : l'ingress et l'hôte ne voient que du chiffré, et la réponse revient chiffrée. La conversation reste dans cet onglet, nulle part ailleurs.</span><span class="en"><b>Live.</b> Ask a question to an AI model (Qwen3) running in an Intel TDX confidential VM with 8 NVIDIA B300 GPUs. Before sending a single byte, your browser checks the oCCAM verifier, then the VM and its GPUs (the cards below). Only then does it encrypt your question with hybrid post-quantum HPKE ML-KEM-1024 and P-384, to the attested gateway's key. Nothing leaves your browser in clear: the ingress and the host see ciphertext only, and the answer comes back encrypted. The conversation stays in this tab, nowhere else.</span></p>
     <div class="group ci-group m-detail" id="ci-group"><h3><span class="fr">Ce que votre navigateur vérifie avant d'envoyer un octet</span><span class="en">What your browser checks before sending one byte</span></h3>
     <div class="check" data-id="ci-dp" data-verified-by="checkCiVerifier">
       <div class="check-head"><div>
@@ -1249,10 +1249,10 @@ button.primary:hover:not(:disabled)::after { transform: translateX(3px); }
     </div>
     <div class="check" data-id="ci-key" data-verified-by="checkGatewayKey">
       <div class="check-head"><div>
-        <h4><span class="fr">La clé de la passerelle : X-Wing, encore valide</span><span class="en">The gateway's key: X-Wing, still valid</span></h4>
-        <p><span class="fr">Votre navigateur lit les clés que publie la passerelle d'inférence, née dans la VM, et garde celle qui offre la seule suite acceptée, X-Wing (ML-KEM-768 et X25519), HKDF-SHA256, AES-256-GCM, et dont la date de fin n'est pas passée. Aucune suite classique de repli.</span><span class="en">Your browser reads the keys the inference gateway, born in the VM, publishes, and keeps the one that offers the one accepted suite, X-Wing (ML-KEM-768 and X25519), HKDF-SHA256, AES-256-GCM, and whose end date has not passed. No classical suite to fall back to.</span></p>
+        <h4><span class="fr">La clé de la passerelle : ML-KEM-1024 et P-384, encore valide</span><span class="en">The gateway's key: ML-KEM-1024 and P-384, still valid</span></h4>
+        <p><span class="fr">Votre navigateur lit les clés que publie la passerelle d'inférence, née dans la VM, et garde celle qui offre la seule suite acceptée, MLKEM1024-P384 (ML-KEM-1024 et P-384), HKDF-SHA384, AES-256-GCM, et dont la date de fin n'est pas passée. Aucune autre suite de repli.</span><span class="en">Your browser reads the keys the inference gateway, born in the VM, publishes, and keeps the one that offers the one accepted suite, MLKEM1024-P384 (ML-KEM-1024 and P-384), HKDF-SHA384, AES-256-GCM, and whose end date has not passed. No other suite to fall back to.</span></p>
         <p class="tech"><code>GET /ci/v1/keys</code><span class="fr"> ; une configuration de clé (RFC 9458) lue en entier, sous son propre <code>key_id</code>.</span><span class="en">; one key configuration (RFC 9458) read whole, under its own <code>key_id</code>.</span></p>
-        <p class="means"><span class="fr"><b>Vert :</b> une clé X-Wing lue et encore valide, vérifiée par votre navigateur.</span><span class="en"><b>Green:</b> an X-Wing key read and still valid, checked by your browser.</span></p>
+        <p class="means"><span class="fr"><b>Vert :</b> une clé MLKEM1024-P384 lue et encore valide, vérifiée par votre navigateur.</span><span class="en"><b>Green:</b> an MLKEM1024-P384 key read and still valid, checked by your browser.</span></p>
       </div><span class="badge" aria-live="polite"></span></div>
       <div class="na-note"></div><div class="evidence"></div>
     </div>
@@ -1447,12 +1447,12 @@ button.primary:hover:not(:disabled)::after { transform: translateX(3px); }
       <li><span class="b3-n">2</span><span><span class="fr">La passerelle demande à l'agent oCCAM de la VM une preuve qui lie sa clé de chiffrement à cette question.</span><span class="en">The gateway asks the VM's oCCAM agent for a proof that binds its encryption key to this question.</span></span></li>
       <li><span class="b3-n">3</span><span><span class="fr">L'agent envoie la preuve du processeur et celles des 8 GPU. Le vérificateur oCCAM les vérifie (les GPU par NVIDIA NRAS ou par lui-même), applique la policy signée, puis signe un verdict unique pour le processeur et les GPU.</span><span class="en">The agent sends the processor's proof and the 8 GPUs' proofs. The oCCAM verifier checks them (the GPUs through NVIDIA NRAS or by itself), applies the signed policy, then signs one verdict for the processor and the GPUs.</span></span></li>
       <li><span class="b3-n">4</span><span><span class="fr">Le proxy vérifie ce verdict et la clé qui l'a signé, et compare les mesures aux déclarations de version publiques.</span><span class="en">The proxy checks this verdict and the key that signed it, and compares the measurements with the public release statements.</span></span></li>
-      <li><span class="b3-n">5</span><span><span class="fr">Seulement alors, il chiffre la requête vers la clé attestée, en HPKE X-Wing post-quantique hybride. L'ingress et l'hôte ne voient que du chiffré, et la réponse revient chiffrée.</span><span class="en">Only then does it encrypt the request to the attested key, with hybrid post-quantum HPKE X-Wing. The ingress and the host see ciphertext only, and the response comes back encrypted.</span></span></li>
+      <li><span class="b3-n">5</span><span><span class="fr">Seulement alors, il chiffre la requête vers la clé attestée, en HPKE ML-KEM-1024 et P-384, post-quantique hybride. L'ingress et l'hôte ne voient que du chiffré, et la réponse revient chiffrée.</span><span class="en">Only then does it encrypt the request to the attested key, with hybrid post-quantum HPKE ML-KEM-1024 and P-384. The ingress and the host see ciphertext only, and the response comes back encrypted.</span></span></li>
       <li><span class="b3-n">6</span><span><span class="fr">Dans la VM seulement, la passerelle transmet la requête au serveur d'inférence, qui parle aux GPU par les tampons chiffrés du pilote.</span><span class="en">Inside the VM only, the gateway passes the request to the inference server, which talks to the GPUs through the driver's encrypted buffers.</span></span></li>
       <li><span class="b3-n">7</span><span><span class="fr">Au démarrage, la clé des poids arrive en deux parts : celle d'oCCAM, remise seulement si les GPU sont attestés, et celle du propriétaire du modèle. Le volume des poids s'ouvre alors.</span><span class="en">At boot, the weights key arrives in two shares: oCCAM's, handed over only if the GPUs are attested, and the model owner's. The weights volume then opens.</span></span></li>
     </ol>
     <h3 class="b3-h" id="b3-pq"><span class="fr">Chiffré en post-quantique hybride</span><span class="en">Encrypted with hybrid post-quantum cryptography</span></h3>
-    <p class="b3-done"><span class="fr">Les requêtes et les réponses sont chiffrées de bout en bout en HPKE X-Wing (RFC 9180, KEM 0x647a) : ML-KEM-768, le mécanisme post-quantique normalisé par le NIST (FIPS 203), combiné à X25519, puis HKDF-SHA256 et AES-256-GCM, vers une clé née dans la VM attestée, renouvelée chaque jour et liée au verdict signé par oCCAM. Un échange enregistré aujourd'hui reste illisible pour un futur ordinateur quantique tant que l'un des deux, ML-KEM-768 ou X25519, tient. Les secrets remis à une VM (clés des disques, clé des poids) sont enveloppés de la même façon, vers la clé X-Wing de son agent. Les signatures (verdicts, policies, reçus) restent classiques : une signature se vérifie au moment où elle sert, et l'enregistrer ne permet pas de la contrefaire plus tard.</span><span class="en">Requests and responses are encrypted end to end with HPKE X-Wing (RFC 9180, KEM 0x647a): ML-KEM-768, the post-quantum mechanism NIST standardised (FIPS 203), combined with X25519, then HKDF-SHA256 and AES-256-GCM, to a key born in the attested VM, renewed every day and bound to the verdict oCCAM signs. An exchange recorded today stays unreadable to a future quantum computer as long as either one, ML-KEM-768 or X25519, holds. The secrets handed to a VM (disk keys, the weights key) are wrapped the same way, to its agent's X-Wing key. Signatures (verdicts, policies, receipts) stay classical: a signature is checked when it is used, and recording it does not let anyone forge it later.</span></p>
+    <p class="b3-done"><span class="fr">Les requêtes et les réponses sont chiffrées de bout en bout en HPKE MLKEM1024-P384 (RFC 9180, KEM 0x0051) : ML-KEM-1024, le mécanisme post-quantique normalisé par le NIST (FIPS 203) au niveau de la CNSA 2.0, combiné à ECDH P-384, puis HKDF-SHA384 et AES-256-GCM, vers une clé née dans la VM attestée, renouvelée chaque jour et liée au verdict signé par oCCAM. Un échange enregistré aujourd'hui reste illisible pour un futur ordinateur quantique tant que l'un des deux, ML-KEM-1024 ou P-384, tient. Les secrets remis à une VM (clés des disques, clé des poids) sont enveloppés en HPKE post-quantique hybride eux aussi, vers la clé X-Wing de son agent. Les signatures (verdicts, policies, reçus) restent classiques : une signature se vérifie au moment où elle sert, et l'enregistrer ne permet pas de la contrefaire plus tard.</span><span class="en">Requests and responses are encrypted end to end with HPKE MLKEM1024-P384 (RFC 9180, KEM 0x0051): ML-KEM-1024, the post-quantum mechanism NIST standardised (FIPS 203) at the CNSA 2.0 level, combined with ECDH P-384, then HKDF-SHA384 and AES-256-GCM, to a key born in the attested VM, renewed every day and bound to the verdict oCCAM signs. An exchange recorded today stays unreadable to a future quantum computer as long as either one, ML-KEM-1024 or P-384, holds. The secrets handed to a VM (disk keys, the weights key) are wrapped with hybrid post-quantum HPKE too, to its agent's X-Wing key. Signatures (verdicts, policies, receipts) stay classical: a signature is checked when it is used, and recording it does not let anyone forge it later.</span></p>
     <p class="b3-done"><span class="fr">Tenu aux vecteurs de l'IETF en Rust, en Python et dans cette page, qui chiffre vos questions et ouvre les réponses dans votre navigateur.</span><span class="en">Held to the IETF's vectors in Rust, in Python and in this page, which encrypts your questions and opens the answers in your browser.</span></p>
     <p class="b3-done"><span class="fr">Avec oCCAM sur HGX B300 : une VM confidentielle Intel TDX et ses 8 GPU B300 attestés ensemble, les GPU vérifiés par NVIDIA NRAS ou par oCCAM lui-même, et les exigences GPU de la policy appliquées.</span><span class="en">With oCCAM on HGX B300: an Intel TDX confidential VM and its 8 B300 GPUs attested together, the GPUs checked by NVIDIA NRAS or by oCCAM itself, and the policy's GPU requirements enforced.</span></p>
     </div>
@@ -2073,7 +2073,7 @@ EOF</pre>
           <div class="krow"><b><span class="fr">clé des verdicts</span><span class="en">result-signing key</span></b><span class="fr">une par invité du vérificateur oCCAM. Signe chaque verdict et chaque reçu de libération. Née au démarrage de l'invité, liée à son rapport SEV-SNP.</span><span class="en">one per oCCAM verifier guest. Signs every Attestation Result and every release receipt. Born at the guest's boot, bound to its SEV-SNP report.</span></div>
           <div class="krow"><b><span class="fr">clé de chiffrement de l'agent</span><span class="en">agent encryption key</span></b><span class="fr">P-256. Chaque secret et chaque part libérés lui sont chiffrés (enveloppe v1, ECIES) quand l'agent n'a enregistré aucune clé X-Wing.</span><span class="en">P-256. Every released secret and share is encrypted to it (wrap v1, ECIES) when the agent registered no X-Wing key.</span></div>
           <div class="krow"><b><span class="fr">clé X-Wing de l'agent</span><span class="en">agent X-Wing key</span></b><span class="fr">Post-quantique hybride : ML-KEM-768 + X25519. Enregistrée à côté de la clé P-256 ; chaque secret et chaque part libérés lui sont alors chiffrés en HPKE X-Wing (HKDF-SHA256, AES-256-GCM), jamais en v1.</span><span class="en">Hybrid post-quantum: ML-KEM-768 + X25519. Registered beside the P-256 key; every released secret and share is then encrypted to it with HPKE X-Wing (HKDF-SHA256, AES-256-GCM), never v1.</span></div>
-          <div class="krow"><b><span class="fr">clé HPKE de la passerelle d'inférence</span><span class="en">inference gateway's HPKE key</span></b><span class="fr">X-Wing (ML-KEM-768 + X25519). Née dans la VM attestée, renouvelée chaque jour, publiée comme configuration de clé OHTTP et liée au verdict oCCAM. Les requêtes et les réponses lui sont chiffrées de bout en bout (HKDF-SHA256, AES-256-GCM).</span><span class="en">X-Wing (ML-KEM-768 + X25519). Born in the attested VM, renewed every day, published as an OHTTP key configuration and bound to the oCCAM verdict. Requests and responses are encrypted to it end to end (HKDF-SHA256, AES-256-GCM).</span></div>
+          <div class="krow"><b><span class="fr">clé HPKE de la passerelle d'inférence</span><span class="en">inference gateway's HPKE key</span></b><span class="fr">MLKEM1024-P384 (ML-KEM-1024 + P-384). Née dans la VM attestée, renouvelée chaque jour, publiée comme configuration de clé OHTTP et liée au verdict oCCAM. Les requêtes et les réponses lui sont chiffrées de bout en bout (HKDF-SHA384, AES-256-GCM).</span><span class="en">MLKEM1024-P384 (ML-KEM-1024 + P-384). Born in the attested VM, renewed every day, published as an OHTTP key configuration and bound to the oCCAM verdict. Requests and responses are encrypted to it end to end (HKDF-SHA384, AES-256-GCM).</span></div>
           <div class="krow"><b><span class="fr">clé mTLS de l'agent</span><span class="en">agent mTLS key</span></b><span class="fr">L'identité de la cVM sur les routes de l'agent, certifiée par la CA du tenant.</span><span class="en">The cVM's identity on the agent routes, certified by the tenant CA.</span></div>
         </div>
         <div data-group="sealed">
@@ -3731,15 +3731,22 @@ EOF</pre>
 // <!--b300-->
 // DEMO-CHAT (2026-10-25, the user's request for the summit): confidential inference from the browser.
 // A port of the Python SDK's client half, which was observed against the real gateway in the B300 TD
-// on 2026-10-25 (occam.ci_proxy, occam.ci_wire, occam.ohttp, occam.hpke_xwing,
-// occam.inference_binding, occam.verify.require_gpu), never a second reading of the RFCs where the
-// SDK already reads them: the same rules, in the same order, held to the same fixtures
-// (control-plane/api-gw/demo-tests/verifier.test.mjs). WebCrypto has no ML-KEM, so ML-KEM-768
-// (FIPS 203, encapsulation only), Keccak (FIPS 202) and X25519 (RFC 7748) are written here in plain
-// JavaScript, X25519 with BigInt (no WebCrypto X25519 assumed: older browsers lack it; its timing is
-// not constant, acceptable for a one-use ephemeral key drawn in this tab). HMAC, HKDF and AES-256-GCM
-// are WebCrypto's. The browser only seals (X-Wing encapsulation) and opens the one response; it holds
-// no gateway key.
+// on 2026-10-25 (occam.ci_proxy, occam.ci_wire, occam.ohttp, occam.hpke_xwing then,
+// occam.hpke_mlkem1024p384 since 2026-12-03, occam.inference_binding, occam.verify.require_gpu),
+// never a second reading of the RFCs where the SDK already reads them: the same rules, in the same
+// order, held to the same fixtures (control-plane/api-gw/demo-tests/verifier.test.mjs).
+// The one suite since 2026-12-03 (lot PQ-4-KEM-CI, the user's decision, one suite at a time: Q-PQ-1):
+// MLKEM1024-P384 (draft-ietf-hpke-pq-05, KEM 0x0051), HKDF-SHA384, AES-256-GCM, replacing X-Wing
+// (ML-KEM-768 and X25519, KEM 0x647a). No shipping browser's WebCrypto has ML-KEM (it is only a
+// proposal there), so ML-KEM-1024 (FIPS 203, encapsulation only) and Keccak (FIPS 202) are written here
+// in plain JavaScript. P-384 is plain JavaScript with BigInt too, although WebCrypto has ECDH P-384:
+// the encapsulation takes its randomness as bytes (EncapsDerand, the P-384 scalar OS2IP of 48 of them),
+// so that the draft's A.6 vector and the SDK's fixture run through the very code the chat uses, and
+// WebCrypto cannot import a bare scalar (a JWK private key needs its public x and y). Its timing is not
+// constant, acceptable for a one-use ephemeral key drawn in this tab; the gateway's point is checked on
+// the curve before use, and the tests hold this ECDH to Node's WebCrypto ECDH P-384. HMAC (SHA-384,
+// SHA-256 for RFC 9180's vectors), HKDF and AES-256-GCM are WebCrypto's. The browser only seals
+// (MLKEM1024-P384 encapsulation) and opens the one response; it holds no gateway key.
 (function (root) {
   "use strict";
   var subtle = (root.crypto || globalThis.crypto).subtle;
@@ -3817,8 +3824,8 @@ EOF</pre>
   function shake128(b) { return sponge(168, 0x1f, b); }
   function shake256(b, n) { return sponge(136, 0x1f, b)(n); }
 
-  // ── ML-KEM-768 (FIPS 203), encapsulation only: k 3, eta1 2, eta2 2, du 10, dv 4 ──
-  var Q = 3329, K = 3, DU = 10, DV = 4;
+  // ── ML-KEM-1024 (FIPS 203), encapsulation only: k 4, eta1 2, eta2 2, du 11, dv 5 ──
+  var Q = 3329, K = 4, DU = 11, DV = 5, MLKEM_EK = 384 * K + 32;
   function br7(i) { var r = 0; for (var b = 0; b < 7; b++) r |= ((i >> b) & 1) << (6 - b); return r; }
   function powq(a, e) { var r = 1; a %= Q; while (e > 0) { if (e & 1) r = (r * a) % Q; a = (a * a) % Q; e >>= 1; } return r; }
   var ZETAS = [], GAMMAS = [];
@@ -3884,10 +3891,10 @@ EOF</pre>
   // FIPS 203 section 7.2's input checks on an encapsulation key: its length, and every coefficient
   // below q (decoding then encoding again gives the same bytes).
   function mlkemCheckKey(ek) {
-    if (ek.length !== 384 * K + 32) fail("key_config", "an ML-KEM-768 encapsulation key is 1184 bytes, not " + ek.length);
+    if (ek.length !== MLKEM_EK) fail("key_config", "an ML-KEM-1024 encapsulation key is " + MLKEM_EK + " bytes, not " + ek.length);
     for (var i = 0; i < K; i++) {
       var f = decode12(ek.subarray(384 * i, 384 * (i + 1)));
-      for (var j = 0; j < 256; j++) if (f[j] >= Q) fail("key_config", "the ML-KEM-768 key does not hold: a coefficient is not below q");
+      for (var j = 0; j < 256; j++) if (f[j] >= Q) fail("key_config", "the ML-KEM-1024 key does not hold: a coefficient is not below q");
     }
   }
   // ML-KEM.Encaps_internal(ek, m): (K, c), m the 32 random bytes.
@@ -3914,73 +3921,132 @@ EOF</pre>
     return { ss: key, ct: c };
   }
 
-  // ── X25519 (RFC 7748), BigInt ──
-  var P = (BigInt(1) << BigInt(255)) - BigInt(19), A24 = BigInt(121665);
-  function md(a) { var r = a % P; return r < BigInt(0) ? r + P : r; }
-  function inv(a) { var e = P - BigInt(2), r = BigInt(1), b = md(a); while (e > BigInt(0)) { if (e & BigInt(1)) r = (r * b) % P; b = (b * b) % P; e >>= BigInt(1); } return r; }
-  function leToBig(b) { var r = BigInt(0); for (var i = b.length - 1; i >= 0; i--) r = (r << BigInt(8)) | BigInt(b[i]); return r; }
-  function bigToLe(n) { var b = new Uint8Array(32); for (var i = 0; i < 32; i++) { b[i] = Number(n & BigInt(255)); n >>= BigInt(8); } return b; }
-  function x25519(scalar, uBytes) {
-    var k = Uint8Array.from(scalar); k[0] &= 248; k[31] &= 127; k[31] |= 64;
-    var ub = Uint8Array.from(uBytes); ub[31] &= 127;
-    var kn = leToBig(k), x1 = md(leToBig(ub)), x2 = BigInt(1), z2 = BigInt(0), x3 = x1, z3 = BigInt(1), swap = BigInt(0), t;
-    for (var i = 254; i >= 0; i--) {
-      var kt = (kn >> BigInt(i)) & BigInt(1);
-      swap ^= kt;
-      if (swap) { t = x2; x2 = x3; x3 = t; t = z2; z2 = z3; z3 = t; }
-      swap = kt;
-      var a = md(x2 + z2), aa = md(a * a), b = md(x2 - z2), bb = md(b * b), e = md(aa - bb);
-      var c = md(x3 + z3), d = md(x3 - z3), da = md(d * a), cb = md(c * b);
-      x3 = md((da + cb) * (da + cb)); z3 = md(x1 * md((da - cb) * (da - cb)));
-      x2 = md(aa * bb); z2 = md(e * md(aa + A24 * e));
+  // ── P-384 (FIPS 186-5, SEC 1), BigInt, Jacobian coordinates; ECDH gives the x coordinate ──
+  // The domain parameters (FIPS 186-5, SEC 2) are 48 bytes, the length of a measurement: each is
+  // written in two halves of 24 bytes, so that the only 48-byte hex values in this page stay the
+  // measurements it pins (held by api-gw's demo_page tests and the node suite); p from its formula.
+  function B(hi, lo) { return BigInt("0x" + hi + lo); }
+  var ZERO = BigInt(0), ONE = BigInt(1);
+  var P384 = (ONE << BigInt(384)) - (ONE << BigInt(128)) - (ONE << BigInt(96)) + (ONE << BigInt(32)) - ONE;
+  var P384_B = B("b3312fa7e23ee7e4988e056be3f82d19181d9c6efe814112", "0314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef");
+  var P384_N = B("ffffffffffffffffffffffffffffffffffffffffffffffff", "c7634d81f4372ddf581a0db248b0a77aecec196accc52973");
+  var P384_G = [B("aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b98", "59f741e082542a385502f25dbf55296c3a545e3872760ab7"),
+    B("3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147c", "e9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f")];
+  function md(a) { var r = a % P384; return r < ZERO ? r + P384 : r; }
+  function inv(a) { var e = P384 - BigInt(2), r = ONE, b = md(a); while (e > ZERO) { if (e & ONE) r = (r * b) % P384; b = (b * b) % P384; e >>= ONE; } return r; }
+  function beToBig(b) { var r = ZERO; for (var i = 0; i < b.length; i++) r = (r << BigInt(8)) | BigInt(b[i]); return r; }
+  function bigToBe(n, len) { var b = new Uint8Array(len); for (var i = len - 1; i >= 0; i--) { b[i] = Number(n & BigInt(255)); n >>= BigInt(8); } return b; }
+  // Jacobian doubling for a = -3; the point at infinity has Z = 0.
+  function jDouble(p) {
+    if (p[2] === ZERO || p[1] === ZERO) return [ONE, ONE, ZERO];
+    var delta = md(p[2] * p[2]), gamma = md(p[1] * p[1]), beta = md(p[0] * gamma);
+    var alpha = md(BigInt(3) * md(p[0] - delta) * md(p[0] + delta));
+    var x3 = md(alpha * alpha - BigInt(8) * beta);
+    var z3 = md(md((p[1] + p[2]) * (p[1] + p[2])) - gamma - delta);
+    var y3 = md(alpha * md(BigInt(4) * beta - x3) - BigInt(8) * md(gamma * gamma));
+    return [x3, y3, z3];
+  }
+  // Jacobian p plus affine q.
+  function jAddAffine(p, q) {
+    if (p[2] === ZERO) return [q[0], q[1], ONE];
+    var z2 = md(p[2] * p[2]), u2 = md(q[0] * z2), s2 = md(q[1] * md(z2 * p[2]));
+    var h = md(u2 - p[0]), r = md(s2 - p[1]);
+    if (h === ZERO) return r === ZERO ? jDouble(p) : [ONE, ONE, ZERO];
+    var hh = md(h * h), hhh = md(hh * h), v = md(p[0] * hh);
+    var x3 = md(r * r - hhh - BigInt(2) * v);
+    return [x3, md(r * md(v - x3) - p[1] * hhh), md(p[2] * h)];
+  }
+  // k * q for q affine on the curve, 0 < k < n: affine [x, y], or null for the point at infinity.
+  function p384Mul(k, q) {
+    var acc = [ONE, ONE, ZERO];
+    for (var i = k.toString(2).length - 1; i >= 0; i--) {
+      acc = jDouble(acc);
+      if ((k >> BigInt(i)) & ONE) acc = jAddAffine(acc, q);
     }
-    if (swap) { x2 = x3; z2 = z3; }
-    return bigToLe(md(x2 * inv(z2)));
+    if (acc[2] === ZERO) return null;
+    var zi = inv(acc[2]), zi2 = md(zi * zi);
+    return [md(acc[0] * zi2), md(acc[1] * md(zi2 * zi))];
   }
-  var BASE9 = new Uint8Array(32); BASE9[0] = 9;
-
-  // ── X-Wing (draft-connolly-cfrg-xwing-kem, draft-ietf-hpke-pq-05: KEM 0x647a) ──
-  var KEM_XWING = 0x647a, KDF_HKDF_SHA256 = 0x0001, AEAD_AES_256_GCM = 0x0002;
-  var XWING_LABEL = ascii("\\.//^\\"), XWING_NPK = 1216, XWING_NENC = 1120;
-  // EncapsulateDerand(pk, eseed): eseed[0:32] ML-KEM's m, eseed[32:64] the X25519 ephemeral key,
-  // as occam.hpke_xwing's tests read draft-ietf-hpke-pq-05 A.5's ikmE.
-  function xwingEncap(pk, eseed) {
-    if (pk.length !== XWING_NPK) fail("key_config", "an X-Wing public key is 1216 bytes, not " + pk.length);
-    var pkM = pk.subarray(0, 1184), pkX = pk.subarray(1184), mk = mlkemEncaps(pkM, eseed.subarray(0, 32));
-    var ekX = eseed.subarray(32, 64), ctX = x25519(ekX, BASE9), ssX = x25519(ekX, pkX);
-    if (ssX.every(function (v) { return v === 0; })) fail("key_config", "the X-Wing public key's X25519 half is not usable");
-    return { ss: sha3_256(concat(mk.ss, ssX, ctX, pkX, XWING_LABEL)), enc: concat(mk.ct, ctX) };
+  function p384Encode(pt) { return concat(new Uint8Array([4]), bigToBe(pt[0], 48), bigToBe(pt[1], 48)); }
+  // An uncompressed point (0x04, then x and y of 48 bytes each), its coordinates below p, on the
+  // curve y^2 = x^3 - 3x + b (so not the point at infinity, and in the group: the cofactor is 1).
+  function p384Point(b) {
+    if (b.length !== 97 || b[0] !== 4) fail("key_config", "the P-384 half is not an uncompressed point of 97 bytes");
+    var x = beToBig(b.subarray(1, 49)), y = beToBig(b.subarray(49));
+    if (x >= P384 || y >= P384) fail("key_config", "the P-384 half does not hold: a coordinate is not below p");
+    if (md(y * y) !== md(x * x * x - BigInt(3) * x + P384_B)) fail("key_config", "the P-384 half is not a point of the curve");
+    return [x, y];
+  }
+  // The scalar of 48 bytes, OS2IP, refused when 0 or not below n (the one candidate of RandomScalar).
+  function p384Scalar(b) {
+    var k = beToBig(b);
+    if (k === ZERO || k >= P384_N) fail("key_config", "the P-384 randomness is not a scalar below n");
+    return k;
+  }
+  // The public point of a scalar of 48 bytes, encoded.
+  function p384Public(scalar) { return p384Encode(p384Mul(p384Scalar(scalar), P384_G)); }
+  // ECDH: the x coordinate (48 bytes) of scalar * point, for a point of 97 bytes.
+  function p384Ecdh(scalar, point) {
+    var s = p384Mul(p384Scalar(scalar), p384Point(point));
+    if (!s) fail("key_config", "the P-384 shared point is the point at infinity");
+    return bigToBe(s[0], 48);
   }
 
-  // ── HPKE (RFC 9180) base mode, HKDF-SHA256, AES-256-GCM: occam.hpke_xwing's key schedule ──
+  // ── MLKEM1024-P384 (draft-ietf-hpke-pq-05 section 4, draft-irtf-cfrg-concrete-hybrid-kems: KEM 0x0051) ──
+  var KEM_MLKEM1024_P384 = 0x0051, KDF_HKDF_SHA256 = 0x0001, KDF_HKDF_SHA384 = 0x0002, AEAD_AES_256_GCM = 0x0002;
+  var KEM_LABEL = ascii("MLKEM1024-P384"), KEM_NPK = 1665, KEM_NENC = 1665, KEM_ESEED = 80;
+  // EncapsDerand(pk, eseed): eseed[0:32] ML-KEM's m, eseed[32:80] the P-384 ephemeral scalar (OS2IP),
+  // as draft-ietf-hpke-pq-05 A.6's ikmE is read.
+  // shared_secret = SHA3-256(ss_PQ || x(ss_T) || ct_T || ek_T || "MLKEM1024-P384"), enc = ct_PQ || ct_T.
+  function mlkem1024p384Encap(pk, eseed) {
+    if (pk.length !== KEM_NPK) fail("key_config", "an MLKEM1024-P384 public key is 1665 bytes, not " + pk.length);
+    if (eseed.length !== KEM_ESEED) fail("key_config", "the encapsulation's randomness is 80 bytes, not " + eseed.length);
+    var ekT = pk.subarray(MLKEM_EK), ssT = p384Ecdh(eseed.subarray(32, 80), ekT);
+    var mk = mlkemEncaps(pk.subarray(0, MLKEM_EK), eseed.subarray(0, 32)), ctT = p384Public(eseed.subarray(32, 80));
+    return { ss: sha3_256(concat(mk.ss, ssT, ctT, ekT, KEM_LABEL)), enc: concat(mk.ct, ctT) };
+  }
+  // Randomness for one encapsulation: 80 bytes whose P-384 part is a scalar (drawn again otherwise,
+  // about once in 2^190).
+  function encapRandomness() {
+    for (;;) {
+      var r = random(KEM_ESEED), k = beToBig(r.subarray(32));
+      if (k !== ZERO && k < P384_N) return r;
+    }
+  }
+
+  // ── HPKE (RFC 9180) base mode, AES-256-GCM: occam.hpke_mlkem1024p384's key schedule ──
+  // The KDF is HKDF-SHA384 for the one suite; HKDF-SHA256 is read for RFC 9180's own vectors only.
   var VERSION = ascii("HPKE-v1");
-  function hmac(key, data) {
+  // (WebCrypto hash, Nh) of each KDF.
+  var KDF_HASH = {}; KDF_HASH[KDF_HKDF_SHA256] = ["SHA-256", 32]; KDF_HASH[KDF_HKDF_SHA384] = ["SHA-384", 48];
+  function kdfOf(kdf) { var h = KDF_HASH[kdf]; if (!h) fail("key_suite", "the KDF 0x" + kdf.toString(16) + " is neither HKDF-SHA384 nor HKDF-SHA256"); return h; }
+  function hmac(hash, key, data) {
     // WebCrypto refuses an empty HMAC key; RFC 5869's empty salt is HashLen zeros, which HMAC pads to
-    // the same block (the same value occam.hpke_xwing's HMAC gives an empty salt).
-    var k = key.length ? key : new Uint8Array(32);
-    return subtle.importKey("raw", k, { name: "HMAC", hash: "SHA-256" }, false, ["sign"])
+    // the same block (the same value occam.hpke_mlkem1024p384's HMAC gives an empty salt).
+    var k = key.length ? key : new Uint8Array(hash === "SHA-384" ? 48 : 32);
+    return subtle.importKey("raw", k, { name: "HMAC", hash: hash }, false, ["sign"])
       .then(function (ck) { return subtle.sign("HMAC", ck, data); }).then(function (s) { return new Uint8Array(s); });
   }
-  function expand(prk, info, len) {
+  function expand(hash, prk, info, len) {
     var out = new Uint8Array(0), t = new Uint8Array(0), i = 1;
     function step() {
       if (out.length >= len) return Promise.resolve(out.slice(0, len));
-      return hmac(prk, concat(t, info, new Uint8Array([i++]))).then(function (h) { t = h; out = concat(out, h); return step(); });
+      return hmac(hash, prk, concat(t, info, new Uint8Array([i++]))).then(function (h) { t = h; out = concat(out, h); return step(); });
     }
     return step();
   }
   function suiteId(kem, kdf, aead) { return concat(ascii("HPKE"), u16(kem), u16(kdf), u16(aead)); }
-  function labeledExtract(sid, salt, label, ikm) { return hmac(salt, concat(VERSION, sid, ascii(label), ikm)); }
-  function labeledExpand(sid, prk, label, info, len) { return expand(prk, concat(u16(len), VERSION, sid, ascii(label), info), len); }
+  function labeledExtract(hash, sid, salt, label, ikm) { return hmac(hash, salt, concat(VERSION, sid, ascii(label), ikm)); }
+  function labeledExpand(hash, sid, prk, label, info, len) { return expand(hash, prk, concat(u16(len), VERSION, sid, ascii(label), info), len); }
   function keySchedule(ss, info, kem, kdf, aead) {
-    if (kdf !== KDF_HKDF_SHA256) fail("key_suite", "the KDF is not HKDF-SHA256");
-    var nk = aead === 0x0001 ? 16 : 32, sid = suiteId(kem, kdf, aead), ctx = { sid: sid, aead: aead, seq: 0 };
+    var h = kdfOf(kdf), hash = h[0], nh = h[1];
+    var nk = aead === 0x0001 ? 16 : 32, sid = suiteId(kem, kdf, aead), ctx = { sid: sid, hash: hash, aead: aead, seq: 0 };
     var empty = new Uint8Array(0), ksc;
-    return labeledExtract(sid, empty, "psk_id_hash", empty).then(function (psk) {
-      return labeledExtract(sid, empty, "info_hash", info).then(function (ih) { ksc = concat(new Uint8Array([0]), psk, ih); });
-    }).then(function () { return labeledExtract(sid, ss, "secret", empty); }).then(function (secret) {
-      return labeledExpand(sid, secret, "key", ksc, nk).then(function (k) { ctx.key = k; return labeledExpand(sid, secret, "base_nonce", ksc, 12); })
-        .then(function (n) { ctx.baseNonce = n; return labeledExpand(sid, secret, "exp", ksc, 32); })
+    return labeledExtract(hash, sid, empty, "psk_id_hash", empty).then(function (psk) {
+      return labeledExtract(hash, sid, empty, "info_hash", info).then(function (ih) { ksc = concat(new Uint8Array([0]), psk, ih); });
+    }).then(function () { return labeledExtract(hash, sid, ss, "secret", empty); }).then(function (secret) {
+      return labeledExpand(hash, sid, secret, "key", ksc, nk).then(function (k) { ctx.key = k; return labeledExpand(hash, sid, secret, "base_nonce", ksc, 12); })
+        .then(function (n) { ctx.baseNonce = n; return labeledExpand(hash, sid, secret, "exp", ksc, nh); })
         .then(function (e) { ctx.exporterSecret = e; return ctx; });
     });
   }
@@ -3997,50 +4063,52 @@ EOF</pre>
   }
   // Seal in sequence (RFC 9180 section 5.2); aad is empty for OHTTP, given by the RFC's vectors.
   function seal(ctx, pt, aad) { var n = ctxNonce(ctx); ctx.seq++; return gcm(ctx.key, n, pt, false, aad); }
-  function exportSecret(ctx, context, len) { return labeledExpand(ctx.sid, ctx.exporterSecret, "sec", context, len); }
+  function exportSecret(ctx, context, len) { return labeledExpand(ctx.hash, ctx.sid, ctx.exporterSecret, "sec", context, len); }
 
   // ── OHTTP (RFC 9458), occam.ohttp's client half ──
   var REQUEST_LABEL = ascii("message/bhttp request"), RESPONSE_LABEL = ascii("message/bhttp response");
-  // One key configuration, read whole: X-Wing only (Q-PQ-1: no classical suite to fall back to).
+  // One key configuration, read whole: MLKEM1024-P384 only (Q-PQ-1: one suite; X-Wing, the suite
+  // until 2026-12-03, and any classical KEM are refused, nothing to fall back to).
   function parseKeyConfig(raw) {
     if (raw.length < 3) fail("key_config", "the key configuration is shorter than its header");
     var kem = (raw[1] << 8) | raw[2];
-    if (kem !== KEM_XWING) fail("key_suite", "the key configuration's KEM 0x" + kem.toString(16) + " is not X-Wing");
-    var at = 3 + XWING_NPK;
+    if (kem !== KEM_MLKEM1024_P384) fail("key_suite", "the key configuration's KEM 0x" + kem.toString(16) + " is not MLKEM1024-P384 (0x0051)");
+    var at = 3 + KEM_NPK;
     if (raw.length < at + 2) fail("key_config", "the key configuration ends inside its public key");
     var algs = (raw[at] << 8) | raw[at + 1]; at += 2;
     if (algs < 4 || algs % 4) fail("key_config", "the symmetric algorithms are " + algs + " bytes, not a non-empty multiple of 4");
     if (raw.length !== at + algs) fail("key_config", "the key configuration is " + raw.length + " bytes, not the " + (at + algs) + " its lengths say");
     var suites = [];
     for (var i = at; i < at + algs; i += 4) suites.push([(raw[i] << 8) | raw[i + 1], (raw[i + 2] << 8) | raw[i + 3]]);
-    return { keyId: raw[0], kemId: kem, publicKey: raw.subarray(3, 3 + XWING_NPK), suites: suites, raw: raw };
+    return { keyId: raw[0], kemId: kem, publicKey: raw.subarray(3, 3 + KEM_NPK), suites: suites, raw: raw };
   }
   function offers(config, kdf, aead) { return config.suites.some(function (s) { return s[0] === kdf && s[1] === aead; }); }
-  // (enc_request, context): the request sealed to config. eseed: 64 bytes of X-Wing randomness,
-  // given by a test, else drawn here.
+  // (enc_request, context): the request sealed to config. eseed: 80 bytes of MLKEM1024-P384
+  // randomness, given by a test, else drawn here.
   function encapsulateRequest(config, request, eseed) {
     var hdr, x, ctx;
     return Promise.resolve().then(function () {
-      if (!offers(config, KDF_HKDF_SHA256, AEAD_AES_256_GCM)) fail("key_suite", "the key configuration does not offer HKDF-SHA256, AES-256-GCM");
-      hdr = concat(new Uint8Array([config.keyId]), u16(config.kemId), u16(KDF_HKDF_SHA256), u16(AEAD_AES_256_GCM));
-      x = xwingEncap(config.publicKey, eseed || random(64));
-      return keySchedule(x.ss, concat(REQUEST_LABEL, new Uint8Array([0]), hdr), KEM_XWING, KDF_HKDF_SHA256, AEAD_AES_256_GCM);
+      if (!offers(config, KDF_HKDF_SHA384, AEAD_AES_256_GCM)) fail("key_suite", "the key configuration does not offer HKDF-SHA384, AES-256-GCM");
+      hdr = concat(new Uint8Array([config.keyId]), u16(config.kemId), u16(KDF_HKDF_SHA384), u16(AEAD_AES_256_GCM));
+      x = mlkem1024p384Encap(config.publicKey, eseed || encapRandomness());
+      return keySchedule(x.ss, concat(REQUEST_LABEL, new Uint8Array([0]), hdr), KEM_MLKEM1024_P384, KDF_HKDF_SHA384, AEAD_AES_256_GCM);
     }).then(function (c) {
       ctx = c; return seal(ctx, request);
     }).then(function (ct) {
       return exportSecret(ctx, RESPONSE_LABEL, 32).then(function (secret) {
-        return { encRequest: concat(hdr, x.enc, ct), context: { secret: secret, enc: x.enc } };
+        return { encRequest: concat(hdr, x.enc, ct), context: { secret: secret, enc: x.enc, hash: ctx.hash } };
       });
     });
   }
-  // The Binary HTTP response inside enc_response (response_nonce of 32 bytes, then the AEAD ciphertext).
+  // The Binary HTTP response inside enc_response (response_nonce of 32 bytes, then the AEAD ciphertext),
+  // its key and nonce derived with the suite's KDF (RFC 9458 section 4.4): HKDF-SHA384.
   function openResponse(context, encResponse) {
     return Promise.resolve().then(function () {
       if (encResponse.length < 32 + 16) fail("gateway", "the encapsulated response is " + encResponse.length + " bytes, too short to hold one");
-      return hmac(concat(context.enc, encResponse.subarray(0, 32)), context.secret);
+      return hmac(context.hash, concat(context.enc, encResponse.subarray(0, 32)), context.secret);
     }).then(function (prk) {
-      return expand(prk, ascii("key"), 32).then(function (key) {
-        return expand(prk, ascii("nonce"), 12).then(function (nonce) { return gcm(key, nonce, encResponse.subarray(32), true); });
+      return expand(context.hash, prk, ascii("key"), 32).then(function (key) {
+        return expand(context.hash, prk, ascii("nonce"), 12).then(function (nonce) { return gcm(key, nonce, encResponse.subarray(32), true); });
       });
     }).then(null, function (e) { if (e && e.rule) throw e; fail("gateway", "the encapsulated response does not open with this request's context"); });
   }
@@ -4151,21 +4219,21 @@ EOF</pre>
       return { keyId: e.key_id, keyConfig: raw, notAfter: e.not_after };
     });
   }
-  // The latest-expiring key in the accepted suite (X-Wing, HKDF-SHA256, AES-256-GCM), still valid.
+  // The latest-expiring key in the accepted suite (MLKEM1024-P384, HKDF-SHA384, AES-256-GCM), still valid.
   function chooseKey(keys, now) {
     var best = null, why = "key_config";
     keys.forEach(function (k) {
-      if (k.keyConfig.length >= 3 && ((k.keyConfig[1] << 8) | k.keyConfig[2]) !== KEM_XWING) { if (why === "key_config") why = "key_suite"; return; }
+      if (k.keyConfig.length >= 3 && ((k.keyConfig[1] << 8) | k.keyConfig[2]) !== KEM_MLKEM1024_P384) { if (why === "key_config") why = "key_suite"; return; }
       var config;
       try { config = parseKeyConfig(k.keyConfig); } catch (e) { return; }
       if (config.keyId !== k.keyId) return;
-      if (!offers(config, KDF_HKDF_SHA256, AEAD_AES_256_GCM)) { if (why === "key_config") why = "key_suite"; return; }
+      if (!offers(config, KDF_HKDF_SHA384, AEAD_AES_256_GCM)) { if (why === "key_config") why = "key_suite"; return; }
       if (k.notAfter <= now) { why = "key_expired"; return; }
       if (!best || k.notAfter > best.key.notAfter) best = { key: k, config: config };
     });
     if (!best) {
       var text = { key_config: ["aucune configuration de clé de la passerelle ne se lit, sous son propre key_id", "no key configuration of the gateway reads, under its own key_id"],
-        key_suite: ["aucune configuration de clé n'offre X-Wing (MLKEM768-X25519), HKDF-SHA256, AES-256-GCM", "no key configuration offers X-Wing (MLKEM768-X25519), HKDF-SHA256, AES-256-GCM"],
+        key_suite: ["aucune configuration de clé n'offre MLKEM1024-P384, HKDF-SHA384, AES-256-GCM", "no key configuration offers MLKEM1024-P384, HKDF-SHA384, AES-256-GCM"],
         key_expired: ["toutes les configurations de clé de la suite acceptée ont passé leur not_after", "every key configuration in the accepted suite is past its not_after"] }[why];
       var e = new Error(text[1]); e.rule = why; e.fr = text[0]; throw e;
     }
@@ -4286,7 +4354,7 @@ EOF</pre>
   // opts: { keys (proven kid -> JWK), discovery, now, leeway, dpPinned, pins (DEMO_CI), clientNonce (a
   // test's; else 32 random bytes) }. Returns { state, checks, key, claims }.
   var CI_CHECKS = [
-    ["ci-key", "La clé de la passerelle : X-Wing, encore valide", "The gateway's key: X-Wing, still valid"],
+    ["ci-key", "La clé de la passerelle : ML-KEM-1024 et P-384, encore valide", "The gateway's key: ML-KEM-1024 and P-384, still valid"],
     ["ci-bind", "Un verdict signé par le vérificateur oCCAM, lié à cette clé, récent", "A verdict signed by the oCCAM verifier, bound to this key, recent"],
     ["ci-td", "La VM d'inférence : un TD Intel de l'image épinglée, à jour, policy pass", "The inference VM: an Intel TD of the pinned image, up to date, policy pass"],
     ["ci-gpu", "Ses 8 GPU NVIDIA B300, attestés", "Its 8 NVIDIA B300 GPUs, attested"],
@@ -4308,8 +4376,8 @@ EOF</pre>
       chosen = chooseKey(readKeys(doc), opts.now);
       out.key = { keyId: chosen.key.keyId, config: chosen.config, notAfter: chosen.key.notAfter };
       var until = new Date(chosen.key.notAfter * 1000).toISOString();
-      put(0, "ok", "Clé " + chosen.key.keyId + ", X-Wing (KEM 0x647a), HKDF-SHA256, AES-256-GCM, valable jusqu'à " + until + ".",
-        "Key " + chosen.key.keyId + ", X-Wing (KEM 0x647a), HKDF-SHA256, AES-256-GCM, valid until " + until + ".");
+      put(0, "ok", "Clé " + chosen.key.keyId + ", MLKEM1024-P384 (KEM 0x0051), HKDF-SHA384, AES-256-GCM, valable jusqu'à " + until + ".",
+        "Key " + chosen.key.keyId + ", MLKEM1024-P384 (KEM 0x0051), HKDF-SHA384, AES-256-GCM, valid until " + until + ".");
       stage = 1;
       return ciKeyNonce(chosen.config.raw, chosen.key.notAfter, clientNonce).then(null, function (e) { e.rule = "binding"; throw e; });
     }).then(function (n) {
@@ -4387,8 +4455,8 @@ EOF</pre>
   root.OccamCi = {
     DEMO_CI: DEMO_CI, CI_CHECKS: CI_CHECKS, CI_SUMMARY: CI_SUMMARY, ciSummary: ciSummary, sendRefusal: sendRefusal, gpuId: gpuId, verifyGatewayEat: verifyGatewayEat, requireGpu: requireGpu,
     checkCiVerifier: checkCiVerifier, checkGatewayKey: checkGatewayKey, chatBody: chatBody, chatRequest: chatRequest, chatAnswer: chatAnswer,
-    KEM_XWING: KEM_XWING, sha3_256: sha3_256, sha3_512: sha3_512, shake128: shake128, shake256: shake256,
-    mlkemEncaps: mlkemEncaps, x25519: x25519, xwingEncap: xwingEncap, keySchedule: keySchedule, seal: seal, exportSecret: exportSecret,
+    KEM_MLKEM1024_P384: KEM_MLKEM1024_P384, KDF_HKDF_SHA384: KDF_HKDF_SHA384, sha3_256: sha3_256, sha3_512: sha3_512, shake128: shake128, shake256: shake256,
+    mlkemEncaps: mlkemEncaps, p384Public: p384Public, p384Ecdh: p384Ecdh, mlkem1024p384Encap: mlkem1024p384Encap, keySchedule: keySchedule, seal: seal, exportSecret: exportSecret,
     parseKeyConfig: parseKeyConfig, encapsulateRequest: encapsulateRequest, openResponse: openResponse,
     encodeRequest: encodeRequest, decodeResponse: decodeResponse, nonceRule: nonceRule, ciKeyNonce: ciKeyNonce,
     b64urlEncode: b64urlEncode, b64urlDecode: b64urlDecode, readKeys: readKeys, chooseKey: chooseKey, hex: hex, unhex: unhex
@@ -4588,7 +4656,7 @@ EOF</pre>
         g.checks.forEach(function (c) {
           var ev = "", shown = c.state !== "bad" && c.state !== "na";
           if (c.id === "ci-key" && g.key && shown) {
-            ev = kv([["key_id", esc(g.key.keyId)], ["KEM", "X-Wing 0x647a (ML-KEM-768 + X25519)"], [bi("configuration de clé", "key configuration"), esc(ciSize(g.key.config.raw.length)) + " (RFC 9458)"],
+            ev = kv([["key_id", esc(g.key.keyId)], ["KEM", "MLKEM1024-P384 0x0051 (ML-KEM-1024 + P-384)"], [bi("configuration de clé", "key configuration"), esc(ciSize(g.key.config.raw.length)) + " (RFC 9458)"],
               ["not_after", esc(new Date(g.key.notAfter * 1000).toISOString())]]);
           }
           if (c.id === "ci-bind" && g.claims && shown) {

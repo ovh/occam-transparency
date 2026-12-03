@@ -968,6 +968,9 @@ impl IntoResponse for EnrollmentErrorResponse {
                     enrollment::EMPTY_XWING_KEY_MESSAGE,
                     enrollment::XWING_KEY_ALONE_MESSAGE,
                     enrollment::XWING_KEY_INVALID_MESSAGE,
+                    enrollment::EMPTY_MLKEM1024P384_KEY_MESSAGE,
+                    enrollment::MLKEM1024P384_KEY_ALONE_MESSAGE,
+                    enrollment::MLKEM1024P384_KEY_INVALID_MESSAGE,
                 ]
                 .contains(&reason.as_str()) =>
             {

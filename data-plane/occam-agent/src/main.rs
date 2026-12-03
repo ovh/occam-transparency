@@ -468,6 +468,8 @@ impl pod_secrets::SecretSource for AgentPodSecretSource {
         let pubkey = crate::bootstrap::enrollment::encryption_public_point(&encryption_key).ok();
         let xwing = self.cert_store.encryption_xwing_key().await;
         let xwing_pubkey = xwing.as_ref().map(occam_shared::secret_wrap::XWingSecretKey::public_key);
+        let mlkem = self.cert_store.encryption_mlkem1024p384_key().await;
+        let mlkem_pubkey = mlkem.as_ref().map(occam_shared::secret_wrap::MlKem1024P384SecretKey::public_key);
         let attester = ResultSource {
             config: &self.config,
             attestation_client: &self.attestation_client,
@@ -475,6 +477,7 @@ impl pod_secrets::SecretSource for AgentPodSecretSource {
             enclave_id,
             pubkey: pubkey.as_deref(),
             xwing_pubkey: xwing_pubkey.as_deref(),
+            mlkem1024p384_pubkey: mlkem_pubkey.as_deref(),
         };
         let client = crate::secrets::SecretClient::new(
             self.http_client.clone(),
@@ -499,7 +502,10 @@ impl pod_secrets::SecretSource for AgentPodSecretSource {
             // S-PODSIG: a pod's secret is held to the tenant's signature for
             // this image and its name, and to the name's floor, before the
             // provider sees anything; its payload alone leaves.
-            match client.claim_keys_with_nonce(name, &jwt, nonce.as_deref(), &encryption_key, xwing.as_ref()).await {
+            match client
+                .claim_keys_with_nonce(name, &jwt, nonce.as_deref(), &encryption_key, xwing.as_ref(), mlkem.as_ref())
+                .await
+            {
                 Ok(secret) => match self.config.k8s_secrets.admit_pod(name, &secret) {
                     Ok(payload) => out.push(payload),
                     Err(reason) => return Err(pod_secrets::SourceError::Refused(reason)),
@@ -1222,6 +1228,10 @@ async fn claim_secrets_with(
     // to both, a release to an enclave that registered it comes back in v2.
     let xwing = cert_store.encryption_xwing_key().await;
     let xwing_pubkey = xwing.as_ref().map(occam_shared::secret_wrap::XWingSecretKey::public_key);
+    // And the MLKEM1024-P384 key (2026-12-02, lot PQ-4-KEM): a release to an
+    // enclave that registered it comes back in v3.
+    let mlkem = cert_store.encryption_mlkem1024p384_key().await;
+    let mlkem_pubkey = mlkem.as_ref().map(occam_shared::secret_wrap::MlKem1024P384SecretKey::public_key);
     let attester = ResultSource {
         config,
         attestation_client,
@@ -1229,6 +1239,7 @@ async fn claim_secrets_with(
         enclave_id,
         pubkey: pubkey.as_deref(),
         xwing_pubkey: xwing_pubkey.as_deref(),
+        mlkem1024p384_pubkey: mlkem_pubkey.as_deref(),
     };
 
     let client = crate::secrets::SecretClient::new(
@@ -1268,7 +1279,7 @@ async fn claim_secrets_with(
         // signature and the node's floor before anything is written; the
         // payload alone reaches its file.
         let claimed = client
-            .claim_keys_with_nonce(name, &jwt, nonce.as_deref(), &encryption_key, xwing.as_ref())
+            .claim_keys_with_nonce(name, &jwt, nonce.as_deref(), &encryption_key, xwing.as_ref(), mlkem.as_ref())
             .await
             .and_then(|v| config.k8s_secrets.admit(name, v).map_err(|reason| occam_shared::AgentError::BootstrapFailed { reason }));
         match claimed {
@@ -1354,6 +1365,9 @@ struct ResultSource<'a> {
     pubkey: Option<&'a [u8]>,
     /// The X-Wing key the quote commits to beside it (2026-10-24, lot PQ-2).
     xwing_pubkey: Option<&'a [u8]>,
+    /// The MLKEM1024-P384 key the quote commits to beside them (2026-12-02,
+    /// lot PQ-4-KEM).
+    mlkem1024p384_pubkey: Option<&'a [u8]>,
 }
 
 impl ResultSource<'_> {
@@ -1365,7 +1379,17 @@ impl ResultSource<'_> {
     async fn fresh_jwt(&self, rp_nonce: Option<&str>) -> Option<String> {
         match self
             .attestation_client
-            .attest_with_keys(self.config, self.enclave_id, self.engine, self.pubkey, self.xwing_pubkey, rp_nonce)
+            .attest_with_keys(
+                self.config,
+                self.enclave_id,
+                self.engine,
+                self.pubkey,
+                crate::bootstrap::attestation::PqKeys {
+                    xwing: self.xwing_pubkey,
+                    mlkem1024p384: self.mlkem1024p384_pubkey,
+                },
+                rp_nonce,
+            )
             .await
         {
             Ok(r) if r.success => {
@@ -1796,6 +1820,7 @@ mod tests {
                 private_key: key.serialize_der(),
                 encryption_private_key: None,
                 encryption_xwing_seed: None,
+                encryption_mlkem1024p384_seed: None,
             },
             enclave_id: uuid::Uuid::new_v4(),
             ca_chain_pem: ca.pem().into_bytes(),
@@ -2513,6 +2538,7 @@ mod tests {
                     private_key: vec![0xBE, 0xEF],
                     encryption_private_key: Some(encryption_key.serialize_der()),
                     encryption_xwing_seed: None,
+                    encryption_mlkem1024p384_seed: None,
                 },
                 enclave_id: uuid::Uuid::new_v4(),
                 ca_chain_pem: Vec::new(),
@@ -2947,6 +2973,7 @@ mod tests {
                     private_key: vec![0xBE, 0xEF],
                     encryption_private_key: Some(der),
                     encryption_xwing_seed: None,
+                    encryption_mlkem1024p384_seed: None,
                 },
                 enclave_id: uuid::Uuid::new_v4(),
                 ca_chain_pem: Vec::new(),
@@ -3011,6 +3038,7 @@ mod tests {
                     private_key: vec![0xBE, 0xEF],
                     encryption_private_key: Some(der),
                     encryption_xwing_seed: Some(*key.seed()),
+                    encryption_mlkem1024p384_seed: None,
                 },
                 enclave_id: uuid::Uuid::new_v4(),
                 ca_chain_pem: Vec::new(),

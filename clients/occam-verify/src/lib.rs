@@ -73,6 +73,10 @@ pub mod secret;
 // secret_wrap v2, HPKE with X-Wing (2026-10-24, lot PQ-2): its own key
 // schedule over RustCrypto's x-wing, independent of occam-shared's hpke.
 pub mod secret_v2;
+// secret_wrap v3, HPKE with MLKEM1024-P384 (2026-12-02, lot PQ-4-KEM): its
+// own seed expansion, combiner and key schedule over RustCrypto's ml-kem and
+// p384, independent of occam-shared's hpke.
+pub mod secret_v3;
 pub mod signer_evidence;
 // `cpu_claims.tcb_posture`, read (TCB-POSTURE P5b, 2026-11-30): a reader of
 // the service's claim, warn only on the service's side.
@@ -80,6 +84,7 @@ pub mod tcb_posture;
 
 pub use secret::{unwrap_secret, UnwrapError, WrappedSecret};
 pub use secret_v2::{unwrap_secret_v2, xwing_public_key, WrappedSecretV2};
+pub use secret_v3::{mlkem1024p384_public_key, unwrap_secret_v3, WrappedSecretV3};
 pub use tcb_posture::{refuse_advisories, require_posture_current, PostureAdvisory, TcbPosture};
 
 /// Why a result was refused.

@@ -192,13 +192,16 @@ type EnclaveRow = (
     // registered none. Last, after measurement_format, for the reason the
     // INSERT gives: a column slotted in mid-tuple shifts every one after it.
     Option<Vec<u8>>,
+    // encryption_pubkey_mlkem1024p384 (2026-12-02, lot PQ-4-KEM), NULL when
+    // the agent registered none; last, for the same reason.
+    Option<Vec<u8>>,
 );
 
 /// The column list every read path selects, in [`EnclaveRow`]'s order.
 const ENCLAVE_COLUMNS: &str = "id, tenant_id, node_id, tee_type, status, created_at, \
      COALESCE(cert_expires_at, created_at) AS cert_expires_at, \
      mrenclave_enc, mrsigner_enc, encryption_pubkey, measurement_format, \
-     encryption_pubkey_xwing";
+     encryption_pubkey_xwing, encryption_pubkey_mlkem1024p384";
 
 /// PostgreSQL-backed enclave store.
 ///
@@ -336,6 +339,7 @@ impl PgEnclaveStore {
             epk,
             format,
             epk_xwing,
+            epk_mlkem1024p384,
         ) = row;
         // The key is the row's tenant's own, so a row read under the wrong
         // tenant cannot decrypt - the same scoping `PgPolicyStore` uses.
@@ -355,6 +359,7 @@ impl PgEnclaveStore {
             mrsigner: self.open_measurement(tenant_id, &region, ms, format).await?,
             encryption_pubkey: epk,
             encryption_pubkey_xwing: epk_xwing,
+            encryption_pubkey_mlkem1024p384: epk_mlkem1024p384,
         })
     }
 }
@@ -649,8 +654,9 @@ impl EnclaveStore for PgEnclaveStore {
             "INSERT INTO enclaves \
              (id, tenant_id, node_id, region, tee_type, status, cert_expires_at, \
               created_at, updated_at, mrenclave_enc, mrsigner_enc, \
-              encryption_pubkey, measurement_format, encryption_pubkey_xwing) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, $9, $10, $11, $12, $13)",
+              encryption_pubkey, measurement_format, encryption_pubkey_xwing, \
+              encryption_pubkey_mlkem1024p384) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, $9, $10, $11, $12, $13, $14)",
         )
         .bind(record.enclave_id)
         .bind(record.tenant_id)
@@ -668,6 +674,8 @@ impl EnclaveStore for PgEnclaveStore {
         .bind(MEASUREMENT_FORMAT_CURRENT)
         // $13, last: the X-Wing key bound with the P-256 one (binding v3).
         .bind(record.encryption_pubkey_xwing.as_deref())
+        // $14, last: the MLKEM1024-P384 key (binding v4, 2026-12-02).
+        .bind(record.encryption_pubkey_mlkem1024p384.as_deref())
         .execute(&self.pool)
         .await;
 
@@ -798,6 +806,7 @@ impl EnclaveStore for PgEnclaveStore {
         new_cert_expires_at: chrono::DateTime<chrono::Utc>,
         encryption_pubkey: Option<&[u8]>,
         encryption_pubkey_xwing: Option<&[u8]>,
+        encryption_pubkey_mlkem1024p384: Option<&[u8]>,
     ) -> Result<(), EnrollmentError> {
         // COALESCE, not an unconditional SET: `None` means the agent offered
         // no key and the stored one must survive. See the trait for why this
@@ -815,7 +824,9 @@ impl EnclaveStore for PgEnclaveStore {
              SET cert_expires_at = $1, status = 'enrolled', updated_at = NOW(), \
                  encryption_pubkey = COALESCE($3, encryption_pubkey), \
                  encryption_pubkey_xwing = CASE WHEN $3::bytea IS NULL \
-                     THEN encryption_pubkey_xwing ELSE $4::bytea END \
+                     THEN encryption_pubkey_xwing ELSE $4::bytea END, \
+                 encryption_pubkey_mlkem1024p384 = CASE WHEN $3::bytea IS NULL \
+                     THEN encryption_pubkey_mlkem1024p384 ELSE $5::bytea END \
              WHERE id = $2 AND status != 'revoked'",
         )
         .bind(new_cert_expires_at)
@@ -824,6 +835,8 @@ impl EnclaveStore for PgEnclaveStore {
         // The X-Wing key moves with the P-256 one, NULL included (the trait,
         // 2026-10-24): an agent enrolled again without one holds none.
         .bind(encryption_pubkey_xwing)
+        // The MLKEM1024-P384 key moves the same way (2026-12-02).
+        .bind(encryption_pubkey_mlkem1024p384)
         .execute(&self.pool)
         .await
         .map_err(|e| EnrollmentError::DatabaseError(Box::new(e)))?;
@@ -2410,6 +2423,7 @@ mod pg_integration {
             mrsigner: Measurement::from_bytes(&[0xBB; 48]).unwrap(),
             encryption_pubkey,
             encryption_pubkey_xwing: None,
+            encryption_pubkey_mlkem1024p384: None,
         }
     }
 
@@ -2603,19 +2617,19 @@ mod pg_integration {
         assert_eq!(read(record.enclave_id).await, Some(vec![0x5a; 1216]));
 
         store
-            .renew_cert(record.enclave_id, chrono::Utc::now(), None, None)
+            .renew_cert(record.enclave_id, chrono::Utc::now(), None, None, None)
             .await
             .expect("renews");
         assert_eq!(read(record.enclave_id).await, Some(vec![0x5a; 1216]), "no key offered: kept");
 
         store
-            .renew_cert(record.enclave_id, chrono::Utc::now(), Some(&[0x04; 65]), Some(&[0x6b; 1216]))
+            .renew_cert(record.enclave_id, chrono::Utc::now(), Some(&[0x04; 65]), Some(&[0x6b; 1216]), None)
             .await
             .expect("renews");
         assert_eq!(read(record.enclave_id).await, Some(vec![0x6b; 1216]), "replaced");
 
         store
-            .renew_cert(record.enclave_id, chrono::Utc::now(), Some(&[0x04; 65]), None)
+            .renew_cert(record.enclave_id, chrono::Utc::now(), Some(&[0x04; 65]), None, None)
             .await
             .expect("renews");
         assert_eq!(read(record.enclave_id).await, None, "a P-256 key alone clears it");
@@ -2626,6 +2640,58 @@ mod pg_integration {
             .execute(&pool)
             .await;
         assert!(refused.is_err(), "the table took an X-Wing key of 65 bytes");
+
+        teardown(pool, &schema).await;
+    }
+
+    /// PQ-4-KEM (2026-12-02): the MLKEM1024-P384 key round-trips, moves with
+    /// the P-256 key as the X-Wing key does, and the table refuses one that
+    /// is not 1665 bytes.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL: set OCCAM_TEST_DATABASE_URL, see the module docs"]
+    async fn the_mlkem1024_p384_key_round_trips_and_moves_with_the_p256_key() {
+        let Some(url) = url() else { return };
+        let (pool, schema) = fixture(&url).await;
+
+        let store = PgEnclaveStore::new(pool.clone(), "GRA".to_owned(), a_kms());
+        let tenant_id = a_tenant(&pool).await;
+        let mut record = a_record(tenant_id, Some(vec![0x04; 65]));
+        record.encryption_pubkey_xwing = Some(vec![0x5a; 1216]);
+        record.encryption_pubkey_mlkem1024p384 = Some(vec![0x6c; 1665]);
+        store.insert(&record).await.expect("the INSERT executes");
+        let read = |id| {
+            let store = &store;
+            async move {
+                let r = store.find_by_id(id).await.expect("the SELECT executes").expect("the row is there");
+                (r.encryption_pubkey_xwing, r.encryption_pubkey_mlkem1024p384)
+            }
+        };
+        assert_eq!(read(record.enclave_id).await, (Some(vec![0x5a; 1216]), Some(vec![0x6c; 1665])));
+
+        store
+            .renew_cert(record.enclave_id, chrono::Utc::now(), None, None, None)
+            .await
+            .expect("renews");
+        assert_eq!(read(record.enclave_id).await.1, Some(vec![0x6c; 1665]), "no key offered: kept");
+
+        store
+            .renew_cert(record.enclave_id, chrono::Utc::now(), Some(&[0x04; 65]), Some(&[0x6b; 1216]), Some(&[0x7d; 1665]))
+            .await
+            .expect("renews");
+        assert_eq!(read(record.enclave_id).await, (Some(vec![0x6b; 1216]), Some(vec![0x7d; 1665])), "replaced");
+
+        store
+            .renew_cert(record.enclave_id, chrono::Utc::now(), Some(&[0x04; 65]), Some(&[0x6b; 1216]), None)
+            .await
+            .expect("renews");
+        assert_eq!(read(record.enclave_id).await.1, None, "a P-256 key without it clears it");
+
+        let refused = sqlx::query("UPDATE enclaves SET encryption_pubkey_mlkem1024p384 = $1 WHERE id = $2")
+            .bind(vec![0x01u8; 1216])
+            .bind(record.enclave_id)
+            .execute(&pool)
+            .await;
+        assert!(refused.is_err(), "the table took an MLKEM1024-P384 key of 1216 bytes");
 
         teardown(pool, &schema).await;
     }
@@ -2647,7 +2713,7 @@ mod pg_integration {
             .expect("the revocation executes");
 
         let renewed = store
-            .renew_cert(record.enclave_id, chrono::Utc::now(), None, None)
+            .renew_cert(record.enclave_id, chrono::Utc::now(), None, None, None)
             .await;
         assert!(
             matches!(renewed, Err(EnrollmentError::EnclaveRevoked { .. })),
@@ -5205,11 +5271,12 @@ mod db_role_tests {
             mrsigner: Measurement::from([0xBB_u8; 48]),
             encryption_pubkey: None,
             encryption_pubkey_xwing: None,
+            encryption_pubkey_mlkem1024p384: None,
         };
         enclaves.insert(&enclave).await.expect("an enclave inserted as occam_enrollment");
         assert!(enclaves.find_by_id(enclave.enclave_id).await.expect("read").is_some());
         assert!(enclaves.find_by_node(tenant_id, "node-role").await.expect("read").is_some());
-        enclaves.renew_cert(enclave.enclave_id, now + chrono::Duration::hours(8), None, None).await.expect("renewed");
+        enclaves.renew_cert(enclave.enclave_id, now + chrono::Duration::hours(8), None, None, None).await.expect("renewed");
         let _ = enclaves.policy_cert_ttl(tenant_id, Some(enclave.enclave_id), &enclave.mrenclave).await.expect("ttl");
         for serial in [1_u8, 2] {
             enclaves

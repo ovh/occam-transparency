@@ -266,6 +266,7 @@ pub fn build_claims_template(
         policy: None,
         enclave_encryption_key: None,
         enclave_encryption_key_xwing: None,
+        enclave_encryption_key_mlkem1024p384: None,
     }
 }
 

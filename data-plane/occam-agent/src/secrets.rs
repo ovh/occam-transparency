@@ -132,17 +132,19 @@ fn kept_share(
     name: &str,
     encryption_key_der: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, AgentError> {
-    kept_share_keys(parsed, name, encryption_key_der, None)
+    kept_share_keys(parsed, name, encryption_key_der, None, None)
 }
 
 /// [`kept_share`] with the enclave's X-Wing key beside the P-256 one
-/// (2026-10-24, lot PQ-2): a v2 share opens with it, a v1 share with the
-/// P-256 key, through `secret_wrap::unwrap_any`.
+/// (2026-10-24, lot PQ-2) and its MLKEM1024-P384 key (2026-12-02, lot
+/// PQ-4-KEM): a v3 share opens with the latter, a v2 share with the X-Wing
+/// key, a v1 share with the P-256 key, through `secret_wrap::unwrap_any`.
 fn kept_share_keys(
     parsed: &ShareResponse,
     name: &str,
     encryption_key_der: &[u8],
     xwing: Option<&occam_shared::secret_wrap::XWingSecretKey>,
+    mlkem1024p384: Option<&occam_shared::secret_wrap::MlKem1024P384SecretKey>,
 ) -> Result<Zeroizing<Vec<u8>>, AgentError> {
     if parsed.share_b64.is_some() {
         return Err(AgentError::BootstrapFailed {
@@ -162,7 +164,7 @@ fn kept_share_keys(
         });
     };
     let secret_key = enclave_secret_key(encryption_key_der)?;
-    occam_shared::secret_wrap::unwrap_any(&secret_key, xwing, wrapped).map_err(|e| {
+    occam_shared::secret_wrap::unwrap_any(&secret_key, xwing, mlkem1024p384, wrapped).map_err(|e| {
         AgentError::BootstrapFailed {
             reason: format!(
                 "the releaser's share of {name} did not unwrap to this enclave's key: {e}"
@@ -405,7 +407,7 @@ impl SecretClient {
         attestation_jwt: &str,
         encryption_key_der: &[u8],
     ) -> Result<Zeroizing<Vec<u8>>, AgentError> {
-        self.claim_keys(name, attestation_jwt, encryption_key_der, None).await
+        self.claim_keys(name, attestation_jwt, encryption_key_der, None, None).await
     }
 
     /// [`Self::claim`] with the enclave's X-Wing key beside its P-256 key
@@ -427,8 +429,10 @@ impl SecretClient {
         attestation_jwt: &str,
         encryption_key_der: &[u8],
         xwing: Option<&occam_shared::secret_wrap::XWingSecretKey>,
+        mlkem1024p384: Option<&occam_shared::secret_wrap::MlKem1024P384SecretKey>,
     ) -> Result<Zeroizing<Vec<u8>>, AgentError> {
-        self.claim_keys_with_nonce(name, attestation_jwt, None, encryption_key_der, xwing).await
+        self.claim_keys_with_nonce(name, attestation_jwt, None, encryption_key_der, xwing, mlkem1024p384)
+            .await
     }
 
     /// [`Self::claim_keys`] with the nonce the attestation was taken for
@@ -448,8 +452,11 @@ impl SecretClient {
         nonce: Option<&str>,
         encryption_key_der: &[u8],
         xwing: Option<&occam_shared::secret_wrap::XWingSecretKey>,
+        mlkem1024p384: Option<&occam_shared::secret_wrap::MlKem1024P384SecretKey>,
     ) -> Result<Zeroizing<Vec<u8>>, AgentError> {
-        let value = self.claim_unchecked(name, attestation_jwt, nonce, encryption_key_der, xwing).await?;
+        let value = self
+            .claim_unchecked(name, attestation_jwt, nonce, encryption_key_der, xwing, mlkem1024p384)
+            .await?;
         if self.source == crate::config::SecretSource::Okms {
             return held_to_commitment_okms(&self.commitments, name, value);
         }
@@ -464,6 +471,7 @@ impl SecretClient {
         nonce: Option<&str>,
         encryption_key_der: &[u8],
         xwing: Option<&occam_shared::secret_wrap::XWingSecretKey>,
+        mlkem1024p384: Option<&occam_shared::secret_wrap::MlKem1024P384SecretKey>,
     ) -> Result<Zeroizing<Vec<u8>>, AgentError> {
         if self.source == crate::config::SecretSource::Okms {
             let Some(nonce) = nonce else {
@@ -478,7 +486,7 @@ impl SecretClient {
         }
         if self.source == crate::config::SecretSource::CustomerReleaser {
             return self
-                .claim_from_customer_releaser(name, attestation_jwt, encryption_key_der, xwing)
+                .claim_from_customer_releaser(name, attestation_jwt, encryption_key_der, xwing, mlkem1024p384)
                 .await;
         }
         let released = self
@@ -503,7 +511,7 @@ impl SecretClient {
         };
 
         let secret_key = enclave_secret_key(encryption_key_der)?;
-        let held = occam_shared::secret_wrap::unwrap_any(&secret_key, xwing, wrapped).map_err(|e| {
+        let held = occam_shared::secret_wrap::unwrap_any(&secret_key, xwing, mlkem1024p384, wrapped).map_err(|e| {
             AgentError::BootstrapFailed {
                 reason: format!(
                     "{name} did not unwrap to this enclave's key: {e}. The \
@@ -540,7 +548,7 @@ impl SecretClient {
             "released share is one of two - asking the releaser for the other"
         );
         let kept = self
-            .fetch_kept_share(releaser_url, name, attestation_jwt, encryption_key_der, xwing)
+            .fetch_kept_share(releaser_url, name, attestation_jwt, encryption_key_der, xwing, mlkem1024p384)
             .await?;
 
         let secret = occam_shared::secret_split::combine(&held, &kept).map_err(|e| {
@@ -566,6 +574,7 @@ impl SecretClient {
         attestation_jwt: &str,
         encryption_key_der: &[u8],
         xwing: Option<&occam_shared::secret_wrap::XWingSecretKey>,
+        mlkem1024p384: Option<&occam_shared::secret_wrap::MlKem1024P384SecretKey>,
     ) -> Result<Zeroizing<Vec<u8>>, AgentError> {
         let Some(releaser_url) = self.share_releaser_url.as_deref() else {
             return Err(AgentError::BootstrapFailed {
@@ -577,7 +586,7 @@ impl SecretClient {
             });
         };
         let secret = self
-            .fetch_kept_share(releaser_url, name, attestation_jwt, encryption_key_der, xwing)
+            .fetch_kept_share(releaser_url, name, attestation_jwt, encryption_key_der, xwing, mlkem1024p384)
             .await?;
         tracing::info!(
             secret = %name,
@@ -633,6 +642,7 @@ impl SecretClient {
         attestation_jwt: &str,
         encryption_key_der: &[u8],
         xwing: Option<&occam_shared::secret_wrap::XWingSecretKey>,
+        mlkem1024p384: Option<&occam_shared::secret_wrap::MlKem1024P384SecretKey>,
     ) -> Result<Zeroizing<Vec<u8>>, AgentError> {
         // The key the releaser must wrap to: the one this enclave's quote
         // committed to. A releaser that answers in the clear is refused.
@@ -653,6 +663,13 @@ impl SecretClient {
         if let Some(x) = xwing {
             request["recipient_pubkey_xwing_b64"] =
                 serde_json::json!(occam_shared::crypto::base64url_encode(&x.public_key()));
+        }
+        // And the MLKEM1024-P384 key (2026-12-02, lot PQ-4-KEM): a releaser
+        // of the SDK from that lot wraps to it with v3 (the key the result
+        // names in `enclave_encryption_key_mlkem1024p384`).
+        if let Some(k) = mlkem1024p384 {
+            request["recipient_pubkey_mlkem1024p384_b64"] =
+                serde_json::json!(occam_shared::crypto::base64url_encode(&k.public_key()));
         }
         let resp = self
             .http_client
@@ -679,7 +696,7 @@ impl SecretClient {
             reason: format!("the releaser's answer was not usable: {e}"),
         })?;
 
-        kept_share_keys(&parsed, name, encryption_key_der, xwing)
+        kept_share_keys(&parsed, name, encryption_key_der, xwing, mlkem1024p384)
     }
 }
 
@@ -776,15 +793,36 @@ mod tests {
         let x = occam_shared::secret_wrap::XWingSecretKey::from_seed([0x44; 32]);
         let v2 = occam_shared::secret_wrap::wrap_v2(&x.public_key(), b"kept share").expect("wrap");
         let body = serde_json::json!({ "wrapped": v2 });
-        let share = kept_share_keys(&answer(&body), "s", &der, Some(&x)).expect("the v2 form opens");
+        let share = kept_share_keys(&answer(&body), "s", &der, Some(&x), None).expect("the v2 form opens");
         assert_eq!(share.as_slice(), b"kept share");
-        assert!(kept_share_keys(&answer(&body), "s", &der, None).is_err(), "v2 without the X-Wing key");
+        assert!(kept_share_keys(&answer(&body), "s", &der, None, None).is_err(), "v2 without the X-Wing key");
         let v1 = occam_shared::secret_wrap::wrap(&point, b"kept share").expect("wrap");
         let v1 = answer(&serde_json::json!({ "wrapped": v1 }));
-        let err = kept_share_keys(&v1, "s", &der, Some(&x)).expect_err("a v1 form beside an X-Wing key");
+        let err = kept_share_keys(&v1, "s", &der, Some(&x), None).expect_err("a v1 form beside an X-Wing key");
         assert!(format!("{err:?}").contains("downgrade"), "{err:?}");
-        let share = kept_share_keys(&v1, "s", &der, None).expect("v1 without an X-Wing key");
+        let share = kept_share_keys(&v1, "s", &der, None, None).expect("v1 without an X-Wing key");
         assert_eq!(share.as_slice(), b"kept share");
+    }
+
+    /// PQ-4-KEM (2026-12-02): a v3 share opens with the MLKEM1024-P384 key;
+    /// a v2 or v1 share to an enclave that holds one is a downgrade.
+    #[test]
+    fn a_v3_share_is_unwrapped_with_the_mlkem1024_p384_key() {
+        let (der, point) = enclave_key(0x12);
+        let x = occam_shared::secret_wrap::XWingSecretKey::from_seed([0x45; 32]);
+        let k = occam_shared::secret_wrap::MlKem1024P384SecretKey::from_seed([0x46; 32]);
+        let v3 = occam_shared::secret_wrap::wrap_v3(&k.public_key(), b"kept share").expect("wrap");
+        let body = serde_json::json!({ "wrapped": v3 });
+        let share = kept_share_keys(&answer(&body), "s", &der, Some(&x), Some(&k)).expect("the v3 form opens");
+        assert_eq!(share.as_slice(), b"kept share");
+        assert!(kept_share_keys(&answer(&body), "s", &der, Some(&x), None).is_err(), "v3 without its key");
+        for weaker in [
+            serde_json::json!({ "wrapped": occam_shared::secret_wrap::wrap_v2(&x.public_key(), b"kept share").expect("wrap") }),
+            serde_json::json!({ "wrapped": occam_shared::secret_wrap::wrap(&point, b"kept share").expect("wrap") }),
+        ] {
+            let err = kept_share_keys(&answer(&weaker), "s", &der, Some(&x), Some(&k)).expect_err("a weaker form");
+            assert!(format!("{err:?}").contains("downgrade"), "{err:?}");
+        }
     }
 
     /// The path this refuses since 2026-09-28: a plain share, which this
@@ -1031,7 +1069,7 @@ mod tests {
             .with_commitments(commitments_of(name, &vector["commitment"]));
         let nonce = client.claim_nonce(name).await.expect("a nonce").expect("OKMS gives one");
         assert_eq!(nonce, vector["nonce"].as_str().expect("nonce"), "the nonce OKMS issued");
-        let got = client.claim_keys_with_nonce(name, "the.result.jwt", Some(&nonce), &der, Some(&key)).await;
+        let got = client.claim_keys_with_nonce(name, "the.result.jwt", Some(&nonce), &der, Some(&key), None).await;
         assert!(cp.asked().is_empty(), "oCCAM asked to release under okms: {:?}", cp.asked());
         (got, okms)
     }
@@ -1103,7 +1141,7 @@ mod tests {
                 .with_okms(Some(okms_config(&okms.url, kid, &[(name, "b")])))
                 .with_commitments(commitments_of(name, &a["commitment"]));
             let err = client
-                .claim_keys_with_nonce(name, "jwt", a["nonce"].as_str(), &der, Some(&key))
+                .claim_keys_with_nonce(name, "jwt", a["nonce"].as_str(), &der, Some(&key), None)
                 .await
                 .expect_err("refused");
             let shown = format!("{err:?}");
@@ -1167,7 +1205,7 @@ location: {}/v1/servicekey/{kid}/somewhere", elsewhere.url).into_boxed_str(),
         let err = client.claim_nonce(name).await.expect_err("a redirect followed");
         assert!(format!("{err:?}").contains("HTTP 307"), "{err:?}");
         let err = client
-            .claim_keys_with_nonce(name, "jwt", a["nonce"].as_str(), &der, Some(&key))
+            .claim_keys_with_nonce(name, "jwt", a["nonce"].as_str(), &der, Some(&key), None)
             .await
             .expect_err("a redirect followed");
         assert!(format!("{err:?}").contains("HTTP 307"), "{err:?}");
@@ -1189,7 +1227,7 @@ location: {}/v1/servicekey/{kid}/somewhere", elsewhere.url).into_boxed_str(),
         let err = client.claim_nonce(name).await.expect_err("an unbounded nonce answer");
         assert!(format!("{err:?}").contains("TooLong"), "{err:?}");
         let err = client
-            .claim_keys_with_nonce(name, "jwt", a["nonce"].as_str(), &der, Some(&key))
+            .claim_keys_with_nonce(name, "jwt", a["nonce"].as_str(), &der, Some(&key), None)
             .await
             .expect_err("an unbounded answer");
         assert!(format!("{err:?}").contains("TooLong"), "{err:?}");
@@ -1206,11 +1244,11 @@ location: {}/v1/servicekey/{kid}/somewhere", elsewhere.url).into_boxed_str(),
         let client = SecretClient::new(reqwest::Client::new(), "http://127.0.0.1:9", None)
             .with_source(crate::config::SecretSource::Okms)
             .with_okms(Some(okms_config(&okms.url, "6f1c2b3a-4d5e-4f60-8a71-92b3c4d5e6f7", &[("img-root", "b")])));
-        let err = client.claim_keys_with_nonce("img-pod-x", "jwt", Some("bm9uY2Utbm9uY2U"), &der, Some(&key)).await;
+        let err = client.claim_keys_with_nonce("img-pod-x", "jwt", Some("bm9uY2Utbm9uY2U"), &der, Some(&key), None).await;
         assert!(format!("{err:?}").contains("no OKMS blob for img-pod-x"), "{err:?}");
-        let err = client.claim_keys("img-root", "jwt", &der, Some(&key)).await;
+        let err = client.claim_keys("img-root", "jwt", &der, Some(&key), None).await;
         assert!(format!("{err:?}").contains("nonce OKMS issued"), "{err:?}");
-        let err = client.claim_keys_with_nonce("img-root", "jwt", Some("bm9uY2Utbm9uY2U"), &der, None).await;
+        let err = client.claim_keys_with_nonce("img-root", "jwt", Some("bm9uY2Utbm9uY2U"), &der, None, None).await;
         assert!(format!("{err:?}").contains("no_xwing_key"), "{err:?}");
         // A pod secret's nonce is refused from the configuration alone: OKMS
         // is not asked a nonce, so oCCAM is not asked an attestation.
@@ -1294,7 +1332,7 @@ location: {}/v1/servicekey/{kid}/somewhere", elsewhere.url).into_boxed_str(),
             .with_okms(Some(okms_config(&url, a["key_id"].as_str().expect("kid"), &[(name, "fakeokms1.blob")])))
             .with_commitments(commitments_of(name, &a["commitment"]));
         let nonce = client.claim_nonce(name).await.expect("nonce").expect("some");
-        client.claim_keys_with_nonce(name, "the.result.jwt", Some(&nonce), &der, Some(&key)).await.expect("claimed");
+        client.claim_keys_with_nonce(name, "the.result.jwt", Some(&nonce), &der, Some(&key), None).await.expect("claimed");
         let heads = heads.lock().expect("lock").clone();
         assert_eq!(heads.len(), 2, "{heads:?}");
         let pubkey = occam_shared::crypto::base64url_encode(&point);

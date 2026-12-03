@@ -176,16 +176,24 @@ pub fn attest_user_data_with_key(
 /// an X-Wing key beside its P-256 key (2026-10-24, lot PQ-2).
 const KEYS_DOMAIN: &[u8] = b"occam/attest-keys/v1\0";
 
-/// What an attestation commits to as "the encryption key" (2026-10-24).
+/// Domain of the key set an attestation commits to when the enclave holds
+/// an MLKEM1024-P384 key (2026-12-02, lot PQ-4-KEM).
+const KEYS_DOMAIN_V2: &[u8] = b"occam/attest-keys/v2\0";
+
+/// What an attestation commits to as "the encryption key" (2026-10-24,
+/// extended 2026-12-02).
 ///
 /// The P-256 point alone, byte for byte as before, when the enclave
-/// registered no X-Wing key; else
-/// `"occam/attest-keys/v1\0" ‖ u32_be(len) ‖ p256 ‖ u32_be(len) ‖ xwing`.
+/// registered neither an X-Wing nor an MLKEM1024-P384 key; with an X-Wing
+/// key alone
+/// `"occam/attest-keys/v1\0" ‖ u32_be(len) ‖ p256 ‖ u32_be(len) ‖ xwing`,
+/// byte for byte as since 2026-10-24; with an MLKEM1024-P384 key
+/// `"occam/attest-keys/v2\0" ‖ lp(p256) ‖ lp(xwing, empty when absent) ‖ lp(mlkem1024p384)`.
 ///
 /// Passed where a key is passed: to [`attest_user_data_with_key`] (the tail
 /// is then `SHA256` of the set) and to
 /// [`crate::gpu_binding::attest_user_data_with_gpu`] (the set in place of the
-/// key, followed there by a fixed 32-byte digest). The set begins with `o`,
+/// key, followed there by a fixed 32-byte digest). A set begins with `o`,
 /// never the `0x04` of an uncompressed point, so a set and a lone key cannot
 /// hash alike; the frozen vectors of a P-256 key keep their bytes. The agent
 /// builds the quote with it and api-gw checks with it: one function.
@@ -194,13 +202,19 @@ const KEYS_DOMAIN: &[u8] = b"occam/attest-keys/v1\0";
 ///
 /// Never in practice: a key of 4 GiB or more is not a key.
 #[must_use]
-pub fn committed_keys(p256_pubkey: &[u8], xwing_pubkey: Option<&[u8]>) -> Vec<u8> {
-    let Some(xwing) = xwing_pubkey else {
-        return p256_pubkey.to_vec();
+pub fn committed_keys(
+    p256_pubkey: &[u8],
+    xwing_pubkey: Option<&[u8]>,
+    mlkem1024p384_pubkey: Option<&[u8]>,
+) -> Vec<u8> {
+    let (domain, parts): (&[u8], Vec<&[u8]>) = match (xwing_pubkey, mlkem1024p384_pubkey) {
+        (None, None) => return p256_pubkey.to_vec(),
+        (Some(x), None) => (KEYS_DOMAIN, vec![p256_pubkey, x]),
+        (x, Some(k)) => (KEYS_DOMAIN_V2, vec![p256_pubkey, x.unwrap_or_default(), k]),
     };
-    let mut set = Vec::with_capacity(KEYS_DOMAIN.len() + 8 + p256_pubkey.len() + xwing.len());
-    set.extend_from_slice(KEYS_DOMAIN);
-    for part in [p256_pubkey, xwing] {
+    let mut set = Vec::with_capacity(domain.len() + parts.iter().map(|p| p.len() + 4).sum::<usize>());
+    set.extend_from_slice(domain);
+    for part in parts {
         let len = u32::try_from(part.len()).expect("a key shorter than 4 GiB");
         set.extend_from_slice(&len.to_be_bytes());
         set.extend_from_slice(part);
@@ -215,7 +229,7 @@ mod committed_keys_tests {
     #[test]
     fn without_an_x_wing_key_it_is_the_p256_key_byte_for_byte() {
         let p = [0x04u8; 65];
-        assert_eq!(committed_keys(&p, None), p.to_vec());
+        assert_eq!(committed_keys(&p, None, None), p.to_vec());
     }
 
     #[test]
@@ -225,7 +239,7 @@ mod committed_keys_tests {
         //   + lp(bytes(range(256))*4 + bytes(range(192)))).hexdigest()
         let mut x: Vec<u8> = (0..=255u8).cycle().take(1024).collect();
         x.extend(0..192u8);
-        let set = committed_keys(&[4u8; 65], Some(&x));
+        let set = committed_keys(&[4u8; 65], Some(&x), None);
         assert_eq!(set.len(), 1310);
         let want = "cc2af948ada4ccaf7d98df6c4f8656599f5b57b63ee13ec0143f6b5407bbec7c";
         let want: Vec<u8> = (0..want.len())
@@ -240,9 +254,42 @@ mod committed_keys_tests {
         let x = vec![7u8; 1216];
         let mut x2 = x.clone();
         x2[0] ^= 1;
-        let a = committed_keys(&[4u8; 65], Some(&x));
-        assert_ne!(a, committed_keys(&[5u8; 65], Some(&x)));
-        assert_ne!(a, committed_keys(&[4u8; 65], Some(&x2)));
+        let a = committed_keys(&[4u8; 65], Some(&x), None);
+        assert_ne!(a, committed_keys(&[5u8; 65], Some(&x), None));
+        assert_ne!(a, committed_keys(&[4u8; 65], Some(&x2), None));
+        assert_ne!(a[0], 0x04, "a set never starts like a SEC1 point");
+    }
+
+    #[test]
+    fn with_an_mlkem1024_p384_key_a_vector_computed_outside_rust() {
+        // python: lp = lambda b: struct.pack('>I', len(b)) + b;
+        // s = b'occam/attest-keys/v2\0' + lp(bytes([4]*65))
+        //   + lp(bytes(range(256))*4 + bytes(range(192)))
+        //   + lp(bytes(range(256))*6 + bytes(range(129)))
+        // len(s) == 2979; hashlib.sha256(s).hexdigest()
+        let mut x: Vec<u8> = (0..=255u8).cycle().take(1024).collect();
+        x.extend(0..192u8);
+        let mut k: Vec<u8> = (0..=255u8).cycle().take(1536).collect();
+        k.extend(0..129u8);
+        let set = committed_keys(&[4u8; 65], Some(&x), Some(&k));
+        assert_eq!(set.len(), 2979);
+        let want = "87d58b31c12cec3a5e54cfa6091ac07b89512631e74ddef0cf5ca2d27e4720ce";
+        let want: Vec<u8> = (0..want.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&want[i..i + 2], 16).expect("hex"))
+            .collect();
+        assert_eq!(sha256(&set).to_vec(), want);
+    }
+
+    #[test]
+    fn the_v2_set_moves_with_each_key_and_is_never_the_v1_set() {
+        let (x, k) = (vec![7u8; 1216], vec![9u8; 1665]);
+        let a = committed_keys(&[4u8; 65], Some(&x), Some(&k));
+        let mut k2 = k.clone();
+        k2[0] ^= 1;
+        assert_ne!(a, committed_keys(&[4u8; 65], Some(&x), Some(&k2)));
+        assert_ne!(a, committed_keys(&[4u8; 65], None, Some(&k)));
+        assert_ne!(a, committed_keys(&[4u8; 65], Some(&[x.as_slice(), &k].concat()), None));
         assert_ne!(a[0], 0x04, "a set never starts like a SEC1 point");
     }
 }

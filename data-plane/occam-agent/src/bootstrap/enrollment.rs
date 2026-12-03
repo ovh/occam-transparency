@@ -6,9 +6,10 @@
 //! 2. Build X.509 CSR from keypair + `node_id`
 //! 3. `POST /v1/enroll/nonce` - a server nonce for this attempt (2026-09-29)
 //! 4. Generate self-quote: `user_data = enrolment_user_data_for(nonce, csr, encryption_pubkey,
-//!    Some(encryption_pubkey_xwing))`, the binding v3 since 2026-10-24 (lot PQ-2)
+//!    Some(encryption_pubkey_xwing), Some(encryption_pubkey_mlkem1024p384))`, the
+//!    binding v4 since 2026-12-02 (lot PQ-4-KEM; v3 since 2026-10-24, lot PQ-2)
 //! 5. `POST /v1/enroll { quote, node_id, tee_type, csr, encryption_pubkey,
-//!    encryption_pubkey_xwing, enrolment_nonce }`
+//!    encryption_pubkey_xwing, encryption_pubkey_mlkem1024p384, enrolment_nonce }`
 //! 6. Store cert in memory (`MtlsIdentity` with `ZeroizeOnDrop`)
 //! 7. All subsequent communications use mTLS with this cert
 //!
@@ -141,6 +142,12 @@ struct EnrolmentKeys {
     /// quote commits to both (binding v3). Its seed is zeroized on drop.
     xwing: occam_shared::secret_wrap::XWingSecretKey,
     xwing_pubkey: Vec<u8>,
+    /// The MLKEM1024-P384 key a release wraps to with `secret_wrap` v3
+    /// (2026-12-02, lot PQ-4-KEM), generated beside the others and registered
+    /// with them: the quote commits to the three (binding v4). Its seed is
+    /// zeroized on drop.
+    mlkem1024p384: occam_shared::secret_wrap::MlKem1024P384SecretKey,
+    mlkem1024p384_pubkey: Vec<u8>,
 }
 
 impl EnrolmentKeys {
@@ -170,6 +177,13 @@ impl EnrolmentKeys {
         let xwing = occam_shared::secret_wrap::XWingSecretKey::generate()
             .map_err(|e| failed("X-Wing key generation failed", e.to_string()))?;
         let xwing_pubkey = xwing.public_key();
+        // The MLKEM1024-P384 key (2026-12-02, lot PQ-4-KEM): a fourth key,
+        // for receiving wrapped secrets in v3 (ML-KEM-1024, the CNSA 2.0
+        // parameter set, and P-384). The X-Wing key stays: the key mode
+        // `okms` seals to it, and a control plane of before wraps v2 to it.
+        let mlkem1024p384 = occam_shared::secret_wrap::MlKem1024P384SecretKey::generate()
+            .map_err(|e| failed("MLKEM1024-P384 key generation failed", e.to_string()))?;
+        let mlkem1024p384_pubkey = mlkem1024p384.public_key();
         Ok(Self {
             private_key_der,
             csr_der,
@@ -177,6 +191,8 @@ impl EnrolmentKeys {
             encryption_pubkey,
             xwing,
             xwing_pubkey,
+            mlkem1024p384,
+            mlkem1024p384_pubkey,
         })
     }
 }
@@ -658,6 +674,8 @@ impl EnrollmentClient {
                 // And the X-Wing seed, for a v2 wrap to the key registered
                 // beside it (2026-10-24).
                 encryption_xwing_seed: Some(*keys.xwing.seed()),
+                // And the MLKEM1024-P384 seed, for a v3 wrap (2026-12-02).
+                encryption_mlkem1024p384_seed: Some(*keys.mlkem1024p384.seed()),
             },
             enclave_id: response.enclave_id,
             ca_chain_pem: response.ca_cert,
@@ -700,6 +718,7 @@ impl EnrollmentClient {
             &keys.csr_der,
             &keys.encryption_pubkey,
             Some(&keys.xwing_pubkey),
+            Some(&keys.mlkem1024p384_pubkey),
         );
         Some(EnrolmentAuthorization {
             credential_id: credential.id(),
@@ -746,12 +765,14 @@ impl EnrollmentClient {
         //
         // v3 since 2026-10-24 (lot PQ-2): the X-Wing key beside the P-256
         // one, each length-prefixed, through the choice enrollment-svc makes
-        // too (`enrolment_user_data_for`).
+        // too (`enrolment_user_data_for`). v4 since 2026-12-02 (lot
+        // PQ-4-KEM): the MLKEM1024-P384 key after the X-Wing key.
         let user_data = occam_shared::enrolment_binding::enrolment_user_data_for(
             &nonce,
             &keys.csr_der,
             &keys.encryption_pubkey,
             Some(&keys.xwing_pubkey),
+            Some(&keys.mlkem1024p384_pubkey),
         );
 
         let tee_type = quote_engine.tee_type();
@@ -770,6 +791,7 @@ impl EnrollmentClient {
             csr: keys.csr_der.clone(),
             encryption_pubkey: Some(keys.encryption_pubkey.clone()),
             encryption_pubkey_xwing: Some(keys.xwing_pubkey.clone()),
+            encryption_pubkey_mlkem1024p384: Some(keys.mlkem1024p384_pubkey.clone()),
             // `None` is the honest value today: the agent has no
             // configuration for a bootstrap token, so it cannot supply one.
             // The consequence is that authenticated auto-provisioning
@@ -1147,6 +1169,7 @@ mod tests {
             csr: vec![2],
             encryption_pubkey: None,
             encryption_pubkey_xwing: None,
+            encryption_pubkey_mlkem1024p384: None,
             bootstrap_token: None,
             enrolment_nonce: Some(vec![9; NONCE_LEN]),
             enrolment_authorization: None,
@@ -1200,6 +1223,10 @@ mod tests {
             "let user_data = occam_shared::enrolment_binding::enrolment_user_data_for( &nonce, &keys.csr_der, &keys.encryption_pubkey, Some(&keys.xwing_pubkey),",
             "encryption_pubkey_xwing: Some(keys.xwing_pubkey.clone()),",
             "encryption_xwing_seed: Some(*keys.xwing.seed()),",
+            // PQ-4-KEM (2026-12-02): the MLKEM1024-P384 key, binding v4.
+            "&keys.encryption_pubkey, Some(&keys.xwing_pubkey), Some(&keys.mlkem1024p384_pubkey), ); let tee_type",
+            "encryption_pubkey_mlkem1024p384: Some(keys.mlkem1024p384_pubkey.clone()),",
+            "encryption_mlkem1024p384_seed: Some(*keys.mlkem1024p384.seed()),",
         ] {
             assert_eq!(production.matches(line).count(), 1, "{line}");
         }
@@ -1330,6 +1357,7 @@ mod tests {
             csr: vec![2],
             encryption_pubkey: None,
             encryption_pubkey_xwing: None,
+            encryption_pubkey_mlkem1024p384: None,
             bootstrap_token: None,
             enrolment_nonce: Some(vec![9; NONCE_LEN]),
             enrolment_authorization: None,
@@ -1478,14 +1506,19 @@ mod tests {
         let nonce = [9_u8; NONCE_LEN];
         let auth = c.authorization(Route::Enrol, &nonce, &keys).expect("a proof");
         assert_eq!(auth.credential_id, id);
-        let binding = occam_shared::enrolment_binding::enrolment_binding_v3(
+        // v4 since 2026-12-02 (lot PQ-4-KEM): the MLKEM1024-P384 key after
+        // the X-Wing key.
+        let binding = occam_shared::enrolment_binding::enrolment_binding_v4(
             &nonce,
             &keys.csr_der,
             &keys.encryption_pubkey,
             &keys.xwing_pubkey,
+            &keys.mlkem1024p384_pubkey,
         );
         assert_eq!(keys.xwing_pubkey, keys.xwing.public_key());
         assert_eq!(keys.xwing_pubkey.len(), occam_shared::secret_wrap::XWING_PUBKEY_LEN);
+        assert_eq!(keys.mlkem1024p384_pubkey, keys.mlkem1024p384.public_key());
+        assert_eq!(keys.mlkem1024p384_pubkey.len(), occam_shared::secret_wrap::MLKEM1024P384_PUBKEY_LEN);
         occam_shared::enrolment_credential::verify(
             &public,
             &occam_shared::enrolment_credential::authorization_input(id, &binding),

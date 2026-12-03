@@ -124,6 +124,12 @@ struct AttestRequest<'a> {
     /// keeps the body of an agent of before byte for byte.
     #[serde(skip_serializing_if = "Option::is_none")]
     encryption_pubkey_xwing: Option<String>,
+    /// The enclave's MLKEM1024-P384 key, base64url, when it registered one
+    /// (2026-12-02, lot PQ-4-KEM): the quote then commits to every key
+    /// (`attest_binding::committed_keys`, set v2) and the result names it.
+    /// Absent keeps the body of an agent of before byte for byte.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    encryption_pubkey_mlkem1024p384: Option<String>,
     /// A Relying Party's nonce, echoed by the control plane into the result's
     /// `eat_nonce` and `nonce` claims, under its signature.
     ///
@@ -187,6 +193,34 @@ fn relying_party_nonce_refusal(rp_nonce: Option<&str>) -> Option<occam_shared::A
     Some(occam_shared::AgentError::BootstrapFailed {
         reason: format!("the Relying Party nonce was refused: {refusal}"),
     })
+}
+
+/// The enclave's post-quantum encryption keys an attestation names beside
+/// its P-256 key: the X-Wing key (2026-10-24, lot PQ-2) and the
+/// MLKEM1024-P384 key (2026-12-02, lot PQ-4-KEM), each absent when the agent
+/// holds none.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PqKeys<'a> {
+    /// The X-Wing public key (1216 bytes).
+    pub xwing: Option<&'a [u8]>,
+    /// The MLKEM1024-P384 public key (1665 bytes).
+    pub mlkem1024p384: Option<&'a [u8]>,
+}
+
+/// The keys an attestation keeps, and the set its quote commits to.
+type Committed<'a> = (Option<&'a [u8]>, Option<&'a [u8]>, Option<Vec<u8>>);
+
+impl<'a> PqKeys<'a> {
+    /// The keys kept (none without a P-256 key: the set starts with it, and
+    /// api-gw requires it beside them), and the set the quote commits to,
+    /// through `attest_binding::committed_keys`, the one function api-gw
+    /// checks with.
+    fn committed(self, p256: Option<&[u8]>) -> Committed<'a> {
+        let xwing = self.xwing.filter(|_| p256.is_some());
+        let mlkem = self.mlkem1024p384.filter(|_| p256.is_some());
+        let set = p256.map(|p| occam_shared::attest_binding::committed_keys(p, xwing, mlkem));
+        (xwing, mlkem, set)
+    }
 }
 
 /// What `POST /v1/nonce` returns.
@@ -348,7 +382,7 @@ impl AttestationClient {
         encryption_pubkey: Option<&[u8]>,
         rp_nonce: Option<&str>,
     ) -> Result<AttestResult, occam_shared::AgentError> {
-        self.attest_with_keys(config, enclave_id, quote_engine, encryption_pubkey, None, rp_nonce)
+        self.attest_with_keys(config, enclave_id, quote_engine, encryption_pubkey, PqKeys::default(), rp_nonce)
             .await
     }
 
@@ -357,7 +391,8 @@ impl AttestationClient {
     /// (`attest_binding::committed_keys`), the request names both, and the
     /// result then names the X-Wing key a share releaser wraps to with v2.
     /// An X-Wing key without a P-256 key is ignored: the set starts with the
-    /// P-256 key, which api-gw requires beside it.
+    /// P-256 key, which api-gw requires beside it. The MLKEM1024-P384 key
+    /// (2026-12-02, lot PQ-4-KEM) the same way, in `pq` with the X-Wing key.
     ///
     /// # Errors
     ///
@@ -368,12 +403,10 @@ impl AttestationClient {
         enclave_id: Uuid,
         quote_engine: &dyn QuoteEngine,
         encryption_pubkey: Option<&[u8]>,
-        encryption_pubkey_xwing: Option<&[u8]>,
+        pq: PqKeys<'_>,
         rp_nonce: Option<&str>,
     ) -> Result<AttestResult, occam_shared::AgentError> {
-        let encryption_pubkey_xwing = encryption_pubkey_xwing.filter(|_| encryption_pubkey.is_some());
-        let committed = encryption_pubkey
-            .map(|p256| occam_shared::attest_binding::committed_keys(p256, encryption_pubkey_xwing));
+        let (encryption_pubkey_xwing, encryption_pubkey_mlkem1024p384, committed) = pq.committed(encryption_pubkey);
         if let Some(refused) = relying_party_nonce_refusal(rp_nonce) {
             return Err(refused);
         }
@@ -450,6 +483,8 @@ impl AttestationClient {
             user_data: user_data.to_vec(),
             encryption_pubkey: encryption_pubkey.map(occam_shared::crypto::base64url_encode),
             encryption_pubkey_xwing: encryption_pubkey_xwing.map(occam_shared::crypto::base64url_encode),
+            encryption_pubkey_mlkem1024p384: encryption_pubkey_mlkem1024p384
+                .map(occam_shared::crypto::base64url_encode),
             nonce: rp_nonce,
             co_attestation: gpu.as_ref().map(|set| &set.co_attestation),
         };
@@ -538,6 +573,7 @@ mod tests {
             user_data: Vec::new(),
             encryption_pubkey: None,
             encryption_pubkey_xwing: None,
+            encryption_pubkey_mlkem1024p384: None,
             nonce,
             co_attestation: None,
         })
@@ -600,6 +636,7 @@ mod tests {
             .to_vec(),
             encryption_pubkey: Some(occam_shared::crypto::base64url_encode(&key)),
             encryption_pubkey_xwing: None,
+            encryption_pubkey_mlkem1024p384: None,
             nonce: want["nonce"].as_str(),
             co_attestation: None,
         };
@@ -651,6 +688,7 @@ mod tests {
                 user_data: user_data.to_vec(),
                 encryption_pubkey: Some(occam_shared::crypto::base64url_encode(&case.pubkey)),
                 encryption_pubkey_xwing: None,
+                encryption_pubkey_mlkem1024p384: None,
                 nonce: None,
                 co_attestation: Some(&set.co_attestation),
             };
@@ -983,11 +1021,18 @@ mod tests {
             let client = AttestationClient::new(reqwest::Client::new(), &cp.url);
             let x = with_xwing.then_some(xwing.as_slice());
             client
-                .attest_with_keys(&crate::test_http::agent_config(&cp.url), enclave, &engine, Some(&p256), x, None)
+                .attest_with_keys(
+                    &crate::test_http::agent_config(&cp.url),
+                    enclave,
+                    &engine,
+                    Some(&p256),
+                    PqKeys { xwing: x, mlkem1024p384: None },
+                    None,
+                )
                 .await
                 .expect("passes");
             let body = cp.body_of("/v1/attest").expect("the body");
-            let set = occam_shared::attest_binding::committed_keys(&p256, x);
+            let set = occam_shared::attest_binding::committed_keys(&p256, x, None);
             let want = occam_shared::attest_binding::attest_user_data_with_key(nonce.as_bytes(), enclave, &set);
             assert_eq!(body["user_data"], serde_json::json!(want.to_vec()), "with_xwing {with_xwing}");
             assert_eq!(
@@ -996,6 +1041,47 @@ mod tests {
                 "with_xwing {with_xwing}"
             );
         }
+    }
+
+    /// With an MLKEM1024-P384 key (2026-12-02, lot PQ-4-KEM) the quote
+    /// commits to the set v2 of every key, and the body names the key.
+    #[tokio::test]
+    async fn an_attestation_names_and_binds_the_mlkem1024_p384_key() {
+        let p256 = {
+            use p256::elliptic_curve::sec1::ToSec1Point as _;
+            p256::SecretKey::from_slice(&[0x21; 32])
+                .expect("a scalar")
+                .public_key()
+                .to_sec1_point(false)
+                .as_bytes()
+                .to_vec()
+        };
+        let xwing = occam_shared::secret_wrap::XWingSecretKey::from_seed([0x22; 32]).public_key();
+        let kem = occam_shared::secret_wrap::MlKem1024P384SecretKey::from_seed([0x23; 32]).public_key();
+        let nonce = occam_shared::crypto::base64url_encode(&[7_u8; occam_shared::attest_binding::NONCE_LEN]);
+        let engine = crate::quote_engine::MockQuoteEngine::new(TeeType::SevSnp);
+        let enclave = Uuid::from_u128(0x78);
+        let cp = control_plane("200 OK", passed()).await;
+        let client = AttestationClient::new(reqwest::Client::new(), &cp.url);
+        client
+            .attest_with_keys(
+                &crate::test_http::agent_config(&cp.url),
+                enclave,
+                &engine,
+                Some(&p256),
+                PqKeys { xwing: Some(&xwing), mlkem1024p384: Some(&kem) },
+                None,
+            )
+            .await
+            .expect("passes");
+        let body = cp.body_of("/v1/attest").expect("the body");
+        let set = occam_shared::attest_binding::committed_keys(&p256, Some(&xwing), Some(&kem));
+        let want = occam_shared::attest_binding::attest_user_data_with_key(nonce.as_bytes(), enclave, &set);
+        assert_eq!(body["user_data"], serde_json::json!(want.to_vec()));
+        assert_eq!(
+            body.get("encryption_pubkey_mlkem1024p384").and_then(serde_json::Value::as_str),
+            Some(occam_shared::crypto::base64url_encode(&kem).as_str())
+        );
     }
 
     /// A control plane that issues a nonce as api-gw does, then answers the

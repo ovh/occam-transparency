@@ -1062,11 +1062,15 @@ async fn protect_for_enclave(
         Utc::now().timestamp(),
         occam_shared::secret_wrap::v2_cutover_unix(),
     );
+    // PQ-4-KEM (2026-12-02): the tenant's v3 floor, its setting alone.
+    let v3_required = occam_shared::secret_wrap::v3_required(keys.require_secret_wrap_v3);
     let committed = match release_wrap_keys(
         claims.enclave_encryption_key.as_deref(),
         claims.enclave_encryption_key_xwing.as_deref(),
+        claims.enclave_encryption_key_mlkem1024p384.as_deref(),
         &keys,
         v2_required,
+        v3_required,
     ) {
         Ok(committed) => committed,
         Err(refusal) => {
@@ -1086,6 +1090,7 @@ async fn protect_for_enclave(
     build_release_response_keys(
         committed.p256.as_deref(),
         committed.xwing.as_deref(),
+        committed.mlkem1024p384.as_deref(),
         claims.enclave_id,
         policy_id,
         plaintext,
@@ -1104,19 +1109,22 @@ async fn protect_for_enclave(
     })
 }
 
-/// The enclave's registered keys and its tenant's v2 requirement, read by
-/// the release in one statement (2026-10-24, lot PQ-2).
+/// The enclave's registered keys and its tenant's v2 and v3 requirements,
+/// read by the release in one statement (2026-10-24, lot PQ-2; the
+/// MLKEM1024-P384 key and the v3 floor 2026-12-02, lot PQ-4-KEM).
 #[derive(sqlx::FromRow)]
 struct RegisteredKeys {
     encryption_pubkey: Option<Vec<u8>>,
     encryption_pubkey_xwing: Option<Vec<u8>>,
+    encryption_pubkey_mlkem1024p384: Option<Vec<u8>>,
     require_secret_wrap_v2: bool,
+    require_secret_wrap_v3: bool,
 }
 
 /// The release's read of the enclave's keys, scoped to the result's tenant:
 /// no row for an enclave of another tenant.
 const REGISTERED_KEYS_SQL: &str = "SELECT e.encryption_pubkey, e.encryption_pubkey_xwing, \
-            t.require_secret_wrap_v2 \
+            e.encryption_pubkey_mlkem1024p384, t.require_secret_wrap_v2, t.require_secret_wrap_v3 \
      FROM enclaves e JOIN tenants t ON t.id = e.tenant_id \
      WHERE e.id = $1 AND e.tenant_id = $2";
 
@@ -1141,6 +1149,8 @@ struct CommittedKeys {
     p256: Option<Vec<u8>>,
     /// The X-Wing key, when the result names one.
     xwing: Option<Vec<u8>>,
+    /// The MLKEM1024-P384 key, when the result names one (2026-12-02).
+    mlkem1024p384: Option<Vec<u8>>,
 }
 
 /// Why [`release_wrap_keys`] gives no key to wrap to.
@@ -1157,6 +1167,12 @@ enum WrapRefusal {
     /// The enclave registered an X-Wing key and the result names none: a
     /// v1 wrap would be a downgrade (Fable audit of 2026-11-01).
     XWingOmitted,
+    /// The result names no MLKEM1024-P384 key, and secret_wrap v3 is
+    /// required (2026-12-02, lot PQ-4-KEM).
+    V3Required,
+    /// The enclave registered an MLKEM1024-P384 key and the result names
+    /// none: a v2 or v1 wrap would be a downgrade (2026-12-02).
+    MlKem1024P384Omitted,
 }
 
 impl WrapRefusal {
@@ -1166,6 +1182,10 @@ impl WrapRefusal {
             Self::NoneCommitted => "the result commits to no encryption key",
             Self::V2Required => "secret_wrap v2 is required and the result names no X-Wing key",
             Self::XWingOmitted => "the enclave registered an X-Wing key and the result names none",
+            Self::V3Required => "secret_wrap v3 is required and the result names no MLKEM1024-P384 key",
+            Self::MlKem1024P384Omitted => {
+                "the enclave registered an MLKEM1024-P384 key and the result names none"
+            }
         }
     }
 }
@@ -1177,14 +1197,21 @@ impl WrapRefusal {
 /// these keys and no others. Until that day the wrap was chosen on the
 /// database's keys, so a result naming none was wrapped to whatever
 /// `enclaves` held, and released in the clear when it held nothing.
+///
+/// Since 2026-12-02 (lot PQ-4-KEM) the MLKEM1024-P384 key the same way: v3
+/// to it when the result names it, refused without it under the tenant's v3
+/// floor, and refused when the enclave registered one the result leaves out.
 fn release_wrap_keys(
     named_b64: Option<&str>,
     named_xwing_b64: Option<&str>,
+    named_mlkem_b64: Option<&str>,
     registered: &RegisteredKeys,
     v2_required: bool,
+    v3_required: bool,
 ) -> Result<CommittedKeys, WrapRefusal> {
     if !result_key_is_registered(named_b64, registered.encryption_pubkey.as_deref())
         || !result_key_is_registered(named_xwing_b64, registered.encryption_pubkey_xwing.as_deref())
+        || !result_key_is_registered(named_mlkem_b64, registered.encryption_pubkey_mlkem1024p384.as_deref())
     {
         return Err(WrapRefusal::NotRegistered);
     }
@@ -1192,15 +1219,40 @@ fn release_wrap_keys(
     let committed = CommittedKeys {
         p256: decode(named_b64),
         xwing: decode(named_xwing_b64),
+        mlkem1024p384: decode(named_mlkem_b64),
     };
-    if committed.p256.is_none() && committed.xwing.is_none() {
+    if committed.p256.is_none() && committed.xwing.is_none() && committed.mlkem1024p384.is_none() {
         return Err(WrapRefusal::NoneCommitted);
     }
+    // PQ-4-KEM: under the tenant's v3 floor nothing goes without an
+    // MLKEM1024-P384 key, the one the result names.
+    if v3_required
+        && !occam_shared::secret_wrap::release_allowed(
+            v2_required,
+            v3_required,
+            committed.xwing.as_deref(),
+            committed.mlkem1024p384.as_deref(),
+        )
+    {
+        return Err(WrapRefusal::V3Required);
+    }
     // Q-PQ-4 (the user's decision of 2026-10-24): under the tenant's v2
-    // requirement, or from the cutover, nothing goes without an X-Wing key,
-    // here the one the result names.
-    if !occam_shared::secret_wrap::release_allowed(v2_required, committed.xwing.as_deref()) {
+    // requirement, or from the cutover, nothing goes without an X-Wing or an
+    // MLKEM1024-P384 key, here the one the result names.
+    if !occam_shared::secret_wrap::release_allowed(
+        v2_required,
+        v3_required,
+        committed.xwing.as_deref(),
+        committed.mlkem1024p384.as_deref(),
+    ) {
         return Err(WrapRefusal::V2Required);
+    }
+    // An enclave that registered an MLKEM1024-P384 key is released to only
+    // on a result that names it (2026-12-02), the attestation's rule.
+    if named_mlkem_b64.is_none()
+        && !super::attest::xwing_key_agrees(None, registered.encryption_pubkey_mlkem1024p384.as_deref())
+    {
+        return Err(WrapRefusal::MlKem1024P384Omitted);
     }
     // An enclave that registered an X-Wing key is released to only on a
     // result that names it (Fable audit of 2026-11-01), the rule the
@@ -1229,23 +1281,30 @@ fn build_release_response(
     plaintext: &[u8],
     is_share: bool,
 ) -> Result<ReleaseResponse, ()> {
-    build_release_response_keys(encryption_pubkey, None, enclave_id, policy_id, plaintext, is_share)
+    build_release_response_keys(encryption_pubkey, None, None, enclave_id, policy_id, plaintext, is_share)
 }
 
 /// [`build_release_response`] with the enclave's X-Wing key beside the P-256
 /// one (2026-10-24, lot PQ-2): the version is
 /// [`occam_shared::secret_wrap::wrap_for`]'s, v2 whenever an X-Wing key is
-/// registered, never v1 then.
+/// registered, never v1 then; v3 whenever an MLKEM1024-P384 key is
+/// (2026-12-02, lot PQ-4-KEM), never v2 or v1 then.
 fn build_release_response_keys(
     encryption_pubkey: Option<&[u8]>,
     encryption_pubkey_xwing: Option<&[u8]>,
+    encryption_pubkey_mlkem1024p384: Option<&[u8]>,
     enclave_id: Uuid,
     policy_id: Uuid,
     plaintext: &[u8],
     is_share: bool,
 ) -> Result<ReleaseResponse, ()> {
-    let wrapped = occam_shared::secret_wrap::wrap_for(encryption_pubkey, encryption_pubkey_xwing, plaintext)
-        .map_err(|_| ())?;
+    let wrapped = occam_shared::secret_wrap::wrap_for(
+        encryption_pubkey,
+        encryption_pubkey_xwing,
+        encryption_pubkey_mlkem1024p384,
+        plaintext,
+    )
+    .map_err(|_| ())?;
     if wrapped.is_none() {
         // No key registered: the compatibility path, and loud about it.
         tracing::warn!(
@@ -2167,6 +2226,7 @@ mod tests {
         let response = build_release_response_keys(
             Some(&point(&sk)),
             Some(&x.public_key()),
+            None,
             Uuid::nil(),
             Uuid::nil(),
             SECRET,
@@ -2181,6 +2241,7 @@ mod tests {
         let body = serde_json::to_value(build_release_response_keys(
             Some(&point(&sk)),
             Some(&x.public_key()),
+            None,
             Uuid::nil(),
             Uuid::nil(),
             SECRET,
@@ -2188,6 +2249,41 @@ mod tests {
         ).expect("wraps")).expect("serialises");
         assert_eq!(body["wrapped"]["v"], 2);
         assert!(body["wrapped"].get("epk").is_none(), "{body}");
+    }
+
+    /// PQ-4-KEM (2026-12-02): an enclave that registered an MLKEM1024-P384
+    /// key gets v3, which only that key opens, never v2 or v1.
+    #[test]
+    fn an_mlkem1024_p384_key_gets_v3_never_v2() {
+        let (sk, x) = (enclave_key(), xwing());
+        let k = secret_wrap::MlKem1024P384SecretKey::from_seed([0x30; 32]);
+        let response = build_release_response_keys(
+            Some(&point(&sk)),
+            Some(&x.public_key()),
+            Some(&k.public_key()),
+            Uuid::nil(),
+            Uuid::nil(),
+            SECRET,
+            false,
+        )
+        .expect("wraps");
+        assert!(response.value_b64.is_none());
+        let Some(secret_wrap::Wrapped::V3(wrapped)) = response.wrapped.clone() else {
+            panic!("an MLKEM1024-P384 key gets the v3 form");
+        };
+        assert_eq!(secret_wrap::unwrap_v3(&k, &wrapped).expect("opens").as_slice(), SECRET);
+        let body = serde_json::to_value(response).expect("serialises");
+        assert_eq!(body["wrapped"]["v"], 3);
+        assert!(build_release_response_keys(
+            Some(&point(&sk)),
+            Some(&x.public_key()),
+            Some(&[0xffu8; 1665]),
+            Uuid::nil(),
+            Uuid::nil(),
+            SECRET,
+            false
+        )
+        .is_err(), "an unusable MLKEM1024-P384 key fails closed");
     }
 
     /// PQ-2: a registered X-Wing key that does not parse fails closed: never
@@ -2198,6 +2294,7 @@ mod tests {
         assert!(build_release_response_keys(
             Some(&point(&sk)),
             Some(&[0xffu8; 1216]),
+            None,
             Uuid::nil(),
             Uuid::nil(),
             SECRET,
@@ -2223,10 +2320,13 @@ mod tests {
         assert!(read < required && required < chosen && chosen < wrap);
         let squashed = body.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(squashed.contains(
-            "release_wrap_keys( claims.enclave_encryption_key.as_deref(), claims.enclave_encryption_key_xwing.as_deref(), &keys, v2_required, )"
+            "release_wrap_keys( claims.enclave_encryption_key.as_deref(), claims.enclave_encryption_key_xwing.as_deref(), claims.enclave_encryption_key_mlkem1024p384.as_deref(), &keys, v2_required, v3_required, )"
         ));
         assert!(squashed.contains(
-            "build_release_response_keys( committed.p256.as_deref(), committed.xwing.as_deref(), claims.enclave_id,"
+            "build_release_response_keys( committed.p256.as_deref(), committed.xwing.as_deref(), committed.mlkem1024p384.as_deref(), claims.enclave_id,"
+        ));
+        assert!(squashed.contains(
+            "let v3_required = occam_shared::secret_wrap::v3_required(keys.require_secret_wrap_v3);"
         ));
         assert!(!body.contains("keys.encryption_pubkey"), "the release reads a registered key outside release_wrap_keys");
     }
@@ -2236,17 +2336,74 @@ mod tests {
 /// names, each the registered one, and to nothing the database alone holds.
 #[cfg(test)]
 mod release_wrap_key_tests {
-    use super::{release_wrap_keys, CommittedKeys, RegisteredKeys, WrapRefusal};
+    use super::{CommittedKeys, RegisteredKeys, WrapRefusal};
 
     const P256: [u8; 65] = [4; 65];
     const XWING: [u8; 1216] = [7; 1216];
+    const MLKEM: [u8; 1665] = [9; 1665];
 
     fn registered(p256: bool, xwing: bool) -> RegisteredKeys {
         RegisteredKeys {
             encryption_pubkey: p256.then(|| P256.to_vec()),
             encryption_pubkey_xwing: xwing.then(|| XWING.to_vec()),
+            encryption_pubkey_mlkem1024p384: None,
             require_secret_wrap_v2: false,
+            require_secret_wrap_v3: false,
         }
+    }
+
+    fn with_mlkem(mut keys: RegisteredKeys) -> RegisteredKeys {
+        keys.encryption_pubkey_mlkem1024p384 = Some(MLKEM.to_vec());
+        keys
+    }
+
+    /// Two-key calls of before, the MLKEM1024-P384 key named nowhere and no
+    /// v3 floor.
+    fn release_wrap_keys(
+        p: Option<&str>,
+        x: Option<&str>,
+        keys: &RegisteredKeys,
+        v2: bool,
+    ) -> Result<CommittedKeys, WrapRefusal> {
+        super::release_wrap_keys(p, x, None, keys, v2, false)
+    }
+
+    /// PQ-4-KEM (2026-12-02): the MLKEM1024-P384 key named is wrapped to; a
+    /// registered one left out, or none under the v3 floor, releases
+    /// nothing; one that is not the registered key neither.
+    #[test]
+    fn the_mlkem1024_p384_key_is_held_as_the_x_wing_key_is() {
+        let (p, x, k) = (b64(&P256), b64(&XWING), b64(&MLKEM));
+        let all = with_mlkem(registered(true, true));
+        assert_eq!(
+            super::release_wrap_keys(Some(&p), Some(&x), Some(&k), &all, true, true),
+            Ok(CommittedKeys {
+                p256: Some(P256.to_vec()),
+                xwing: Some(XWING.to_vec()),
+                mlkem1024p384: Some(MLKEM.to_vec()),
+            })
+        );
+        assert_eq!(
+            super::release_wrap_keys(Some(&p), Some(&x), None, &all, false, false),
+            Err(WrapRefusal::MlKem1024P384Omitted)
+        );
+        assert_eq!(
+            super::release_wrap_keys(Some(&p), Some(&x), None, &registered(true, true), false, true),
+            Err(WrapRefusal::V3Required)
+        );
+        assert_eq!(
+            super::release_wrap_keys(Some(&p), Some(&x), Some(&b64(&[8; 1665])), &all, false, false),
+            Err(WrapRefusal::NotRegistered)
+        );
+        assert_eq!(
+            super::release_wrap_keys(Some(&p), Some(&x), Some(&k), &registered(true, true), false, false),
+            Err(WrapRefusal::NotRegistered)
+        );
+        // The v2 floor is met by an MLKEM1024-P384 key alone.
+        assert_eq!(
+            super::release_wrap_keys(Some(&p), None, Some(&k), &with_mlkem(registered(true, false)), true, false),
+            Ok(CommittedKeys { p256: Some(P256.to_vec()), xwing: None, mlkem1024p384: Some(MLKEM.to_vec()) })
+        );
     }
 
     fn b64(bytes: &[u8]) -> String {
@@ -2259,16 +2416,16 @@ mod release_wrap_key_tests {
         // X-Wing named: v2 to it, the P-256 key beside it when named too.
         assert_eq!(
             release_wrap_keys(Some(&p), Some(&x), &registered(true, true), true),
-            Ok(CommittedKeys { p256: Some(P256.to_vec()), xwing: Some(XWING.to_vec()) })
+            Ok(CommittedKeys { p256: Some(P256.to_vec()), xwing: Some(XWING.to_vec()), mlkem1024p384: None })
         );
         assert_eq!(
             release_wrap_keys(None, Some(&x), &registered(true, true), false),
-            Ok(CommittedKeys { p256: None, xwing: Some(XWING.to_vec()) })
+            Ok(CommittedKeys { p256: None, xwing: Some(XWING.to_vec()), mlkem1024p384: None })
         );
         // P-256 only, and the enclave registered no X-Wing key: v1 to it.
         assert_eq!(
             release_wrap_keys(Some(&p), None, &registered(true, false), false),
-            Ok(CommittedKeys { p256: Some(P256.to_vec()), xwing: None })
+            Ok(CommittedKeys { p256: Some(P256.to_vec()), xwing: None, mlkem1024p384: None })
         );
     }
 
@@ -2955,20 +3112,58 @@ mod pg_integration {
         sqlx::query(sqlx::AssertSqlSafe(sql)).execute(pool).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
 
-    /// The v2 requirement's one-way trigger, read out of the schema: the
-    /// fixture's DDL is tables, indexes and added columns only.
-    async fn wrap_v2_trigger(admin: &sqlx::PgPool, schema: &str) {
+    /// The v2 or v3 requirement's one-way trigger (`version` "v2" or "v3"),
+    /// read out of the schema: the fixture's DDL is tables, indexes and added
+    /// columns only.
+    async fn wrap_trigger(admin: &sqlx::PgPool, schema: &str, version: &str) {
         let start = schema
-            .find("CREATE OR REPLACE FUNCTION tenants_wrap_v2_requirement_is_final()")
+            .find(&format!("CREATE OR REPLACE FUNCTION tenants_wrap_{version}_requirement_is_final()"))
             .expect("the trigger function is in the schema");
         let body_end = schema[start..].find("$$;").expect("the body ends") + start + 3;
         let t = schema
-            .find("CREATE TRIGGER trg_tenants_wrap_v2_requirement_is_final")
+            .find(&format!("CREATE TRIGGER trg_tenants_wrap_{version}_requirement_is_final"))
             .expect("the trigger is in the schema");
         let t_end = schema[t..].find(';').expect("the trigger ends") + t;
         for statement in [&schema[start..body_end], &schema[t..t_end]] {
             sqlx::query(sqlx::AssertSqlSafe(statement)).execute(admin).await.expect("the trigger applies");
         }
+    }
+
+    /// The v3 floor (2026-12-02, lot PQ-4-KEM), as the role the release runs
+    /// as: set, read back, final; and the table refuses an MLKEM1024-P384 key
+    /// that is not 1665 bytes.
+    async fn v3_floor_is_final(app: &sqlx::PgPool, tenant: Uuid, enclave: Uuid) -> Result<(), Box<dyn std::error::Error>> {
+        sqlx::query("UPDATE tenants SET require_secret_wrap_v3 = true WHERE id = $1")
+            .bind(tenant)
+            .execute(app)
+            .await?;
+        let keys = sqlx::query_as::<_, super::RegisteredKeys>(super::REGISTERED_KEYS_SQL)
+            .bind(enclave)
+            .bind(tenant)
+            .fetch_optional(app)
+            .await?
+            .ok_or("no row for the enclave")?;
+        if !keys.require_secret_wrap_v3 {
+            return Err("the v3 requirement read back as false".into());
+        }
+        if sqlx::query("UPDATE tenants SET require_secret_wrap_v3 = false WHERE id = $1")
+            .bind(tenant)
+            .execute(app)
+            .await
+            .is_ok()
+        {
+            return Err("the v3 requirement was turned off".into());
+        }
+        if sqlx::query("UPDATE enclaves SET encryption_pubkey_mlkem1024p384 = $1 WHERE id = $2")
+            .bind(vec![0x01u8; 1216])
+            .bind(enclave)
+            .execute(app)
+            .await
+            .is_ok()
+        {
+            return Err("the table took an MLKEM1024-P384 key of 1216 bytes".into());
+        }
+        Ok(())
     }
 
     /// One connection whose `search_path` is the scratch schema, and whose
@@ -3174,7 +3369,8 @@ mod pg_integration {
         for statement in occam_shared::schema_fixture::ddl(SCHEMA) {
             run(&admin, &statement).await;
         }
-        wrap_v2_trigger(&admin, SCHEMA).await;
+        wrap_trigger(&admin, SCHEMA, "v2").await;
+        wrap_trigger(&admin, SCHEMA, "v3").await;
         run(&admin, &format!("CREATE ROLE {scratch} NOLOGIN")).await;
         run(&admin, &format!("GRANT USAGE ON SCHEMA {scratch} TO {scratch}")).await;
         for grant in KEY_GRANTS {
@@ -3191,13 +3387,15 @@ mod pg_integration {
         }
         let enclave = Uuid::new_v4();
         sqlx::query(
-            "INSERT INTO enclaves (id, tenant_id, node_id, region, tee_type, encryption_pubkey, encryption_pubkey_xwing) \
-             VALUES ($1, $2, 'n', 'eu-west-gra', 'SEV_SNP', $3, $4)",
+            "INSERT INTO enclaves (id, tenant_id, node_id, region, tee_type, encryption_pubkey, encryption_pubkey_xwing, \
+             encryption_pubkey_mlkem1024p384) \
+             VALUES ($1, $2, 'n', 'eu-west-gra', 'SEV_SNP', $3, $4, $5)",
         )
         .bind(enclave)
         .bind(tenant)
         .bind(vec![0x04u8; 65])
         .bind(vec![0x5au8; 1216])
+        .bind(vec![0x6bu8; 1665])
         .execute(&admin)
         .await
         .expect("the enclaves INSERT matches the table");
@@ -3215,8 +3413,9 @@ mod pg_integration {
                 }
             };
             let keys = read(enclave, tenant).await?.ok_or("no row for the enclave")?;
-            let got = (keys.encryption_pubkey, keys.encryption_pubkey_xwing, keys.require_secret_wrap_v2);
-            if got != (Some(vec![0x04; 65]), Some(vec![0x5a; 1216]), false) {
+            let got = (keys.encryption_pubkey, keys.encryption_pubkey_xwing, keys.encryption_pubkey_mlkem1024p384,
+                       keys.require_secret_wrap_v2, keys.require_secret_wrap_v3);
+            if got != (Some(vec![0x04; 65]), Some(vec![0x5a; 1216]), Some(vec![0x6b; 1665]), false, false) {
                 return Err(format!("the keys read back as {got:?}").into());
             }
             if read(enclave, other).await?.is_some() {
@@ -3238,6 +3437,7 @@ mod pg_integration {
             {
                 return Err("the v2 requirement was turned off".into());
             }
+            v3_floor_is_final(&app, tenant, enclave).await?;
             Ok::<(), Box<dyn std::error::Error>>(())
         }
         .await;

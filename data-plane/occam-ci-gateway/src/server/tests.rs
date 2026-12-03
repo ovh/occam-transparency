@@ -767,8 +767,8 @@ impl StreamSource for Listed {
 
 async fn pumped(items: Vec<Result<Option<Vec<u8>>, Refusal>>, max: usize) -> (&'static str, u64, Vec<u8>) {
     let secret = [7u8; 32];
-    let enc = [9u8; 1120];
-    let sealer = crate::frame::ChunkSealer::new(&secret, &enc, &[5u8; 32]).expect("sealer");
+    let enc = [9u8; 1665];
+    let sealer = crate::frame::ChunkSealer::new(crate::frame::ResponseKdf::Sha384, &secret, &enc, &[5u8; 32]).expect("sealer");
     let (tx, mut rx) = tokio::sync::mpsc::channel(STREAM_QUEUE);
     let task = tokio::spawn(pump(sealer, 200, b"text/event-stream".to_vec(), Listed(items.into()), max, tx));
     let mut body = Vec::new();
@@ -780,7 +780,7 @@ async fn pumped(items: Vec<Result<Option<Vec<u8>>, Refusal>>, max: usize) -> (&'
 }
 
 fn open_pumped(body: &[u8]) -> crate::testkit::ChunksOpened {
-    crate::testkit::open_chunked(&[7u8; 32], &[9u8; 1120], body).expect("opens")
+    crate::testkit::open_chunked(&[7u8; 32], &[9u8; 1665], body).expect("opens")
 }
 
 #[tokio::test]
@@ -798,7 +798,7 @@ async fn the_pump_seals_a_head_the_bytes_and_an_empty_final_chunk() {
 /// sent: what the client holds is a truncated stream.
 #[tokio::test(start_paused = true)]
 async fn the_pump_gives_up_a_client_that_stopped_reading() {
-    let sealer = crate::frame::ChunkSealer::new(&[7u8; 32], &[9u8; 1120], &[5u8; 32]).expect("sealer");
+    let sealer = crate::frame::ChunkSealer::new(crate::frame::ResponseKdf::Sha384, &[7u8; 32], &[9u8; 1665], &[5u8; 32]).expect("sealer");
     // A queue of one, never read, its receiver kept open: a stalled client,
     // not one that went away.
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
@@ -813,7 +813,7 @@ async fn the_pump_gives_up_a_client_that_stopped_reading() {
     while let Ok(piece) = rx.try_recv() {
         body.extend(piece);
     }
-    assert!(!crate::testkit::open_chunked(&[7u8; 32], &[9u8; 1120], &body).is_ok_and(|read| read.finished));
+    assert!(!crate::testkit::open_chunked(&[7u8; 32], &[9u8; 1665], &body).is_ok_and(|read| read.finished));
 }
 
 #[tokio::test]

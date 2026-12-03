@@ -74,6 +74,15 @@ x509-cert = { version = "0.3", features = ["pem"] }
 # crate's own (src/secret_v2.rs), written from RFC 9180, so that the service's
 # hpke and this file are two readings of one document.
 x-wing = { version = "=0.1.1", default-features = false }
+# secret_wrap v3 (2026-12-02, lot PQ-4-KEM): MLKEM1024-P384. The two KEMs it
+# combines, RustCrypto's ML-KEM-1024 and P-384 ECDH, and SHAKE256 and
+# SHA3-256 for the seed's expansion and the combiner, all already in
+# Cargo.lock through hpke. The seed expansion, the combiner and the HPKE key
+# schedule (HKDF-SHA384) are this crate's own (src/secret_v3.rs).
+ml-kem = { version = "=0.3.4", default-features = false }
+p384 = { version = "0.14", default-features = false, features = ["arithmetic", "ecdh"] }
+sha3 = { version = "0.12", default-features = false }
+shake = { version = "0.1", default-features = false }
 
 # `occam-shared` is a path dependency on a crate that is not published, which
 # would block `cargo publish` if it were a normal dependency. It is not: cargo

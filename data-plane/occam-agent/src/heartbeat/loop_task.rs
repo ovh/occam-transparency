@@ -792,6 +792,13 @@ impl HeartbeatLoop {
         self.cert_store.encryption_xwing_key().await.map(|k| k.public_key())
     }
 
+    /// This enclave's MLKEM1024-P384 public key, when it registered one
+    /// (2026-12-02, lot PQ-4-KEM): every quote commits to it with the others,
+    /// so every result names it.
+    async fn encryption_mlkem1024p384_pubkey(&self) -> Option<Vec<u8>> {
+        self.cert_store.encryption_mlkem1024p384_key().await.map(|k| k.public_key())
+    }
+
     /// Generate a fresh TEE quote and submit it to the CP for attestation.
     ///
     /// Errors are logged but not propagated - a failed attestation does not
@@ -820,7 +827,10 @@ impl HeartbeatLoop {
                 enclave_id,
                 self.quote_engine.as_ref(),
                 self.encryption_pubkey().await.as_deref(),
-                self.encryption_xwing_pubkey().await.as_deref(),
+                crate::bootstrap::attestation::PqKeys {
+                    xwing: self.encryption_xwing_pubkey().await.as_deref(),
+                    mlkem1024p384: self.encryption_mlkem1024p384_pubkey().await.as_deref(),
+                },
                 None,
             )
             .await
@@ -998,6 +1008,7 @@ mod tests {
                     private_key: vec![0xBE, 0xEF],
                     encryption_private_key: None,
                     encryption_xwing_seed: None,
+                    encryption_mlkem1024p384_seed: None,
                 },
                 enclave_id: uuid::Uuid::new_v4(),
                 ca_chain_pem: Vec::new(),
@@ -1762,6 +1773,7 @@ mod tests {
                     private_key: vec![0xBE, 0xEF],
                     encryption_private_key: Some(der),
                     encryption_xwing_seed: None,
+                    encryption_mlkem1024p384_seed: None,
                 },
                 enclave_id: uuid::Uuid::new_v4(),
                 ca_chain_pem: Vec::new(),
@@ -2053,6 +2065,7 @@ mod tests {
                     private_key: vec![0xBE, 0xEF],
                     encryption_private_key: Some(der),
                     encryption_xwing_seed: None,
+                    encryption_mlkem1024p384_seed: None,
                 },
                 enclave_id: uuid::Uuid::new_v4(),
                 ca_chain_pem: Vec::new(),

@@ -12,19 +12,22 @@
 //! and a request to its `key_id` is refused `ohttp_key_expired` until the id
 //! is reused (256 rotations later).
 //!
-//! The private key is HPKE's DeriveKeyPair for X-Wing (the `hpke` crate:
-//! `draft-ietf-hpke-pq-05` section 4, a 32-byte seed derived by SHAKE256
-//! from the input) over 32 bytes of the operating system's randomness, which
-//! are zeroed at once; it never leaves this structure: no route, no log, no
-//! file.
+//! The private key is HPKE's DeriveKeyPair for MLKEM1024-P384 (the `hpke`
+//! crate: `draft-ietf-hpke-pq-05` section 4, a 32-byte seed derived by
+//! SHAKE256 from the input) over 32 bytes of the operating system's
+//! randomness, which are zeroed at once; it never leaves this structure: no
+//! route, no log, no file.
 //!
-//! # The one suite (Q-PQ-1, the user's decision of 2026-10-24)
+//! # The one suite (Q-PQ-1, the user's decisions of 2026-10-24 and 2026-12-03)
 //!
-//! X-Wing (MLKEM768-X25519, KEM `0x647a`), HKDF-SHA256 (`0x0001`),
-//! AES-256-GCM (`0x0002`): a hybrid post-quantum key agreement, as strong as
-//! the stronger of ML-KEM-768 and X25519. DHKEM(P-256), the suite of CI-2b
-//! until that day, is removed: a request naming any other suite is refused
-//! `ohttp_suite_refused`, so there is no classical fallback to downgrade to.
+//! MLKEM1024-P384 (KEM `0x0051`), HKDF-SHA384 (`0x0002`), AES-256-GCM
+//! (`0x0002`): exactly the suite of `draft-ietf-hpke-pq-05` Appendix A.6, a
+//! hybrid post-quantum key agreement as strong as the stronger of ML-KEM-1024
+//! (CNSA 2.0's parameter set) and P-384. It replaced X-Wing (MLKEM768-X25519,
+//! KEM `0x647a`, HKDF-SHA256) on 2026-12-03 (lot PQ-4-KEM-CI), which had
+//! replaced DHKEM(P-256), the suite of CI-2b, on 2026-10-24 (PQ-1). One suite
+//! at a time: a request naming any other suite, X-Wing's included, is refused
+//! `ohttp_suite_refused`, so there is no weaker suite to downgrade to.
 //!
 //! # Replays
 //!
@@ -45,27 +48,32 @@ use zeroize::Zeroize as _;
 
 use crate::error::{self, Refusal};
 
-/// X-Wing, MLKEM768-X25519 (`draft-ietf-hpke-pq-05`, `0x647a`).
-pub const KEM_ID: u16 = 0x647a;
-/// HKDF-SHA256.
-pub const KDF_ID: u16 = 0x0001;
+/// MLKEM1024-P384 (`draft-ietf-hpke-pq-05`, `0x0051`).
+pub const KEM_ID: u16 = 0x0051;
+/// HKDF-SHA384.
+pub const KDF_ID: u16 = 0x0002;
 /// AES-256-GCM.
 pub const AEAD_ID: u16 = 0x0002;
 /// `key_id`, then the three identifiers (RFC 9458 section 4.3).
 pub const HEADER_LEN: usize = 7;
-/// `enc` of X-Wing: ML-KEM-768's ciphertext (1088) and X25519's (32).
-pub const ENC_LEN: usize = 1120;
-/// X-Wing's public key: ML-KEM-768's encapsulation key (1184) and X25519's (32).
-pub const PK_LEN: usize = 1216;
+/// `enc` of MLKEM1024-P384: ML-KEM-1024's ciphertext (1568) and an
+/// uncompressed P-384 point (97).
+pub const ENC_LEN: usize = 1665;
+/// The public key of MLKEM1024-P384: ML-KEM-1024's encapsulation key (1568)
+/// and an uncompressed P-384 point (97).
+pub const PK_LEN: usize = 1665;
 /// AES-256-GCM's tag.
 pub const TAG_LEN: usize = 16;
-/// The key configuration of the one suite: 1 + 2 + 1216 + 2 + 4.
-pub const KEY_CONFIG_LEN: usize = 1225;
+/// The key configuration of the one suite: 1 + 2 + 1665 + 2 + 4.
+pub const KEY_CONFIG_LEN: usize = 1674;
 /// Requests remembered per key before the gateway rotates.
 pub const MAX_SEEN: usize = 1 << 20;
 
 /// The KEM of the one suite.
-pub type SuiteKem = hpke::kem::XWing;
+pub type SuiteKem = hpke::kem::MlKem1024P384;
+/// The KDF of the one suite: the request's key schedule and the response's
+/// key derivation (RFC 9458 section 4.4 uses the suite's KDF).
+pub type SuiteKdf = hpke::kdf::HkdfSha384;
 /// The AEAD of the one suite.
 pub type SuiteAead = hpke::aead::AesGcm256;
 /// AES-256-GCM's key length, the response secret's length.
@@ -156,8 +164,8 @@ impl KeyRing {
     ///
     /// # Errors
     ///
-    /// When no key can be made, or its public key is not X-Wing's 1216
-    /// bytes.
+    /// When no key can be made, or its public key is not MLKEM1024-P384's
+    /// 1665 bytes.
     pub fn new(now: u64, lifetime: u64, grace: u64, max_seen: usize, maker: KeyMaker, first_id: u8) -> Result<Self, KeyError> {
         let current = make_key(maker, first_id, now, lifetime, grace)?;
         Ok(Self {
@@ -324,7 +332,7 @@ impl KeyRing {
 
 /// The RFC 9458 section 3 key configuration of one key of the one suite:
 /// `key_id ‖ kem_id ‖ public key ‖ u16 length of the suites ‖ kdf_id ‖
-/// aead_id`, 1225 bytes.
+/// aead_id`, 1674 bytes.
 #[must_use]
 pub fn key_config(key_id: u8, public_key: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(KEY_CONFIG_LEN);
@@ -344,7 +352,7 @@ pub fn key_config(key_id: u8, public_key: &[u8]) -> Vec<u8> {
 /// `ohttp_decrypt_failed`, whatever the reason: a client learns nothing
 /// more of why.
 pub fn open(found: &Found, request: &[u8]) -> Result<crate::frame::Opened, Refusal> {
-    crate::frame::open::<SuiteKem, SuiteAead>(&found.sk, request, ENC_LEN, NK).map_err(|_| error::OHTTP_DECRYPT_FAILED)
+    crate::frame::open::<SuiteKem, SuiteKdf, SuiteAead>(&found.sk, request, ENC_LEN, NK).map_err(|_| error::OHTTP_DECRYPT_FAILED)
 }
 
 fn make_key(maker: KeyMaker, key_id: u8, now: u64, lifetime: u64, grace: u64) -> Result<Key, KeyError> {
@@ -353,7 +361,7 @@ fn make_key(maker: KeyMaker, key_id: u8, now: u64, lifetime: u64, grace: u64) ->
     ikm.zeroize();
     let public = pk.to_bytes();
     if public.len() != PK_LEN {
-        return Err(KeyError("the public key is not X-Wing's 1216 bytes".to_owned()));
+        return Err(KeyError("the public key is not MLKEM1024-P384's 1665 bytes".to_owned()));
     }
     let encoded = key_config(key_id, &public);
     let not_after = now.saturating_add(lifetime);
