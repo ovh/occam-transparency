@@ -411,7 +411,7 @@ pub fn tcb_baseline_document() -> serde_json::Value {
         "intel_tdx": b.intel_tdx,
         "right_firmware": b.right_firmware(),
         "right_tdx": b.right_tdx(),
-        "decides": "nothing: a result's tcb_posture is a warning; snp_tcb_floor is what refuses",
+        "decides": "nothing by itself: a result's tcb_posture is a warning unless the deciding policy requires it (tcb_posture_required current or advisories refuses it with fail_code tcb_posture_behind; report judges and records it, never refusing); snp_tcb_floor refuses a report below it",
         "note": "oCCAM's curated baseline, not AMD's or Intel's word: AMD publishes no TCB status, and Intel's tcbStatus in its standard TCB info lags the evaluation it publishes early (update=early), from which the Intel entries are read. A generation or FMSPC an entry gives no value for is judged unknown, never current"
     })
 }
@@ -422,7 +422,7 @@ pub fn tcb_posture_description() -> serde_json::Value {
     serde_json::json!({
         "claim": "cpu_claims.tcb_posture",
         "presence": "optional: absent (never null) from a result whose verifier computed none, every result issued before the field among them",
-        "decides": "nothing: a warning; no result is refused for it, and tcb_status keeps its meaning (NotPublished on SEV_SNP)",
+        "decides": "nothing by itself: a warning, unless the deciding policy requires it (tcb_posture_required current or advisories refuses with fail_code tcb_posture_behind; report judges it, records the outcome on the attestation record and never refuses); tcb_status keeps its meaning (NotPublished on SEV_SNP)",
         "baseline": "{revision, digest}: the bulletin baseline it was judged against, the SHA-256 of its bytes; the discovery document's tcb_baseline publishes the one in service; null when none loaded",
         "generation": "SEV_SNP only: Milan, Genoa or Turin, from the report's CPUID; absent when unknown",
         "level": "lowest_of_committed_launch_signing (SEV_SNP: the component-wise minimum of snp_tcb.committed, launch and signing; lowest_of_committed_launch without signing) or pck_and_tee_tcb_svn (TDX: intel_tcb's PCK SGX components and PCESVN and the TD report's TEE_TCB_SVN); intel_tcb_level only in a TDX record of an earlier service (Intel's matched level and verdict)",

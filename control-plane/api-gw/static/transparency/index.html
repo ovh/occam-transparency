@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-Qa6m9tGghKPBeBlV4y04ZcQ6L6uHNjeNombCFz88Euk=' 'sha256-BBpIh3w/rRZOElssky4HQ+5DzNcI26ZnqhHhPxb/AYU='; style-src 'sha256-hl95LW+4fcGXBP8Tiwhqs40YJ3tkIdZ8ReNd0DZxPP8=' 'sha256-NlqvCMWRKIzgmJBXvBOoAbqcuim0zSGnCSS9GWvPF3o='; img-src data:; font-src data:; connect-src 'self' https://occam-storage-eu-west-gra.s3.gra.io.cloud.ovh.net; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-Eg3dus++5rXB+ZC7o7zROCxUDPNLCTxQB2parvS+954=' 'sha256-p4wJLPIcwPTFrd+UlxNryhU2YV/tVqz7sxtpBNjnl00='; style-src 'sha256-hl95LW+4fcGXBP8Tiwhqs40YJ3tkIdZ8ReNd0DZxPP8=' 'sha256-NlqvCMWRKIzgmJBXvBOoAbqcuim0zSGnCSS9GWvPF3o='; img-src data:; font-src data:; connect-src 'self' https://occam-storage-eu-west-gra.s3.gra.io.cloud.ovh.net; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <title>oCCAM · transparency</title>
 <style>
@@ -385,7 +385,7 @@ table.bl tbody th { font-weight: 600; }
   <p class="muted"><span class="en">oCCAM's verdicts are signed by its decision plane. Before trusting a verdict, a Relying Party answers three questions about that decision plane, each on its own evidence:</span><span class="fr">Les verdicts d'oCCAM sont signés par son plan de décision. Avant de croire un verdict, un Relying Party répond à trois questions sur ce plan de décision, chacune sur sa propre preuve :</span></p>
   <ol class="orient">
     <li><b><span class="en">Which bytes run?</span><span class="fr">Quels octets tournent ?</span></b><span class="en">The launch bundle: firmware, kernel, initramfs and command line, published in an immutable bucket. Recomputing its SEV-SNP measurement with an independent tool must give your reference value, and the guests' AMD-signed reports carry that value. </span><span class="fr">Le lot de lancement : micrologiciel, noyau, initramfs et ligne de commande, publiés dans un seau immuable. Recalculer sa mesure SEV-SNP avec un outil indépendant doit redonner votre valeur de référence, et les rapports des invités signés par AMD portent cette valeur. </span><a href="#live"><span class="en">Section 2</span><span class="fr">Section 2</span></a></li>
-    <li><b><span class="en">Where do they come from?</span><span class="fr">D'où viennent-ils ?</span></b><span class="en">The reproducible build: oCCAM's three binaries, rebuilt from the commit the bundle names, give the published archive back. The archive's other members (Ubuntu packages, the kernel's modules) are recorded, not rebuilt. </span><span class="fr">La construction reproductible : les trois binaires d'oCCAM, reconstruits depuis le commit que nomme le lot, redonnent l'archive publiée. Les autres membres de l'archive (paquets Ubuntu, modules du noyau) sont enregistrés, pas reconstruits. </span><a href="#build"><span class="en">Section 4</span><span class="fr">Section 4</span></a></li>
+    <li><b><span class="en">Where do they come from?</span><span class="fr">D'où viennent-ils ?</span></b><span class="en">The reproducible build: oCCAM's three binaries, rebuilt from the commit the bundle names, give the published archive back. The archive's other members (the host's libraries, busybox, the kernel modules, the measured configuration) are recorded, not rebuilt. </span><span class="fr">La construction reproductible : les trois binaires d'oCCAM, reconstruits depuis le commit que nomme le lot, redonnent l'archive publiée. Les autres membres de l'archive (les bibliothèques de l'hôte, busybox, les modules du noyau, la configuration mesurée) sont enregistrés, pas reconstruits. </span><a href="#build"><span class="en">Section 4</span><span class="fr">Section 4</span></a></li>
     <li><b><span class="en">Was this release announced?</span><span class="fr">Cette version a-t-elle été annoncée ?</span></b><span class="en">The release log: every decision-plane release is a statement signed offline and appended to a Merkle log (RFC 9162). A releaser can refuse a measurement the log does not hold. </span><span class="fr">Le journal des publications : chaque version du plan de décision est une déclaration signée hors ligne et ajoutée à un journal de Merkle (RFC 9162). Un releaser peut refuser une mesure que le journal ne contient pas. </span><a href="#log"><span class="en">Section 3</span><span class="fr">Section 3</span></a></li>
   </ol>
   <p class="muted"><span class="en">What each answer proves, and what it does not: </span><span class="fr">Ce que prouve chaque réponse, et ce qu'elle ne prouve pas : </span><a href="#proves"><span class="en">section 6</span><span class="fr">section 6</span></a><span class="en">. The commands that do it all on your own machine: </span><span class="fr">. Les commandes qui refont tout sur votre propre machine : </span><a href="#diy"><span class="en">section 5</span><span class="fr">section 5</span></a>.</p>
@@ -479,12 +479,14 @@ table.bl tbody th { font-weight: 600; }
   <h3><span class="en">The discovery document</span><span class="fr">Le document de découverte</span></h3>
   <div id="tp-discovery"><p class="muted"><span class="en">Reading...</span><span class="fr">Lecture...</span></p></div>
   <h3 id="bulletins"><span class="en">Security bulletins and the firmware to run</span><span class="fr">Bulletins de sécurité et micrologiciel à faire tourner</span></h3>
-  <p class="muted"><span class="en">Read by your browser from the discovery document's </span><span class="fr">Lu par votre navigateur dans le </span><code>tcb_baseline</code><span class="en">: the vendors' security bulletins oCCAM's baseline holds, and per AMD generation the firmware that meets them. oCCAM's reading of the bulletins, not AMD's or Intel's word. It refuses nothing: a result below it is marked behind, and the floor X is what refuses.</span><span class="fr"> du document de découverte : les bulletins de sécurité des fabricants que tient le référentiel d'oCCAM, et par génération AMD le micrologiciel qui les satisfait. La lecture des bulletins par oCCAM, pas la parole d'AMD ou d'Intel. Il ne refuse rien : un résultat en dessous est marqué en retard, et c'est le plancher X qui refuse.</span></p>
+  <p class="muted"><span class="en">Read by your browser from the discovery document's </span><span class="fr">Lu par votre navigateur dans le </span><code>tcb_baseline</code><span class="en">: the vendors' security bulletins oCCAM's baseline holds, per AMD generation the firmware that meets them, and per Intel TDX platform (FMSPC) the TCB level that meets them. oCCAM's reading of the bulletins, not AMD's or Intel's word. The baseline alone refuses nothing: a result below it is marked behind. The region's SEV-SNP floor (<code>snp_tcb_floor</code>) refuses a report below it, and a policy that requires the posture refuses too.</span><span class="fr"> du document de découverte : les bulletins de sécurité des fabricants que tient le référentiel d'oCCAM, par génération AMD le micrologiciel qui les satisfait, et par plateforme Intel TDX (FMSPC) le niveau de TCB qui les satisfait. La lecture des bulletins par oCCAM, pas la parole d'AMD ou d'Intel. Le référentiel seul ne refuse rien : un résultat en dessous est marqué en retard. Le plancher SEV-SNP de la région (<code>snp_tcb_floor</code>) refuse un rapport en dessous de lui, et une policy qui exige la posture refuse aussi.</span></p>
+  <p class="muted" id="bl-policy"><span class="en">What a signed policy makes of the posture, by its field <code>tcb_posture_required</code>: <code>none</code> (the default) decides nothing; <code>current</code> refuses a result whose posture is behind or unknown, or that carries none; <code>advisories</code> names advisory ids and refuses unless each of them is met. Both refuse with the fail_code <code>tcb_posture_behind</code>. <code>report</code> judges exactly as <code>current</code> or <code>advisories</code> do and never refuses: the outcome is recorded on the attestation record as <code>posture_compliance</code>, and logged when not met. A decision-plane guest's own posture refuses nothing.</span><span class="fr">Ce qu'une policy signée fait de la posture, par son champ <code>tcb_posture_required</code> : <code>none</code> (par défaut) ne décide rien ; <code>current</code> refuse un résultat dont la posture est en retard ou inconnue, ou qui n'en porte aucune ; <code>advisories</code> nomme des identifiants d'avis et refuse sauf si chacun est satisfait. Les deux refusent avec le fail_code <code>tcb_posture_behind</code>. <code>report</code> juge exactement comme <code>current</code> ou <code>advisories</code> et ne refuse jamais : le résultat du jugement est inscrit sur l'enregistrement de l'attestation comme <code>posture_compliance</code>, et journalisé quand il n'est pas satisfait. La posture propre d'un invité du plan de décision ne refuse rien.</span></p>
+  <p class="muted" id="bl-sb3059"><span class="en">AMD-SB-3059: the operator accepted its risk on 2026-11-30, until the hosts receive the BIOS carrying the fix (TurinPI_1.0.0.C, announced by AMD for December 2026). The decision plane's posture shown here is read live, and will say current once that BIOS is installed.</span><span class="fr">AMD-SB-3059 : l'opérateur en a accepté le risque le 2026-11-30, jusqu'à ce que les hôtes reçoivent le BIOS qui porte le correctif (TurinPI_1.0.0.C, annoncé par AMD pour décembre 2026). La posture du plan de décision affichée ici est lue en direct, et dira à jour une fois ce BIOS installé.</span></p>
   <div class="state" id="bl-state" data-state="pending" aria-live="polite"><span class="en">Reading the discovery document...</span><span class="fr">Lecture du document de découverte...</span></div>
   <div id="tp-bulletins"></div>
 
   <h2 id="log"><span class="en">3. The release log</span><span class="fr">3. Le journal des publications</span></h2>
-  <p class="muted"><span class="en">Read from the bucket and verified in your browser as the SDK's <code>occam.release_log</code> does: each statement's and each head's ECDSA P-256 signature, each payload its canonical JSON, each head's root recomputed (RFC 9162). The key is read from the same bucket: what makes it the release key is its id, which you obtain outside this service and type below.</span><span class="fr">Lu dans le seau et vérifié dans votre navigateur comme le fait <code>occam.release_log</code> du SDK : la signature ECDSA P-256 de chaque déclaration et de chaque tête, chaque contenu en JSON canonique, la racine de chaque tête recalculée (RFC 9162). La clé est lue dans le même seau : ce qui en fait la clé de publication, c'est son identifiant, que vous obtenez hors de ce service et saisissez ci-dessous.</span></p>
+  <p class="muted"><span class="en">Read from the bucket and verified in your browser as the SDK's <code>occam.release_log</code> does: each statement's and each head's ECDSA P-256 signature, each payload its canonical JSON, each head's root recomputed (RFC 9162). The key is read from the same bucket: what makes it the release key is its id, which you obtain outside this service and type below. Right after a deploy, the measurement in service may be missing from the log for a while: the operator publishes the log after signing the release statement, and until then a releaser that requires the log refuses it, which is the intended behaviour.</span><span class="fr">Lu dans le seau et vérifié dans votre navigateur comme le fait <code>occam.release_log</code> du SDK : la signature ECDSA P-256 de chaque déclaration et de chaque tête, chaque contenu en JSON canonique, la racine de chaque tête recalculée (RFC 9162). La clé est lue dans le même seau : ce qui en fait la clé de publication, c'est son identifiant, que vous obtenez hors de ce service et saisissez ci-dessous. Juste après un déploiement, la mesure en service peut manquer au journal un moment : l'opérateur publie le journal après avoir signé la déclaration de publication, et d'ici là un releaser qui exige le journal la refuse, ce qui est le comportement voulu.</span></p>
   <div class="ref">
     <label for="rk"><span class="en">Your release key id</span><span class="fr">Votre identifiant de clé de publication</span></label>
     <input id="rk" type="text" value="" autocomplete="off" spellcheck="false" placeholder="RFC 7638">
@@ -526,10 +528,22 @@ for line in dp_bundle.verify(d, M):
   <pre class="cmd"><button class="copy" type="button">copy</button><span id="cmd-rl-fetch"># occam-sdk is not on PyPI yet: install it from its public repository, github.com/ovh/occam-sdk
 git clone --branch occam-sdk-v1.1.0 https://github.com/ovh/occam-sdk
 python -m pip install ./occam-sdk</span></pre>
-  <p><span class="en">Your releasers then accept a measurement only from a logged statement at least DAYS old (<code>--min-statement-age</code>, state in <code>--release-log-state</code>):</span><span class="fr">Vos releasers n'acceptent alors une mesure que d'une déclaration journalisée âgée d'au moins DAYS jours (<code>--min-statement-age</code>, état dans <code>--release-log-state</code>) :</span></p>
-  <pre class="cmd"><button class="copy" type="button">copy</button><span id="cmd-rl-releaser">occam-share-releaser</span></pre>
+  <p><span class="en">Your releasers then accept a measurement only from a logged statement at least 7 days old (<code>--min-statement-age</code>, state in <code>--release-log-state</code>):</span><span class="fr">Vos releasers n'acceptent alors une mesure que d'une déclaration journalisée âgée d'au moins 7 jours (<code>--min-statement-age</code>, état dans <code>--release-log-state</code>) :</span></p>
+  <pre class="cmd"><button class="copy" type="button">copy</button><span id="cmd-rl-releaser">occam-share-releaser ... --release-key release-key.pub.pem --release-log &lt;release_log&gt; \
+    --min-statement-age 7 --release-log-state /var/lib/occam/release-log-state.json
+occam-image releaser OUT --release-key release-key.pub.pem --release-log &lt;release_log&gt; \
+    --min-statement-age 7 --release-log-state /var/lib/occam/release-log-state.json</span></pre>
   <p><span class="en">A Relying Party takes the measurements to trust from the log (<code>occam.release_log.trusted_measurements</code>):</span><span class="fr">Un Relying Party prend les mesures à croire dans le journal (<code>occam.release_log.trusted_measurements</code>) :</span></p>
-  <pre class="cmd"><button class="copy" type="button">copy</button><span id="cmd-rl-py">from occam import release_log</span></pre>
+  <pre class="cmd"><button class="copy" type="button">copy</button><span id="cmd-rl-py">from occam import release_log, release_statement
+from occam.signer_evidence import fetch_signer_evidence, verify_signer_evidence
+
+ISSUER = "https://&lt;domain&gt;/api"
+kid = "&lt;the kid the result you verify names&gt;"
+keys = [release_statement.load_public_key(open("release-key.pub.pem", "rb").read())]
+# 7 days, as the releasers above; a statement's age counts from this reader's first sight, kept in state
+trusted = release_log.trusted_measurements("&lt;release_log&gt;", keys, min_age_days=7, state="release-log-state.json")
+evidence = fetch_signer_evidence(ISSUER, kid)
+key = verify_signer_evidence(evidence, trusted_measurements=trusted, expected_kid=kid)</span></pre>
   </div>
   <div class="cmd-item">
   <h3><span class="en">The reproducible build</span><span class="fr">La construction reproductible</span></h3>
@@ -563,13 +577,13 @@ result = verify(token, jwks, VerifyOptions(issuer=ISSUER, audience=AUDIENCE, exp
   <h2 id="proves"><span class="en">6. What this proves, and what it does not</span><span class="fr">6. Ce que cela prouve, et ce que cela ne prouve pas</span></h2>
   <p><span class="en">The customer chooses each image's key mode when building it (<code>occam-image build --key-mode</code>). The first rows hold whatever the mode; the others depend on it.</span><span class="fr">Le client choisit le mode de clés de chaque image quand il la construit (<code>occam-image build --key-mode</code>). Les premières lignes valent quel que soit le mode ; les suivantes en dépendent.</span></p>
   <div class="proofs-wrap"><table class="proofs">
-    <thead><tr><th scope="col"><span class="en">What</span><span class="fr">Quoi</span></th><th scope="col"><span class="en">Whole</span><span class="fr">Entier</span><small>whole</small></th><th scope="col"><span class="en">Split 2-of-2</span><span class="fr">Partagé 2-of-2</span><small>split</small></th><th scope="col"><span class="en">Customer</span><span class="fr">Client</span><small>customer</small></th><th scope="col"><span class="en">Why</span><span class="fr">Pourquoi</span></th></tr></thead>
+    <thead><tr><th scope="col"><span class="en">What</span><span class="fr">Quoi</span></th><th scope="col"><span class="en">Whole</span><span class="fr">Entier</span><small>whole</small></th><th scope="col"><span class="en">Split 2-of-2</span><span class="fr">Partagé 2 sur 2</span><small>split</small></th><th scope="col"><span class="en">Customer</span><span class="fr">Client</span><small>customer</small></th><th scope="col"><span class="en">Why</span><span class="fr">Pourquoi</span></th></tr></thead>
     <tbody>
       <tr><th scope="row"><span class="en">A verdict (the result a Relying Party checks)</span><span class="fr">Un verdict (le résultat qu'un Relying Party vérifie)</span></th><td class="pv-y" colspan="3"><span class="en">Yes</span><span class="fr">Oui</span><small><span class="en">for a Relying Party that checks the signer evidence against its own measurement</span><span class="fr">pour un Relying Party qui vérifie la preuve du signataire contre sa propre mesure</span></small></td><td class="pv-why"><span class="en">the key is born in a measured SEV-SNP guest and bound to its AMD-signed report</span><span class="fr">la clé naît dans un invité SEV-SNP mesuré et est liée à son rapport signé par AMD</span></td></tr>
       <tr><th scope="row"><span class="en">Which bytes the pinned measurement stands for</span><span class="fr">Quels octets la mesure épinglée désigne</span></th><td class="pv-y" colspan="3"><span class="en">Yes</span><span class="fr">Oui</span></td><td class="pv-why"><span class="en">the launch bundle recomputes it with a tool that is not oCCAM's; a byte changed gives another measurement</span><span class="fr">le lot de lancement la recalcule avec un outil qui n'est pas celui d'oCCAM ; un octet changé donne une autre mesure</span></td></tr>
       <tr><th scope="row"><span class="en">That those bytes come from oCCAM's sources</span><span class="fr">Que ces octets viennent des sources d'oCCAM</span></th><td class="pv-y" colspan="3"><span class="en">Yes</span><span class="fr">Oui</span><small><span class="en">for oCCAM's three binaries</span><span class="fr">pour les trois binaires d'oCCAM</span></small></td><td class="pv-why"><span class="en">the archive in service is rebuilt from the commit its manifest names (section 4); the archive's other members are read from it (<code>cpio -t &lt; initrd.img</code>), not rebuilt from sources</span><span class="fr">l'archive en service est reconstruite depuis le commit que nomme son manifeste (section 4) ; ses autres membres se lisent dans l'archive (<code>cpio -t &lt; initrd.img</code>), sans être reconstruits depuis les sources</span></td></tr>
       <tr><th scope="row"><span class="en">That the operator runs this decision plane</span><span class="fr">Que l'opérateur fait tourner ce plan de décision</span></th><td class="pv-y" colspan="3"><span class="en">Yes</span><span class="fr">Oui</span><small><span class="en">through the signer evidence, not through the bundle</span><span class="fr">par la preuve du signataire, pas par le lot</span></small></td><td class="pv-why"><span class="en">a guest's report, verified to AMD's root, carries the measurement it was launched with</span><span class="fr">le rapport d'un invité, vérifié jusqu'à la racine d'AMD, porte la mesure avec laquelle il a été lancé</span></td></tr>
-      <tr><th scope="row"><span class="en">That no other decision plane was released in secret</span><span class="fr">Qu'aucun autre plan de décision n'a été publié en secret</span></th><td class="pv-p" colspan="3"><span class="en">Partly</span><span class="fr">En partie</span><small><span class="en">through the release log</span><span class="fr">par le journal des versions</span></small></td><td class="pv-why"><span class="en">a releaser that requires the log accepts only a logged statement, and refuses a log that goes back on a head it accepted; the log is the operator's bucket under Object Lock, the release key one the operator holds offline, and no witness compares heads for you</span><span class="fr">un releaser qui exige le journal n'accepte qu'une déclaration journalisée et refuse un journal qui revient sur une tête déjà acceptée ; le journal est le bucket de l'opérateur sous Object Lock, la clé de publication une clé que l'opérateur garde hors ligne, et aucun témoin ne compare les têtes pour vous</span></td></tr>
+      <tr><th scope="row"><span class="en">That no other decision plane was released in secret</span><span class="fr">Qu'aucun autre plan de décision n'a été publié en secret</span></th><td class="pv-p" colspan="3"><span class="en">Partly</span><span class="fr">En partie</span><small><span class="en">through the release log</span><span class="fr">par le journal des publications</span></small></td><td class="pv-why"><span class="en">a releaser that requires the log accepts only a logged statement, and refuses a log that goes back on a head it accepted; the log is the operator's bucket under Object Lock, the release key one the operator holds offline, and no witness compares heads for you</span><span class="fr">un releaser qui exige le journal n'accepte qu'une déclaration journalisée et refuse un journal qui revient sur une tête déjà acceptée ; le journal est le seau de l'opérateur sous Object Lock, la clé de publication une clé que l'opérateur garde hors ligne, et aucun témoin ne compare les têtes pour vous</span></td></tr>
       <tr><th scope="row"><span class="en">The VM's memory is encrypted by the processor (AMD SEV-SNP, Intel TDX)</span><span class="fr">La mémoire de la VM est chiffrée par le processeur (AMD SEV-SNP, Intel TDX)</span></th><td class="pv-y"><span class="en">Yes</span><span class="fr">Oui</span></td><td class="pv-y"><span class="en">Yes</span><span class="fr">Oui</span></td><td class="pv-y"><span class="en">Yes</span><span class="fr">Oui</span></td><td class="pv-why"><span class="en">neither the host nor OVHcloud reads it</span><span class="fr">ni l'hôte ni OVHcloud ne la lisent</span></td></tr>
       <tr><th scope="row"><span class="en">Only the registered image gets its keys</span><span class="fr">Seule l'image enregistrée obtient ses clés</span></th><td class="pv-y"><span class="en">Yes</span><span class="fr">Oui</span></td><td class="pv-y"><span class="en">Yes</span><span class="fr">Oui</span></td><td class="pv-y"><span class="en">Yes</span><span class="fr">Oui</span></td><td class="pv-why"><span class="en">everything that boots is measured, and the keys go only to the registered measurement</span><span class="fr">tout ce qui démarre est mesuré, et les clés ne vont qu'à la mesure enregistrée</span></td></tr>
       <tr><th scope="row"><span class="en">The keys are handed over only after verification</span><span class="fr">Les clés ne sont remises qu'après vérification</span></th><td class="pv-y"><span class="en">Yes</span><span class="fr">Oui</span></td><td class="pv-y"><span class="en">Yes</span><span class="fr">Oui</span></td><td class="pv-y"><span class="en">Yes</span><span class="fr">Oui</span></td><td class="pv-why"><span class="en">wrapped to the key the VM's quote committed to, inside its encrypted memory</span><span class="fr">chiffrées vers la clé à laquelle la quote de la VM s'est engagée, dans sa mémoire chiffrée</span></td></tr>
@@ -790,7 +804,7 @@ result = verify(token, jwks, VerifyOptions(issuer=ISSUER, audience=AUDIENCE, exp
     var m = isObject(json) ? json.result_signer : null;
     return m === "tee" || m === "okms" ? m : null;
   }
-  // The decision plane's own firmware posture beside the floor X (TCB-POSTURE P3b): the discovery
+  // The decision plane's own firmware posture beside the region's SEV-SNP floor (TCB-POSTURE P3b): the discovery
   // document's snp_tcb_floor (what refuses) and decision_plane_tcb_posture (each live guest's SEV-SNP
   // report judged against tcb_baseline, warn only). The service's reading: a visitor recomputes it from
   // the guest's signer evidence and the published baseline. guests null: none published (okms, or an
@@ -825,7 +839,7 @@ result = verify(token, jwks, VerifyOptions(issuer=ISSUER, audience=AUDIENCE, exp
   var BL_GENERATIONS = ["Milan", "Genoa", "Turin"];
   var BL_COMPONENTS = ["fmc", "bl", "tee", "snp", "ucode"];
   var BL_SCHEMA = "occam-tcb-baseline/v1";
-  var BL_MAX = { entries: 64, cves: 32, names: 16, ids: 64, summary: 400, source: 300, rows: 8 };
+  var BL_MAX = { entries: 64, cves: 32, names: 16, ids: 64, summary: 400, source: 300, rows: 8, tdxRows: 32 };
   // A vendor's own page: https, a host that is amd.com or intel.com or one of their subdomains (lower case,
   // no port, no user), a path of URL characters, nothing after it (no query, no fragment).
   var VENDOR_URL = /^https:\/\/(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*(?:amd|intel)\.com(?:\/[A-Za-z0-9._~%!$&()*+,;=:@\/-]*)?$/;
@@ -922,6 +936,94 @@ result = verify(token, jwks, VerifyOptions(issuer=ISSUER, audience=AUDIENCE, exp
       firmware: blNames(r.firmware), sevFirmware: blNames(r.sev_firmware),
       bulletins: blIds(r.bulletins, BULLETIN_ID, BL_MAX.ids), withoutValue: blIds(r.bulletins_without_value, BULLETIN_ID, BL_MAX.ids) };
   }
+  // ── Intel TDX (TDX-POSTURE, baseline revision 3): the same strictness as the AMD part ──
+  // An FMSPC as Intel's TCB info writes it (12 lowercase hex), a TDX module identity (TDX_01, TDX_03).
+  var FMSPC = /^[0-9a-f]{12}$/, TDX_MODULE = /^TDX_[0-9A-F]{2}$/;
+  function blUint(v, max) { return typeof v === "number" && Math.floor(v) === v && v >= 0 && v <= max; }
+  // Sixteen SVNs of 0 to 255, or null.
+  function tdxSvns(v) {
+    if (!Array.isArray(v) || v.length !== 16) return null;
+    for (var i = 0; i < 16; i++) if (!blUint(v[i], 255)) return null;
+    return v.slice();
+  }
+  // An Intel TDX level (TdxComponents): {kind: "value", modules: [[id, svn], ...] in id order, pcesvn, sgx, tdx}
+  // (each part null when absent), {kind: "none"} for null, else na: not an object, a key the format does not
+  // have (the service writes none), a part out of range, or no part at all.
+  function tdxComponents(v) {
+    if (v === null) return { kind: "none" };
+    if (!isObject(v)) return { kind: "na" };
+    var out = { kind: "value", modules: null, pcesvn: null, sgx: null, tdx: null }, keys = Object.keys(v);
+    for (var i = 0; i < keys.length; i++) {
+      var k = keys[i], x = v[k];
+      if (k === "sgx" || k === "tdx") { out[k] = tdxSvns(x); if (!out[k]) return { kind: "na" }; }
+      else if (k === "pcesvn") { if (!blUint(x, 65535)) return { kind: "na" }; out.pcesvn = x; }
+      else if (k === "tdx_module") {
+        if (!isObject(x)) return { kind: "na" };
+        var ids = Object.keys(x).sort();
+        if (!ids.length || ids.length > BL_MAX.names) return { kind: "na" };
+        out.modules = [];
+        for (var j = 0; j < ids.length; j++) {
+          if (!TDX_MODULE.test(ids[j]) || !blUint(x[ids[j]], 255)) return { kind: "na" };
+          out.modules.push([ids[j], x[ids[j]]]);
+        }
+      } else return { kind: "na" };
+    }
+    return keys.length ? out : { kind: "na" };
+  }
+  // The level as one line of text: each module's SVN, the PCE SVN, then the sgx and tdx SVNs in order with
+  // their trailing zeros left out (a zero requires nothing).
+  function tdxComponentsText(c) {
+    var parts = [];
+    (c.modules || []).forEach(function (m) { parts.push(m[0] + " >= " + m[1]); });
+    if (c.pcesvn !== null) parts.push("pcesvn >= " + c.pcesvn);
+    ["sgx", "tdx"].forEach(function (k) {
+      if (!c[k]) return;
+      var s = c[k].slice();
+      while (s.length > 1 && s[s.length - 1] === 0) s.pop();
+      parts.push(k + " >= [" + s.join(",") + "]");
+    });
+    return parts.join(", ");
+  }
+  // One Intel TDX advisory, or null when it has no readable id. fmspcs: the platforms it names (the keys of
+  // its fixed), null (na) when one cannot be read.
+  function intelEntry(e) {
+    if (!isObject(e) || typeof e.id !== "string" || !INTEL_ID.test(e.id)) return null;
+    var fmspcs = null;
+    if (isObject(e.fixed)) {
+      fmspcs = Object.keys(e.fixed);
+      if (fmspcs.length > BL_MAX.ids || fmspcs.some(function (k) { return !FMSPC.test(k); })) fmspcs = null;
+    }
+    var src = typeof e.source === "string" ? e.source : null;
+    return {
+      id: e.id,
+      cves: blIds(e.cves, CVE_ID, BL_MAX.cves),
+      published: e.published === null ? { kind: "none" } : blDate(e.published) ? { kind: "value", value: e.published } : { kind: "na" },
+      summary: blText(e.summary, BL_MAX.summary),
+      source: { href: vendorLink(src), text: blText(src, BL_MAX.source) },
+      fmspcs: fmspcs
+    };
+  }
+  // YYYY-MM-DD dates, each once, at most max; null (na) otherwise.
+  function blDates(v, max) {
+    if (!Array.isArray(v) || v.length > max) return null;
+    var out = [];
+    for (var i = 0; i < v.length; i++) {
+      if (!blDate(v[i])) return null;
+      if (out.indexOf(v[i]) < 0) out.push(v[i]);
+    }
+    return out;
+  }
+  // One row of right_tdx, or null when its FMSPC cannot be read.
+  function tdxRow(r) {
+    if (!isObject(r) || typeof r.fmspc !== "string" || !FMSPC.test(r.fmspc)) return null;
+    return { fmspc: r.fmspc,
+      tcbEvaluation: blUint(r.tcb_evaluation, 4294967295) ? r.tcb_evaluation : null,
+      modules: blIds(r.tdx_modules, TDX_MODULE, BL_MAX.names),
+      min: tdxComponents(blHas(r, "min") ? r.min : undefined),
+      tcbDates: blDates(r.tcb_dates, BL_MAX.ids),
+      advisories: blIds(r.advisories, INTEL_ID, BL_MAX.ids),
+      withoutValue: blIds(r.advisories_without_value, INTEL_ID, BL_MAX.ids) };
+  }
   function unavailable(state, fr, en) { return { state: state, fr: fr, en: en }; }
   // The discovery document's tcb_baseline, read: state "ok" with what can be shown, else "unread" (the
   // document not read), "absent" (no key: an older service), "unloaded" (null: the service's own baseline
@@ -964,24 +1066,46 @@ result = verify(token, jwks, VerifyOptions(issuer=ISSUER, audience=AUDIENCE, exp
         else rows.push(row);
       });
     }
+    // TDX-POSTURE (revision 3): the Intel TDX advisories and the right level per FMSPC. Read apart from the AMD
+    // part: an absent or malformed intel_tdx or right_tdx is null ("not available"), never the section refused.
+    var tdx = null, tdxDropped = 0;
+    if (Array.isArray(b.intel_tdx) && b.intel_tdx.length <= BL_MAX.entries) {
+      tdx = [];
+      b.intel_tdx.forEach(function (e) {
+        var r = intelEntry(e);
+        if (!r || tdx.some(function (x) { return x.id === r.id; })) tdxDropped++;
+        else tdx.push(r);
+      });
+    }
+    var tdxRows = null, tdxRowsDropped = 0;
+    if (Array.isArray(b.right_tdx) && b.right_tdx.length <= BL_MAX.tdxRows) {
+      tdxRows = [];
+      b.right_tdx.forEach(function (r) {
+        var row = tdxRow(r);
+        if (!row || tdxRows.some(function (x) { return x.fmspc === row.fmspc; })) tdxRowsDropped++;
+        else tdxRows.push(row);
+      });
+    }
     return { state: "ok", revision: b.revision, issued: b.issued, digest: b.digest, entries: entries, dropped: dropped,
       rightFirmware: rows, rowsDropped: rowsDropped,
-      intel: blIds(b.intel_advisories_of_interest, INTEL_ID, BL_MAX.ids) };
+      intel: blIds(b.intel_advisories_of_interest, INTEL_ID, BL_MAX.ids),
+      intelTdx: tdx, intelDropped: tdxDropped, rightTdx: tdxRows, tdxRowsDropped: tdxRowsDropped };
   }
-  // How the baseline relates to the floor X and to the decision plane's own posture, said only from what the
-  // document carries: lines of {tone: "warn" | "info", fr, en}. The floor refuses; the baseline warns. Where
+  // How the baseline relates to the region's SEV-SNP floor (snp_tcb_floor) and to the decision plane's own
+  // posture, said only from what the document carries: lines of {tone: "warn" | "info", fr, en}. The floor
+  // refuses, and so does a policy that requires the posture (tcb_posture_required); the baseline alone warns. Where
   // the decision plane's guests are behind a bulletin, the line names the bulletin, how many guests, and the
   // firmware the baseline names for their generation; whether a BIOS carrying it is available for the hosts
   // is not in the document, and the line says that the document does not say it.
   function bulletinRelation(json, bl) {
     var o = isObject(json) ? json : {}, lines = [];
     var say = function (tone, fr, en) { lines.push({ tone: tone, fr: fr, en: en }); };
-    // the floor X
+    // the region's SEV-SNP floor
     var f = o.snp_tcb_floor, floor = null;
-    if (!blHas(o, "snp_tcb_floor")) say("info", "Le document de découverte ne nomme aucun snp_tcb_floor : le plancher X n'est pas connu ici.",
-      "The discovery document names no snp_tcb_floor: the floor X is not known here.");
-    else if (f === null) say("info", "Aucun plancher SEV-SNP (X) n'est configuré : rien n'est refusé pour son TCB. Ce référentiel ne refuse rien non plus : un résultat en dessous est marqué en retard.",
-      "No SEV-SNP floor (X) is configured: nothing is refused for its TCB. This baseline refuses nothing either: a result below it is marked behind.");
+    if (!blHas(o, "snp_tcb_floor")) say("info", "Le document de découverte ne nomme aucun snp_tcb_floor : le plancher SEV-SNP de la région n'est pas connu ici.",
+      "The discovery document names no snp_tcb_floor: the region's SEV-SNP floor is not known here.");
+    else if (f === null) say("info", "Aucun plancher SEV-SNP de la région (snp_tcb_floor) n'est configuré : rien n'est refusé pour son TCB. Le référentiel seul ne refuse rien non plus : un résultat en dessous est marqué en retard, et refusé seulement par une policy qui exige la posture (tcb_posture_required).",
+      "No SEV-SNP floor of the region (snp_tcb_floor) is configured: nothing is refused for its TCB. The baseline alone refuses nothing either: a result below it is marked behind, and refused only by a policy that requires the posture (tcb_posture_required).");
     else if (!isObject(f) || blText(f.configured, 64) === null) say("warn", "snp_tcb_floor n'est pas lisible.", "snp_tcb_floor cannot be read.");
     else if (f.components === null) say("warn", "Le plancher configuré ne s'analyse pas : selon le document, toute attestation SEV-SNP est alors refusée.",
       "The floor configured does not parse: as the document says, every SEV-SNP attestation is then refused.");
@@ -990,19 +1114,19 @@ result = verify(token, jwks, VerifyOptions(issuer=ISSUER, audience=AUDIENCE, exp
       if (fc.kind !== "value") say("warn", "Les composants du plancher ne sont pas lisibles.", "The floor's components cannot be read.");
       else {
         floor = {}; fc.parts.forEach(function (p) { floor[p[0]] = p[1]; });
-        say("info", "Le plancher X (" + f.configured + ") refuse un rapport en dessous de lui. Ce référentiel ne refuse rien : un résultat sous son minimum est accepté et marqué en retard.",
-          "The floor X (" + f.configured + ") refuses a report below it. This baseline refuses nothing: a result below its minimum is accepted and marked behind.");
+        say("info", "Le plancher SEV-SNP de la région (snp_tcb_floor, " + f.configured + ") refuse un rapport en dessous de lui. Le référentiel seul ne refuse rien : un résultat sous son minimum est marqué en retard, et refusé seulement par une policy qui exige la posture (tcb_posture_required).",
+          "The region's SEV-SNP floor (snp_tcb_floor, " + f.configured + ") refuses a report below it. The baseline alone refuses nothing: a result below its minimum is marked behind, and refused only by a policy that requires the posture (tcb_posture_required).");
       }
     }
     if (floor && bl.state === "ok" && bl.rightFirmware) bl.rightFirmware.forEach(function (r) {
       if (r.min.kind !== "value") return;
       var above = r.min.parts.filter(function (p) { return !blHas(floor, p[0]) || floor[p[0]] < p[1]; });
-      if (!above.length) { say("info", r.generation + " : le plancher X exige déjà ce que demande le référentiel.", r.generation + ": the floor X already requires what the baseline asks."); return; }
-      var asks = function (none) {
-        return above.map(function (p) { return p[0] + " >= " + p[1] + " (X: " + (blHas(floor, p[0]) ? p[0] + " >= " + floor[p[0]] : none) + ")"; }).join(", ");
+      if (!above.length) { say("info", r.generation + " : le plancher exige déjà ce que demande le référentiel.", r.generation + ": the floor already requires what the baseline asks."); return; }
+      var asks = function (label, none) {
+        return above.map(function (p) { return p[0] + " >= " + p[1] + " (" + label + (blHas(floor, p[0]) ? p[0] + " >= " + floor[p[0]] : none) + ")"; }).join(", ");
       };
-      say("info", r.generation + " : le référentiel demande " + asks("non contraint") + " ; une plateforme " + r.generation + " entre les deux est acceptée et marquée en retard.",
-        r.generation + ": the baseline asks " + asks("not constrained") + "; a " + r.generation + " platform between the two is accepted and marked behind.");
+      say("info", r.generation + " : le référentiel demande " + asks("plancher : ", "non contraint") + " ; une plateforme " + r.generation + " entre les deux passe le plancher et est marquée en retard, refusée seulement par une policy qui exige la posture.",
+        r.generation + ": the baseline asks " + asks("floor: ", "not constrained") + "; a " + r.generation + " platform between the two passes the floor and is marked behind, refused only by a policy that requires the posture.");
     });
     // the decision plane's own guests (dpPosture's reading, the same guests in the same order)
     var dp = dpPosture(o);
@@ -1450,9 +1574,11 @@ result = verify(token, jwks, VerifyOptions(issuer=ISSUER, audience=AUDIENCE, exp
     }
     return out;
   }
-  // The commands that do the same outside this page, with the SDK (occam.release_log, the releasers).
-  function releaseLogCommands(url) {
-    var u = url || "<release_log>";
+  // The commands that do the same outside this page, with the SDK (occam.release_log, the releasers), for
+  // the log's address and the issuer the discovery document names (placeholders otherwise). The Relying
+  // Party's snippet waits the releasers' 7 days, which needs the state file trusted_measurements keeps.
+  function releaseLogCommands(url, issuer) {
+    var u = url || "<release_log>", iss = issuer || "https://<domain>/api";
     return {
       fetch: SDK_INSTALL + "\nLOG=" + u + "\ncurl -fsS -o release-key.pub.pem \"${LOG}release-key.pub.pem\"\n"
         + "# the key id: compare it with the one you obtained outside oCCAM\n"
@@ -1463,10 +1589,14 @@ result = verify(token, jwks, VerifyOptions(issuer=ISSUER, audience=AUDIENCE, exp
         + "    --min-statement-age 7 --release-log-state /var/lib/occam/release-log-state.json\n"
         + "occam-image releaser OUT --release-key release-key.pub.pem --release-log " + u + " \\\n"
         + "    --min-statement-age 7 --release-log-state /var/lib/occam/release-log-state.json",
-      py: "from occam import release_log, release_statement\nfrom occam.signer_evidence import verify_signer_evidence\n\n"
+      py: "from occam import release_log, release_statement\nfrom occam.signer_evidence import fetch_signer_evidence, verify_signer_evidence\n\n"
+        + "ISSUER = \"" + iss + "\"\n"
+        + "kid = \"<the kid the result you verify names>\"\n"
         + "keys = [release_statement.load_public_key(open(\"release-key.pub.pem\", \"rb\").read())]\n"
-        + "trusted = release_log.trusted_measurements(\"" + u + "\", keys, min_age_days=0)\n"
-        + "verify_signer_evidence(evidence, trusted_measurements=trusted)"
+        + "# 7 days, as the releasers above; a statement's age counts from this reader's first sight, kept in state\n"
+        + "trusted = release_log.trusted_measurements(\"" + u + "\", keys, min_age_days=7, state=\"release-log-state.json\")\n"
+        + "evidence = fetch_signer_evidence(ISSUER, kid)\n"
+        + "key = verify_signer_evidence(evidence, trusted_measurements=trusted, expected_kid=kid)"
     };
   }
   // ── The page's copy in the region's bucket (2026-11-01) ──
@@ -1545,7 +1675,7 @@ result = verify(token, jwks, VerifyOptions(issuer=ISSUER, audience=AUDIENCE, exp
     releaseLogCommands: releaseLogCommands, judgeNewestBundle: judgeNewestBundle, copyOf: copyOf,
     serviceOf: serviceOf, regionOf: regionOf, judgeCopyBundle: judgeCopyBundle, releaseLogSource: releaseLogSource,
     newerCopy: newerCopy, bulletins: bulletins, bulletinRelation: bulletinRelation, vendorLink: vendorLink,
-    componentsText: componentsText
+    componentsText: componentsText, tdxComponentsText: tdxComponentsText
   };
 })(typeof window !== "undefined" ? window : globalThis);
 </script>
@@ -1744,7 +1874,8 @@ result = verify(token, jwks, VerifyOptions(issuer=ISSUER, audience=AUDIENCE, exp
     box.textContent = "";
     box.appendChild(bi(v.fr, v.en));
     body.textContent = "";
-    var c = T.releaseLogCommands(named.state === "named" ? named.url : null);
+    var iss = discovery.json && typeof discovery.json.issuer === "string" && /^https:\/\//.test(discovery.json.issuer) ? discovery.json.issuer : null;
+    var c = T.releaseLogCommands(named.state === "named" ? named.url : null, iss);
     $("cmd-rl-fetch").textContent = c.fetch; $("cmd-rl-releaser").textContent = c.releaser; $("cmd-rl-py").textContent = c.py;
     if (named.state !== "named") return;
     var dl = el("dl", "kv");
@@ -1915,8 +2046,11 @@ result = verify(token, jwks, VerifyOptions(issuer=ISSUER, audience=AUDIENCE, exp
     var bl = T.bulletins(discovery.status, discovery.json);
     if (bl.state !== "ok") { st.setAttribute("data-state", "unknown"); st.appendChild(bi(bl.fr, bl.en)); return; }
     st.setAttribute("data-state", "await");
-    st.appendChild(bi("Référentiel des bulletins, révision " + bl.revision + " du " + bl.issued + " : " + bl.entries.length + " bulletin(s) AMD.",
-      "Bulletin baseline revision " + bl.revision + " of " + bl.issued + ": " + bl.entries.length + " AMD bulletin(s)."));
+    var tdxN = bl.intelTdx ? bl.intelTdx.length : null;
+    st.appendChild(bi("Référentiel des bulletins, révision " + bl.revision + " du " + bl.issued + " : " + bl.entries.length + " bulletin(s) AMD"
+      + (tdxN !== null ? ", " + tdxN + " avis Intel TDX." : ", avis Intel TDX non disponibles."),
+      "Bulletin baseline revision " + bl.revision + " of " + bl.issued + ": " + bl.entries.length + " AMD bulletin(s)"
+      + (tdxN !== null ? ", " + tdxN + " Intel TDX advisory(ies)." : ", Intel TDX advisories not available.")));
     var dl = el("dl", "kv");
     kv(dl, "révision", "revision", String(bl.revision));
     kv(dl, "émis le", "issued", bl.issued);
@@ -1975,9 +2109,55 @@ result = verify(token, jwks, VerifyOptions(issuer=ISSUER, audience=AUDIENCE, exp
       box.appendChild(rn);
       if (bl.rowsDropped) { var rd = el("p", "muted"); rd.appendChild(bi(bl.rowsDropped + " ligne(s) non affichée(s) : illisible(s) ou répétée(s).", bl.rowsDropped + " row(s) not shown: unreadable or repeated.")); box.appendChild(rd); }
     }
+    renderTdx(box, bl);
     var il = el("dl", "kv");
     kv(il, "avis Intel retenus", "Intel advisories of interest", listOf(bl.intel, "aucun nommé", "none named"));
     box.appendChild(il);
+  }
+  // The Intel TDX part (T.bulletins' intelTdx and rightTdx): the same rules, each value as text, an id linked
+  // only to the source T.vendorLink admits; a part that cannot be read is one "not available" line.
+  function tdxLevel(v, noneFr, noneEn) {
+    if (v.kind === "value") return code(T.tdxComponentsText(v));
+    if (v.kind === "none") { var s = el("span", "na"); s.appendChild(bi(noneFr, noneEn)); return s; }
+    return na();
+  }
+  function tdxUnavailable(box, fr, en) { var p = el("p", "na"); p.setAttribute("data-tdx-na", ""); p.appendChild(bi(fr, en)); box.appendChild(p); }
+  function renderTdx(box, bl) {
+    var h = el("h4"); h.appendChild(bi("Avis de sécurité Intel TDX", "Intel TDX security advisories")); box.appendChild(h);
+    if (!bl.intelTdx) tdxUnavailable(box, "Les avis Intel TDX ne sont pas disponibles : intel_tdx est absent ou illisible.", "The Intel TDX advisories are not available: intel_tdx is absent or cannot be read.");
+    else if (!bl.intelTdx.length) { var p0 = el("p", "muted"); p0.appendChild(bi("Le référentiel ne tient aucun avis Intel TDX.", "The baseline holds no Intel TDX advisory.")); box.appendChild(p0); }
+    else {
+      box.appendChild(blTable([["Avis", "Advisory"], ["Publié le", "Published"], ["Résumé", "Summary"], ["CVE", "CVEs"], ["Plateformes (FMSPC)", "Platforms (FMSPC)"]],
+        bl.intelTdx.map(function (x) {
+          var id = el("span"); id.setAttribute("data-intel", x.id);
+          if (x.source.href) { var a = el("a", null, x.id); a.href = x.source.href; a.rel = "noopener noreferrer"; a.target = "_blank"; id.appendChild(a); }
+          else {
+            id.appendChild(document.createTextNode(x.id));
+            if (x.source.text !== null) {
+              var why = el("div", "muted"); why.appendChild(code(x.source.text)); why.appendChild(document.createTextNode(" "));
+              why.appendChild(bi("(pas un lien : seule une adresse https sur amd.com ou intel.com en devient un)", "(not a link: only an https address on amd.com or intel.com becomes one)"));
+              id.appendChild(why);
+            }
+          }
+          return [id, kindOf(x.published, "date non indiquée", "date not stated"), x.summary !== null ? el("span", null, x.summary) : na(),
+            listOf(x.cves, "aucun nommé", "none named"), listOf(x.fmspcs, "aucune", "none")];
+        })));
+    }
+    if (bl.intelDropped) { var dp = el("p", "muted"); dp.appendChild(bi(bl.intelDropped + " avis non affiché(s) : illisible(s) ou répété(s).", bl.intelDropped + " advisory(ies) not shown: unreadable or repeated.")); box.appendChild(dp); }
+    var h2 = el("h4"); h2.appendChild(bi("Le bon niveau TDX, par plateforme (FMSPC)", "The right TDX level, per platform (FMSPC)")); box.appendChild(h2);
+    if (!bl.rightTdx) { tdxUnavailable(box, "Le bon niveau TDX n'est pas disponible : right_tdx est absent ou illisible.", "The right TDX level is not available: right_tdx is absent or cannot be read."); return; }
+    if (!bl.rightTdx.length) { var p1 = el("p", "muted"); p1.appendChild(bi("Le référentiel ne couvre aucune plateforme Intel TDX.", "The baseline covers no Intel TDX platform.")); box.appendChild(p1); return; }
+    box.appendChild(blTable([["FMSPC", "FMSPC"], ["Évaluation TCB", "TCB evaluation"], ["Modules TDX", "TDX modules"], ["Niveau minimum", "Minimum level"],
+      ["Dates de reprise TCB d'Intel", "Intel's TCB recovery dates"], ["Avis", "Advisories"], ["Sans niveau pour elle", "Without a level for it"]],
+      bl.rightTdx.map(function (r) {
+        return [r.fmspc, r.tcbEvaluation !== null ? code(String(r.tcbEvaluation)) : na(), listOf(r.modules, "aucun nommé", "none named"),
+          tdxLevel(r.min, "aucune valeur", "no value"), listOf(r.tcbDates, "aucune", "none"), listOf(r.advisories, "aucun", "none"), listOf(r.withoutValue, "aucun", "none")];
+      })));
+    var n = el("p", "muted");
+    n.appendChild(bi("Lu dans les TCB info d'Intel publiées en avance (update=early), par FMSPC ; un TD est jugé contre ces avis, pas contre le tcbStatus d'Intel. Niveau minimum : le SVN de chaque module TDX, le SVN du PCE, puis les SVN sgx et tdx dans l'ordre, sans les zéros de fin. Une FMSPC que le référentiel ne couvre pas, ou qu'un avis nomme sans niveau, est jugée inconnue, jamais à jour.",
+      "Read from Intel's TCB info published early (update=early), per FMSPC; a TD is judged against these advisories, not against Intel's tcbStatus. Minimum level: each TDX module's SVN, the PCE SVN, then the sgx and tdx SVNs in order, trailing zeros left out. An FMSPC the baseline does not cover, or an advisory names without a level, is judged unknown, never current."));
+    box.appendChild(n);
+    if (bl.tdxRowsDropped) { var rd = el("p", "muted"); rd.appendChild(bi(bl.tdxRowsDropped + " ligne(s) non affichée(s) : illisible(s) ou répétée(s).", bl.tdxRowsDropped + " row(s) not shown: unreadable or repeated.")); box.appendChild(rd); }
   }
   function renderDiscovery() {
     renderWhere();
@@ -1998,7 +2178,7 @@ result = verify(token, jwks, VerifyOptions(issuer=ISSUER, audience=AUDIENCE, exp
     if (r.url) rl.appendChild(baseAddress(r.url));
     kv(dl, "release_log", "release_log", rl);
     var dp = T.dpPosture(discovery.json);
-    kv(dl, "plancher SEV-SNP (X, refuse)", "SEV-SNP floor (X, refuses)", dp.floor || "-");
+    kv(dl, "plancher SEV-SNP de la région (snp_tcb_floor, refuse)", "the region's SEV-SNP floor (snp_tcb_floor, refuses)", dp.floor || "-");
     kv(dl, "posture du plan de décision (avertit)", "decision plane posture (warns)", dpPostureLine(dp));
     if (origin && discovery.status === 200) kv(dl, "preuve du signataire", "signer evidence", link(origin + "/.well-known/signer-evidence", "/.well-known/signer-evidence"));
     box.appendChild(dl);
