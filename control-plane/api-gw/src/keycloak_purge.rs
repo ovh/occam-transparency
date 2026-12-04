@@ -321,16 +321,34 @@ impl Admin {
     /// the same token endpoint (the proof of a client `crate::keycloak_onboard`
     /// made). The token is the caller's, never logged.
     ///
+    /// `public_issuer` is the issuer api-gw verifies (`KEYCLOAK_URL`'s realm,
+    /// `https://<domain>/auth/realms/occam`). The request goes to the
+    /// internal address (`OCCAM_KEYCLOAK_ADMIN_URL`, `http://...svc:8080`),
+    /// and Keycloak's `KC_HOSTNAME` is a bare host name, with which hostname
+    /// v2 takes the scheme and the port from the request: without the
+    /// forwarded headers below (`KC_PROXY_HEADERS=xforwarded`) the token's
+    /// `iss` is `http://<domain>:8080/auth/realms/occam`, and api-gw refuses
+    /// the very token a customer gets through the public address. Seen on
+    /// 2026-12-03, the first live "Create API access": every new client
+    /// deleted again, "its token: api-gw's token verification refuses it
+    /// (401)".
+    ///
     /// # Errors
     ///
     /// [`KcError`] when Keycloak refuses or does not answer.
-    pub(crate) async fn client_token(&self, client_id: &str, secret: &str) -> Result<zeroize::Zeroizing<String>, KcError> {
+    pub(crate) async fn client_token(
+        &self,
+        client_id: &str,
+        secret: &str,
+        public_issuer: &str,
+    ) -> Result<zeroize::Zeroizing<String>, KcError> {
         let url = format!("{}/realms/{}/protocol/openid-connect/token", self.cfg.base_url, self.cfg.realm);
         let form = [("grant_type", "client_credentials"), ("client_id", client_id), ("client_secret", secret)];
-        let answer = self
-            .http
-            .post(&url)
-            .form(&form)
+        let mut request = self.http.post(&url).form(&form);
+        for (name, value) in forwarded_as(public_issuer) {
+            request = request.header(name, value);
+        }
+        let answer = request
             .send()
             .await
             .map_err(|e| KcError::Unavailable(e.without_url().to_string()))?;
@@ -369,8 +387,50 @@ impl Admin {
     }
 }
 
+/// The `X-Forwarded-*` headers that make a request to the internal address
+/// look, to Keycloak, as if it came through `public_issuer`'s address: its
+/// scheme, its host and its port (the scheme's default when it names none).
+/// None for an issuer that is not an http(s) URL with a host, so a
+/// misconfigured issuer changes nothing and the proof then names the
+/// mismatch.
+#[must_use]
+pub fn forwarded_as(public_issuer: &str) -> Vec<(&'static str, String)> {
+    let Ok(url) = reqwest::Url::parse(public_issuer) else {
+        return Vec::new();
+    };
+    let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {
+        return Vec::new();
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return Vec::new();
+    }
+    vec![
+        ("x-forwarded-proto", url.scheme().to_owned()),
+        ("x-forwarded-host", host.to_owned()),
+        ("x-forwarded-port", port.to_string()),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_proof_token_is_requested_as_through_the_public_address() {
+        assert_eq!(
+            super::forwarded_as("https://occam.example.org/auth/realms/occam"),
+            vec![
+                ("x-forwarded-proto", "https".to_owned()),
+                ("x-forwarded-host", "occam.example.org".to_owned()),
+                ("x-forwarded-port", "443".to_owned()),
+            ]
+        );
+        assert_eq!(
+            super::forwarded_as("http://localhost:8080/auth/realms/occam")[2],
+            ("x-forwarded-port", "8080".to_owned())
+        );
+        assert_eq!(super::forwarded_as("not a url"), Vec::new());
+        assert_eq!(super::forwarded_as("ftp://occam.example.org/x"), Vec::new());
+    }
+
     use super::*;
 
     const T: Uuid = Uuid::from_u128(0x1234_5678_0000_4000_8000_0000_0000_0001);

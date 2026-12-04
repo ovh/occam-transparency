@@ -143,7 +143,7 @@ async fn status(
 /// The proof: the new client's token as api-gw judges it, then what it
 /// would list. The problems, empty when it is a customer client of `tenant`.
 async fn prove(state: &AppState, admin: &Admin, client_id: &str, secret: &str, tenant: Uuid) -> Vec<String> {
-    let token = match admin.client_token(client_id, secret).await {
+    let token = match admin.client_token(client_id, secret, &state.keycloak_issuer).await {
         Ok(t) => t,
         Err(e) => return vec![format!("no client_credentials token: {e}")],
     };
