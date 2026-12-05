@@ -259,6 +259,7 @@ async fn view(State(state): State<AppState>, identity: axum::Extension<AuthIdent
     };
     let truncated = i64::try_from(rows.len()).unwrap_or(i64::MAX) >= MAX_RECORDS;
     let counts: Vec<(String, i64)> = match sqlx::query_as(occam_shared::metrics::ENCLAVES_BY_POSTURE_SQL)
+        .bind(None::<Uuid>)
         .fetch_all(&state.db)
         .await
     {
@@ -281,14 +282,10 @@ async fn view(State(state): State<AppState>, identity: axum::Extension<AuthIdent
     (StatusCode::OK, Json(view)).into_response()
 }
 
-/// The four counts, every verdict present (0 when none).
+/// The four counts, every verdict present (0 when none): the gauge's and
+/// the dashboard's one filling.
 fn counts_of(read: Vec<(String, i64)>) -> BTreeMap<String, i64> {
-    let mut out: BTreeMap<String, i64> =
-        ["current", "behind", "unknown", "not_assessed"].into_iter().map(|k| (k.to_owned(), 0)).collect();
-    for (verdict, n) in read {
-        out.insert(verdict, n);
-    }
-    out
+    occam_shared::metrics::enclave_posture_counts(read)
 }
 
 /// The two report outcomes, both present (0 when none).
@@ -477,13 +474,22 @@ mod pg_integration {
         ("1".repeat(64), "2".repeat(64), [1, 2, 3, 4].map(Uuid::from_u128))
     }
 
+    /// The two tenants the enclaves belong to: e1 is A's, e2 to e4 B's.
+    fn tenants() -> (Uuid, Uuid) {
+        (Uuid::from_u128(98), Uuid::from_u128(99))
+    }
+
     async fn exercise(conn: &mut sqlx::PgConnection) -> Result<(), String> {
         seed(conn).await?;
         check(conn).await
     }
 
     async fn seed(conn: &mut sqlx::PgConnection) -> Result<(), String> {
-        run(conn, "CREATE TABLE enclaves (id UUID PRIMARY KEY, node_id TEXT NOT NULL, status TEXT NOT NULL)").await;
+        run(
+            conn,
+            "CREATE TABLE enclaves (id UUID PRIMARY KEY, tenant_id UUID NOT NULL, node_id TEXT NOT NULL,              status TEXT NOT NULL)",
+        )
+        .await;
         run(
             conn,
             "CREATE TABLE attestation_records (id UUID PRIMARY KEY, enclave_id UUID NOT NULL, \
@@ -495,9 +501,14 @@ mod pg_integration {
         )
         .await;
         let (p1, p2, [e1, e2, e3, e4]) = ids();
-        for (e, status) in [(e1, "verified"), (e2, "verified"), (e3, "enrolled"), (e4, "revoked")] {
-            sqlx::query("INSERT INTO enclaves (id, node_id, status) VALUES ($1, $2, $3)")
+        // e1 is tenant A's, the three others tenant B's.
+        let (tenant_a, tenant_b) = tenants();
+        for (e, tenant, status) in
+            [(e1, tenant_a, "verified"), (e2, tenant_b, "verified"), (e3, tenant_b, "enrolled"), (e4, tenant_b, "revoked")]
+        {
+            sqlx::query("INSERT INTO enclaves (id, tenant_id, node_id, status) VALUES ($1, $2, $3, $4)")
                 .bind(e)
+                .bind(tenant)
                 .bind(format!("node-{e}"))
                 .bind(status)
                 .execute(&mut *conn)
@@ -582,6 +593,7 @@ mod pg_integration {
         }
 
         let mut enclaves: Vec<(String, i64)> = sqlx::query_as(occam_shared::metrics::ENCLAVES_BY_POSTURE_SQL)
+            .bind(None::<Uuid>)
             .fetch_all(&mut *conn)
             .await
             .map_err(|e| format!("enclave counts: {e}"))?;
@@ -593,6 +605,24 @@ mod pg_integration {
             return Err(format!("enclave counts: {enclaves:?}"));
         }
         listing_agrees(conn, &enclaves).await?;
+        // The dashboard's scope: one tenant's enclaves only, by the same
+        // statement.
+        let (tenant_a, tenant_b) = tenants();
+        for (tenant, want) in [
+            (tenant_a, vec![("behind".to_owned(), 1)]),
+            (tenant_b, vec![("not_assessed".to_owned(), 1), ("unknown".to_owned(), 1)]),
+            (Uuid::from_u128(97), vec![]),
+        ] {
+            let mut scoped: Vec<(String, i64)> = sqlx::query_as(occam_shared::metrics::ENCLAVES_BY_POSTURE_SQL)
+                .bind(Some(tenant))
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(|e| format!("enclave counts of {tenant}: {e}"))?;
+            scoped.sort();
+            if scoped != want {
+                return Err(format!("enclave counts of {tenant}: {scoped:?}"));
+            }
+        }
         let mut platforms: Vec<(String, String, i64)> = sqlx::query_as(occam_shared::metrics::PLATFORMS_BY_POSTURE_SQL)
             .fetch_all(&mut *conn)
             .await

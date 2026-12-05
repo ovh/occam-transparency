@@ -25,7 +25,7 @@ use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Json, Router};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::middleware::auth::AuthIdentity;
 use crate::middleware::tenant_ctx::TenantCtx;
@@ -46,6 +46,11 @@ pub struct DashboardStats {
     pub attestation_timeline: Vec<TimelineEntry>,
     /// Enclave count by TEE type.
     pub enclave_distribution: Vec<DistributionEntry>,
+    /// Active enclaves (`enrolled` or `verified`) in scope by the TCB
+    /// posture verdict of their newest passing record: `current`, `behind`,
+    /// `unknown` and `not_assessed`, every key present (0 when none). The
+    /// gauge `occam_enclaves_by_posture`'s statement, scoped like the rest.
+    pub enclaves_by_posture: BTreeMap<String, i64>,
 }
 
 /// Active enclave breakdown.
@@ -128,6 +133,7 @@ fn unauthorised_stats() -> (StatusCode, Json<DashboardStats>) {
             pck_cache_hit_ratio: 0.0,
             attestation_timeline: vec![],
             enclave_distribution: vec![],
+            enclaves_by_posture: occam_shared::metrics::enclave_posture_counts(vec![]),
         }),
     )
 }
@@ -166,7 +172,7 @@ async fn get_stats(
     }
 }
 
-// Over clippy's 100 lines. One dashboard payload assembled from seven
+// Over clippy's 100 lines. One dashboard payload assembled from eight
 // independent COUNT queries; the length is the number of counters, and each
 // is a few lines that mean nothing away from the struct they fill.
 #[allow(clippy::too_many_lines)]
@@ -275,6 +281,15 @@ async fn read_stats(
         })
         .collect();
 
+    // ── TCB posture of the active enclaves ─────────────────────────
+    // The gauge's one statement, bound to the caller's scope: the home
+    // page's tile and `occam_enclaves_by_posture` cannot count apart.
+    let posture_rows: Vec<(String, i64)> = sqlx::query_as(occam_shared::metrics::ENCLAVES_BY_POSTURE_SQL)
+        .bind(tenant_id)
+        .fetch_all(db)
+        .await?;
+    let enclaves_by_posture = occam_shared::metrics::enclave_posture_counts(posture_rows);
+
     Ok(DashboardStats {
         active_enclaves: ActiveEnclaves {
             total: total.0,
@@ -289,6 +304,7 @@ async fn read_stats(
         pck_cache_hit_ratio,
         attestation_timeline,
         enclave_distribution,
+        enclaves_by_posture,
     })
 }
 
@@ -314,5 +330,46 @@ mod tests {
             is_admin: true,
         });
         assert_unavailable(get_stats(State(without_database()), request).await).await;
+    }
+
+    /// The fleet's TCB posture: the four verdicts always written, 0 when
+    /// none, so the console tells an older service (no key) from a fleet
+    /// with nothing behind (zeros).
+    ///
+    /// To watch it fail: drop `enclaves_by_posture` from `DashboardStats`,
+    /// or fill it with an empty map in `unauthorised_stats`.
+    #[test]
+    fn the_posture_counts_name_every_verdict_even_with_none() {
+        let (_, Json(stats)) = unauthorised_stats();
+        let body = serde_json::to_value(&stats).expect("serialises");
+        assert_eq!(
+            body["enclaves_by_posture"],
+            serde_json::json!({ "behind": 0, "current": 0, "not_assessed": 0, "unknown": 0 })
+        );
+        let filled =
+            occam_shared::metrics::enclave_posture_counts(vec![("behind".to_owned(), 2), ("current".to_owned(), 5)]);
+        assert_eq!(
+            serde_json::to_value(&filled).expect("serialises"),
+            serde_json::json!({ "behind": 2, "current": 5, "not_assessed": 0, "unknown": 0 })
+        );
+    }
+
+    /// The tile counts by the gauge's statement, bound to the stats' scope,
+    /// not a second statement.
+    ///
+    /// To watch it fail: write a statement of its own in `read_stats`, or
+    /// drop the `.bind(tenant_id)` that follows it.
+    #[test]
+    fn the_posture_counts_use_the_gauges_statement_in_scope() {
+        let source = include_str!("dashboard.rs");
+        let production = source.split("mod tests").next().unwrap_or_default();
+        let compact: String = production.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            compact.contains("sqlx::query_as(occam_shared::metrics::ENCLAVES_BY_POSTURE_SQL) .bind(tenant_id)"),
+            "the stats read the posture with the gauge's statement, scoped"
+        );
+        assert!(!production.contains("tcb_posture->>"), "no second posture statement");
+        let sql = occam_shared::metrics::ENCLAVES_BY_POSTURE_SQL;
+        assert!(sql.contains("($1::uuid IS NULL OR e.tenant_id = $1)"), "{sql}");
     }
 }

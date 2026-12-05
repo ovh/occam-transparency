@@ -51,7 +51,7 @@
 //!
 //! See `product-documentation/as-built/known-gaps.md` step 06.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -421,12 +421,30 @@ struct FleetReading {
 
 /// Enclaves enrolled or verified, by the posture verdict of their newest
 /// passing record (TCB-POSTURE P3); `not_assessed` when it carries none.
+///
+/// One bind: `$1`, the tenant (`uuid`), NULL for the whole fleet. The gauge
+/// and `/tcb/posture` bind NULL; the dashboard's stats bind the caller's
+/// scope, so the home page's tile and the gauge count with one statement.
 pub const ENCLAVES_BY_POSTURE_SQL: &str = "SELECT COALESCE(p.verdict, 'not_assessed'), count(*) \
      FROM enclaves e \
      LEFT JOIN LATERAL (SELECT ar.tcb_posture->>'verdict' AS verdict FROM attestation_records ar \
                          WHERE ar.enclave_id = e.id AND ar.result = 'pass' \
                          ORDER BY ar.attested_at DESC LIMIT 1) p ON TRUE \
-     WHERE e.status IN ('enrolled', 'verified') GROUP BY 1";
+     WHERE e.status IN ('enrolled', 'verified') AND ($1::uuid IS NULL OR e.tenant_id = $1) GROUP BY 1";
+
+/// The four posture verdicts an enclave is counted under.
+pub const ENCLAVE_POSTURE_VERDICTS: [&str; 4] = ["current", "behind", "unknown", "not_assessed"];
+
+/// The counts [`ENCLAVES_BY_POSTURE_SQL`] read, every verdict of
+/// [`ENCLAVE_POSTURE_VERDICTS`] present (0 when none).
+#[must_use]
+pub fn enclave_posture_counts(read: Vec<(String, i64)>) -> BTreeMap<String, i64> {
+    let mut out: BTreeMap<String, i64> = ENCLAVE_POSTURE_VERDICTS.into_iter().map(|k| (k.to_owned(), 0)).collect();
+    for (verdict, n) in read {
+        out.insert(verdict, n);
+    }
+    out
+}
 
 /// Platforms by generation (the posture's, else the record's TEE type) and
 /// the verdict of their newest record carrying a posture (TCB-POSTURE P3).
@@ -519,6 +537,7 @@ async fn read_fleet(db: &sqlx::PgPool) -> Result<FleetReading, sqlx::Error> {
     .await?;
 
     let enclaves_by_posture = sqlx::query_as::<_, (String, i64)>(ENCLAVES_BY_POSTURE_SQL)
+        .bind(None::<uuid::Uuid>)
         .fetch_all(db)
         .await?;
     let platforms_by_posture = sqlx::query_as::<_, (String, String, i64)>(PLATFORMS_BY_POSTURE_SQL)
