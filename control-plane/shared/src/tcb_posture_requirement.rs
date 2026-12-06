@@ -21,11 +21,14 @@
 //! - [`TcbPostureRequirement::Advisories`]: refuse unless each named advisory
 //!   is listed in the posture with the status `met`. `behind`, `no_value`, an
 //!   advisory the posture does not list and a result with no posture are
-//!   refused. It does not move when the baseline gains an entry. On TDX the
-//!   posture lists only the advisories Intel names against the matched
-//!   level, each `behind`, so a TDX result never meets a named advisory: a
-//!   policy that names advisories is meant for the SEV-SNP platforms the
-//!   baseline judges.
+//!   refused. It does not move when the baseline gains an entry. A TDX
+//!   posture is judged like an SEV-SNP one since TDX-POSTURE
+//!   ([`crate::tcb_baseline::tdx_posture`]: each Intel entry of the baseline
+//!   against the TD's level), so a named `INTEL-SA` advisory the baseline
+//!   holds is `met` once the TD's TCB reaches its fix. Only a posture of
+//!   before TDX-POSTURE (level [`crate::tcb_baseline::LEVEL_INTEL`]) lists
+//!   the advisories Intel names against the matched level, each `behind`,
+//!   and never meets a named one.
 //! - [`TcbPostureRequirement::Report`] (P8b, the user's decision of
 //!   2026-12-01): judged exactly as `Current` would judge it when it names
 //!   no advisory, and exactly as `Advisories` would when it names some, and

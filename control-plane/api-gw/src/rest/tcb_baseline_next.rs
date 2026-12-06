@@ -5,7 +5,9 @@
 //! `GET /api/v1/tcb/baseline/next` composes the baseline in service
 //! (`occam_shared::tcb_baseline::embedded`) with every bulletin whose status
 //! is `approved_for_baseline`: an AMD entry from the bulletin's newest
-//! record, an Intel advisory added to `advisories_of_interest`; revision + 1,
+//! record, which is the record the approval was made on (an approval of
+//! another record does not hold, `tcb_bulletins::approval_lapsed`), an Intel
+//! advisory added to `advisories_of_interest`; revision + 1,
 //! issued today (UTC). It renders the file in its own layout (a test holds
 //! that rendering the file in service gives its bytes), loads it with the
 //! one reader, `tcb_baseline::load` (the refusal code when it does not), and
@@ -203,12 +205,34 @@ pub struct EntryChange {
     pub change: String,
 }
 
+/// A component of an entry in service that a record states lower: what a
+/// revision would weaken. Never silent: the view names each, and the tools
+/// that write the file refuse them unless told to accept.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LoweredFloor {
+    /// The bulletin.
+    pub id: String,
+    /// The generation.
+    pub generation: String,
+    /// `fmc`, `bl`, `tee`, `snp` or `ucode`.
+    pub component: String,
+    /// The value in service.
+    pub from: u8,
+    /// The value the record states.
+    pub to: u8,
+}
+
 /// An entry in service, revised by a record: every value the record states
 /// replaces the entry's, its CVEs joined; the summary and the source kept.
+/// A `min` is revised component by component: a component the record does
+/// not state keeps the value in service (a record never removes a
+/// requirement by its silence), and one it states lower is replaced and
+/// named in the second value.
 #[must_use]
-pub fn revise(entry: &AmdEntry, r: &BulletinRecord) -> AmdEntry {
+pub fn revise(entry: &AmdEntry, r: &BulletinRecord) -> (AmdEntry, Vec<LoweredFloor>) {
     let stated = bulletins::amd_entry_of(r);
     let mut out = entry.clone();
+    let mut lowered = Vec::new();
     for c in stated.cves {
         if !out.cves.contains(&c) {
             out.cves.push(c);
@@ -218,28 +242,56 @@ pub fn revise(entry: &AmdEntry, r: &BulletinRecord) -> AmdEntry {
         out.published = stated.published;
     }
     for (g, f) in stated.fixed {
-        let held = out.fixed.entry(g).or_insert(GenerationFix { firmware: None, sev_firmware: None, min: None });
+        let held = out.fixed.entry(g.clone()).or_insert(GenerationFix { firmware: None, sev_firmware: None, min: None });
         if f.firmware.is_some() {
             held.firmware = f.firmware;
         }
         if f.sev_firmware.is_some() {
             held.sev_firmware = f.sev_firmware;
         }
-        if f.min.is_some() {
-            held.min = f.min;
+        if let Some(new) = f.min {
+            let mut merged = held.min.unwrap_or_default();
+            let parts: [(&str, Option<u8>, &mut Option<u8>); 5] = [
+                ("fmc", new.fmc, &mut merged.fmc),
+                ("bl", new.bl, &mut merged.bl),
+                ("tee", new.tee, &mut merged.tee),
+                ("snp", new.snp, &mut merged.snp),
+                ("ucode", new.ucode, &mut merged.ucode),
+            ];
+            for (name, to, slot) in parts {
+                let Some(to) = to else { continue };
+                if let Some(from) = *slot {
+                    if to < from {
+                        lowered.push(LoweredFloor {
+                            id: entry.id.clone(),
+                            generation: g.clone(),
+                            component: name.to_owned(),
+                            from,
+                            to,
+                        });
+                    }
+                }
+                *slot = Some(to);
+            }
+            held.min = Some(merged);
         }
     }
-    out
+    (out, lowered)
 }
 
 /// The baseline in service with the approved records applied, revision + 1,
-/// issued on `issued`; what each did.
+/// issued on `issued`; what each did, and every component it would lower.
 #[must_use]
-pub fn compose(current: &Baseline, approved: &[&BulletinRecord], issued: &str) -> (Baseline, Vec<EntryChange>) {
+pub fn compose(
+    current: &Baseline,
+    approved: &[&BulletinRecord],
+    issued: &str,
+) -> (Baseline, Vec<EntryChange>, Vec<LoweredFloor>) {
     let mut next = current.clone();
     next.revision = current.revision.saturating_add(1);
     issued.clone_into(&mut next.issued);
     let mut changes = Vec::new();
+    let mut lowered = Vec::new();
     for r in approved {
         if r.vendor == "intel" {
             // An Intel record states no level (they are read from Intel's TCB
@@ -252,7 +304,9 @@ pub fn compose(current: &Baseline, approved: &[&BulletinRecord], issued: &str) -
             continue;
         }
         if let Some(i) = next.amd.iter().position(|e| e.id == r.id) {
-            next.amd[i] = revise(&next.amd[i], r);
+            let (revised, mut weaker) = revise(&next.amd[i], r);
+            next.amd[i] = revised;
+            lowered.append(&mut weaker);
             changes.push(EntryChange { id: r.id.clone(), change: "revised".into() });
         } else {
             let mut e = bulletins::amd_entry_of(r);
@@ -261,7 +315,7 @@ pub fn compose(current: &Baseline, approved: &[&BulletinRecord], issued: &str) -
             changes.push(EntryChange { id: r.id.clone(), change: "added".into() });
         }
     }
-    (next, changes)
+    (next, changes, lowered)
 }
 
 /// A unified diff of two texts, three lines of context, `---`/`+++` named.
@@ -398,6 +452,11 @@ pub struct NextRevision {
     pub changelog_line: String,
     /// What each approved bulletin did.
     pub entries: Vec<EntryChange>,
+    /// Every component the revision would lower against the baseline in
+    /// service; empty for a revision that only adds or raises. The tools
+    /// that write the file refuse a revision that lowers one unless told
+    /// `--acknowledge-lowered`.
+    pub lowered: Vec<LoweredFloor>,
     /// What it would move.
     pub impact: Impact,
 }
@@ -442,7 +501,7 @@ pub fn view_of(loaded: &Loaded, current: Option<&Baseline>, issued: &str) -> Nex
     for stored in &loaded.records {
         let r = &stored.record;
         let (in_b, differs) = current.map_or((false, false), |b| bulletins::baseline_holds(b, r));
-        if bulletins::effective_status(in_b, differs, loaded.statuses.get(&r.id)) == "approved_for_baseline" {
+        if bulletins::effective_status(in_b, differs, loaded.statuses.get(&r.id), &stored.sha) == "approved_for_baseline" {
             approved_records.push(r);
         }
     }
@@ -450,7 +509,7 @@ pub fn view_of(loaded: &Loaded, current: Option<&Baseline>, issued: &str) -> Nex
     let approved: Vec<String> = approved_records.iter().map(|r| r.id.clone()).collect();
     let next = match current {
         Some(b) if !approved_records.is_empty() => {
-            let (next, entries) = compose(b, &approved_records, issued);
+            let (next, entries, lowered) = compose(b, &approved_records, issued);
             let file = render(&next);
             let sha256 = crate::rest::tcb_watch::sha256_hex(file.as_bytes());
             let (refusal, imp) = match tcb_baseline::load(&file) {
@@ -467,6 +526,7 @@ pub fn view_of(loaded: &Loaded, current: Option<&Baseline>, issued: &str) -> Nex
                 refusal,
                 diff,
                 entries,
+                lowered,
                 impact: imp,
             })
         }
@@ -587,7 +647,14 @@ mod tests {
     fn approved(id: &str) -> (String, StatusEvent) {
         (
             id.to_owned(),
-            StatusEvent { bulletin_id: id.to_owned(), status: "approved_for_baseline".into(), note: None, actor: "op".into(), at: now() },
+            StatusEvent {
+                bulletin_id: id.to_owned(),
+                status: "approved_for_baseline".into(),
+                note: None,
+                actor: "op".into(),
+                at: now(),
+                record_sha256: Some("c".repeat(64)),
+            },
         )
     }
 
@@ -637,6 +704,69 @@ mod tests {
         let none = view_of(&Loaded::default(), Some(current()), "2026-12-02");
         assert!(none.next.is_none() && none.approved.is_empty());
         assert_eq!(none.apply_command, APPLY_COMMAND);
+    }
+
+    /// The final verification of 2026-12-05: an approval is of one record.
+    /// A record that arrives later under an approved id is not in the next
+    /// revision until it is approved itself, and neither is a bulletin
+    /// approved before clicks named their record.
+    #[test]
+    fn an_approval_holds_for_the_record_it_was_made_on_only() {
+        let mut r = record(&amd_3059());
+        r.id = "AMD-SB-4000".into();
+        let on = |sha: &str, approved_on: Option<&str>| {
+            let mut click = approved("AMD-SB-4000");
+            click.1.record_sha256 = approved_on.map(str::to_owned);
+            let loaded = Loaded {
+                records: vec![StoredRecord { sha: sha.to_owned(), ..stored(r.clone()) }],
+                statuses: std::iter::once(click).collect(),
+                live: Vec::new(),
+            };
+            view_of(&loaded, Some(current()), "2026-12-06")
+        };
+        let same = "c".repeat(64);
+        let other = "d".repeat(64);
+        assert_eq!(on(&same, Some(&same)).approved, ["AMD-SB-4000"]);
+        let newer = on(&other, Some(&same));
+        assert!(newer.approved.is_empty() && newer.next.is_none(), "approved on another record: nothing prepared");
+        let legacy = on(&same, None);
+        assert!(legacy.approved.is_empty() && legacy.next.is_none(), "a click naming no record approves none");
+    }
+
+    /// The final verification of 2026-12-05: a revision never weakens the
+    /// baseline in silence. A component the record does not state keeps the
+    /// value in service; one it states lower is taken and named.
+    #[test]
+    fn a_revision_names_what_it_lowers_and_keeps_what_it_does_not_state() {
+        let held = current().amd.iter().find(|e| e.id == "AMD-SB-3059").expect("3059 in service");
+        let turin = held.fixed.get("Turin").and_then(|f| f.min).expect("Turin's components");
+        let snp = turin.snp.expect("an snp requirement in service");
+        assert!(snp > 0);
+        // The record states a lower snp and nothing else for Turin.
+        let mut r = record(&amd_3059());
+        r.fixed.get_mut("Turin").expect("Turin").min = Some(BTreeMap::from([("snp".to_owned(), snp - 1)]));
+        let (revised, lowered) = revise(held, &r);
+        let after = revised.fixed.get("Turin").and_then(|f| f.min).expect("Turin still held");
+        assert_eq!(after.snp, Some(snp - 1));
+        assert_eq!((after.fmc, after.bl, after.tee, after.ucode), (turin.fmc, turin.bl, turin.tee, turin.ucode), "unstated components kept");
+        assert_eq!(
+            lowered,
+            [LoweredFloor { id: "AMD-SB-3059".into(), generation: "Turin".into(), component: "snp".into(), from: snp, to: snp - 1 }]
+        );
+        // The same record as the entry, or a higher value, lowers nothing.
+        assert_eq!(revise(held, &record(&amd_3059())).1, Vec::<LoweredFloor>::new());
+        r.fixed.get_mut("Turin").expect("Turin").min = Some(BTreeMap::from([("snp".to_owned(), snp + 1)]));
+        assert_eq!(revise(held, &r).1, Vec::<LoweredFloor>::new());
+        // And the view carries it.
+        r.fixed.get_mut("Turin").expect("Turin").min = Some(BTreeMap::from([("snp".to_owned(), snp - 1)]));
+        let loaded = Loaded {
+            records: vec![stored(r)],
+            statuses: std::iter::once(approved("AMD-SB-3059")).collect(),
+            live: Vec::new(),
+        };
+        let next = view_of(&loaded, Some(current()), "2026-12-06").next.expect("a revision");
+        assert_eq!(next.lowered.len(), 1);
+        assert_eq!((next.lowered[0].from, next.lowered[0].to), (snp, snp - 1));
     }
 
     /// TCB-POSTURE Q9d: a record the reader would refuse is said, never

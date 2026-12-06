@@ -326,12 +326,11 @@ impl AttestationClient {
             });
         }
 
-        let parsed: NonceResponse =
-            resp.json()
-                .await
-                .map_err(|e| occam_shared::AgentError::BootstrapFailed {
-                    reason: format!("nonce response was not usable: {e}"),
-                })?;
+        let parsed: NonceResponse = crate::http_limits::json_capped(resp, crate::http_limits::NONCE_MAX)
+            .await
+            .map_err(|e| occam_shared::AgentError::BootstrapFailed {
+                reason: format!("nonce response was not usable: {e}"),
+            })?;
 
         // A nonce this service will not accept is worse than an error: the
         // submission would fail later, further from the cause.
@@ -499,7 +498,7 @@ impl AttestationClient {
 
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            let body = crate::http_limits::excerpt(resp).await;
             tracing::warn!(
                 enclave_id = %enclave_id,
                 http_status = %status,
@@ -529,12 +528,11 @@ impl AttestationClient {
             });
         }
 
-        let mut result: AttestResult =
-            resp.json()
-                .await
-                .map_err(|e| occam_shared::AgentError::BootstrapFailed {
-                    reason: format!("Failed to parse attest response: {e}"),
-                })?;
+        let mut result: AttestResult = crate::http_limits::json_capped(resp, crate::http_limits::ATTEST_RESULT_MAX)
+            .await
+            .map_err(|e| occam_shared::AgentError::BootstrapFailed {
+                reason: format!("Failed to parse attest response: {e}"),
+            })?;
         // What this attestation carried, said by what was sent (B300-16b).
         result.gpu_evidences = gpu.as_ref().map_or(0, |set| set.co_attestation.gpu_evidence.len());
 

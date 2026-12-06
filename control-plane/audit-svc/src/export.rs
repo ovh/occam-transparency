@@ -5,17 +5,37 @@
 //! [`ExportManager::get_job_status`]. The actual export runs in a
 //! background Tokio task.
 //!
+//! # Where a job's state lives (API-1, review of 2026-12-05)
+//!
+//! In the database, table `audit_export_jobs`, written by the replica that
+//! runs the job and read by any replica ([`PgJobs`]). Until then the states
+//! were a `HashMap` in the memory of the replica that started the job, while
+//! the chart runs two audit-svc replicas: one poll in two reached the other
+//! replica and was answered 404, for a job running or finished there, and
+//! every restart (every deploy) forgot every job. The export itself still
+//! runs on the replica that was asked, in a background task: a job whose
+//! replica stopped before finishing it is answered `failed` once it is older
+//! than [`STALE_AFTER_SECS`], with a reason saying so, never `running` for
+//! ever.
+//!
+//! # How many are kept
+//!
+//! The newest [`KEPT_JOBS`] of each tenant. Every start first deletes the
+//! tenant's older jobs that are over (completed, failed, or stale), so that
+//! the table does not grow by one row per request for ever: nothing else
+//! bounds what one tenant stores here. A job being run is never deleted,
+//! whatever its rank. A job deleted so is answered 404, like an id nobody
+//! recorded. Not bounded: the jobs one tenant has running at once.
+//!
 //! SECURITY:
 //! - Exported entries retain their encrypted details (ciphertext).
 //! - HMAC chain is included so the recipient can verify integrity.
 //! - No plaintext secrets leave the service boundary via export.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use occam_shared::errors::AuditError;
@@ -81,6 +101,32 @@ pub enum Status {
     Failed,
 }
 
+impl Status {
+    /// The value stored in `audit_export_jobs.status` (its CHECK lists the
+    /// same four), which is also the JSON value.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+        }
+    }
+
+    /// The status a stored value names.
+    #[must_use]
+    pub fn from_stored(value: &str) -> Option<Self> {
+        match value {
+            "pending" => Some(Self::Pending),
+            "running" => Some(Self::Running),
+            "completed" => Some(Self::Completed),
+            "failed" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+}
+
 /// Full status report for an export job.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobStatus {
@@ -122,35 +168,299 @@ pub trait AuditExporter: Send + Sync + 'static {
     async fn get_raw_entries(&self, tenant_id: Uuid) -> Result<Vec<Entry>, AuditError>;
 }
 
+/// How long a job may stay `pending` or `running` before it is answered
+/// `failed`: the replica running it stopped (a restart, a deploy) and nothing
+/// else will finish it. An export reads the tenant's entries and writes them
+/// once; an hour is far above what one takes.
+pub const STALE_AFTER_SECS: i64 = 3600;
+
+/// The reason a stale job is failed with.
+pub const STALE_REASON: &str = "the audit-svc replica running this export stopped before it finished \
+     (a restart or a deploy); start the export again";
+
+/// Where export job states are kept, and read by every replica.
+#[async_trait::async_trait]
+pub trait JobStore: Send + Sync + 'static {
+    /// Records a new job.
+    async fn insert(&self, job: &JobStatus) -> Result<(), AuditError>;
+    /// The job is running.
+    async fn set_running(&self, job_id: Uuid) -> Result<(), AuditError>;
+    /// The number of entries the job will export.
+    async fn set_total(&self, job_id: Uuid, total: u64) -> Result<(), AuditError>;
+    /// The job's outcome: the entries exported, or why it failed.
+    async fn finish(&self, job_id: Uuid, outcome: Result<u64, String>) -> Result<(), AuditError>;
+    /// The job, `None` when no replica ever recorded it. A job left
+    /// `pending` or `running` for more than [`STALE_AFTER_SECS`] is answered
+    /// `failed` with [`STALE_REASON`].
+    async fn get(&self, job_id: Uuid) -> Result<Option<JobStatus>, AuditError>;
+}
+
+/// How many jobs of one tenant are kept: the newest ones. Far above what a
+/// tenant polls (an export is asked for, polled to its end, and its id is
+/// of no use afterwards).
+pub const KEPT_JOBS: i64 = 200;
+
+/// The job store of production: table `audit_export_jobs`, granted to
+/// `occam_audit` (SELECT, INSERT, UPDATE, DELETE) in the schema's
+/// service-roles block.
+pub struct PgJobs {
+    pool: sqlx::PgPool,
+}
+
+impl PgJobs {
+    /// The store over `pool`.
+    #[must_use]
+    pub const fn new(pool: sqlx::PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+fn db_error(e: sqlx::Error) -> AuditError {
+    AuditError::DatabaseError(Box::new(e))
+}
+
+/// Inserts a job. The destination is stored as the JSON the API took (no
+/// credential travels in it: a bucket, a prefix, an endpoint, a region, or
+/// a syslog host and port).
+pub const INSERT_JOB_SQL: &str = "INSERT INTO audit_export_jobs \
+     (job_id, tenant_id, status, entries_exported, destination, created_at) \
+     VALUES ($1, $2, $3, $4, $5, $6)";
+
+/// Deletes the tenant's jobs that are over (completed, failed, or left
+/// `pending` or `running` past [`STALE_AFTER_SECS`], `$2`) and are not among
+/// its newest [`KEPT_JOBS`] (`$3`). Run before each insert.
+pub const PRUNE_JOBS_SQL: &str = "DELETE FROM audit_export_jobs \
+     WHERE tenant_id = $1 \
+       AND (status IN ('completed', 'failed') OR created_at < NOW() - ($2::bigint * INTERVAL '1 second')) \
+       AND job_id NOT IN (SELECT job_id FROM audit_export_jobs WHERE tenant_id = $1 \
+                          ORDER BY created_at DESC, job_id LIMIT $3)";
+
+/// A job's columns, in the order [`JobRow`] reads them.
+pub const SELECT_JOB_SQL: &str = "SELECT job_id, tenant_id, status, entries_exported, total_entries, \
+     destination, created_at, completed_at, error FROM audit_export_jobs WHERE job_id = $1";
+
+/// Fails a job left `pending` or `running` past [`STALE_AFTER_SECS`].
+pub const FAIL_STALE_JOB_SQL: &str = "UPDATE audit_export_jobs \
+     SET status = 'failed', completed_at = NOW(), error = $3 \
+     WHERE job_id = $1 AND status IN ('pending', 'running') \
+       AND created_at < NOW() - ($2::bigint * INTERVAL '1 second')";
+
+type JobRow = (
+    Uuid,
+    Uuid,
+    String,
+    i64,
+    Option<i64>,
+    serde_json::Value,
+    DateTime<Utc>,
+    Option<DateTime<Utc>>,
+    Option<String>,
+);
+
+#[allow(clippy::cast_sign_loss, clippy::cast_possible_wrap)]
+#[async_trait::async_trait]
+impl JobStore for PgJobs {
+    async fn insert(&self, job: &JobStatus) -> Result<(), AuditError> {
+        let destination = serde_json::to_value(&job.destination).map_err(|e| AuditError::ExportFailed {
+            reason: format!("the destination could not be recorded: {e}"),
+        })?;
+        // The tenant's old jobs first, and no new job when that fails: a
+        // start that only inserted would store a row per request for ever.
+        sqlx::query(PRUNE_JOBS_SQL)
+            .bind(job.tenant_id)
+            .bind(STALE_AFTER_SECS)
+            .bind(KEPT_JOBS)
+            .execute(&self.pool)
+            .await
+            .map_err(db_error)?;
+        sqlx::query(INSERT_JOB_SQL)
+            .bind(job.job_id)
+            .bind(job.tenant_id)
+            .bind(job.status.as_str())
+            .bind(job.entries_exported as i64)
+            .bind(destination)
+            .bind(job.created_at)
+            .execute(&self.pool)
+            .await
+            .map(|_| ())
+            .map_err(db_error)
+    }
+
+    async fn set_running(&self, job_id: Uuid) -> Result<(), AuditError> {
+        sqlx::query("UPDATE audit_export_jobs SET status = 'running' WHERE job_id = $1 AND status = 'pending'")
+            .bind(job_id)
+            .execute(&self.pool)
+            .await
+            .map(|_| ())
+            .map_err(db_error)
+    }
+
+    async fn set_total(&self, job_id: Uuid, total: u64) -> Result<(), AuditError> {
+        sqlx::query("UPDATE audit_export_jobs SET total_entries = $2 WHERE job_id = $1")
+            .bind(job_id)
+            .bind(total as i64)
+            .execute(&self.pool)
+            .await
+            .map(|_| ())
+            .map_err(db_error)
+    }
+
+    async fn finish(&self, job_id: Uuid, outcome: Result<u64, String>) -> Result<(), AuditError> {
+        let (status, exported, error) = match outcome {
+            Ok(count) => (Status::Completed, Some(count as i64), None),
+            Err(reason) => (Status::Failed, None, Some(reason)),
+        };
+        sqlx::query(
+            "UPDATE audit_export_jobs SET status = $2, \
+             entries_exported = COALESCE($3, entries_exported), completed_at = NOW(), error = $4 \
+             WHERE job_id = $1",
+        )
+        .bind(job_id)
+        .bind(status.as_str())
+        .bind(exported)
+        .bind(error)
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(db_error)
+    }
+
+    async fn get(&self, job_id: Uuid) -> Result<Option<JobStatus>, AuditError> {
+        sqlx::query(FAIL_STALE_JOB_SQL)
+            .bind(job_id)
+            .bind(STALE_AFTER_SECS)
+            .bind(STALE_REASON)
+            .execute(&self.pool)
+            .await
+            .map_err(db_error)?;
+        let row: Option<JobRow> = sqlx::query_as(SELECT_JOB_SQL)
+            .bind(job_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_error)?;
+        row.map(job_of_row).transpose()
+    }
+}
+
+/// A stored row as the API answers it. A row this build cannot read (a
+/// status or destination it does not know) is an error, never a guess.
+#[allow(clippy::cast_sign_loss)]
+fn job_of_row(row: JobRow) -> Result<JobStatus, AuditError> {
+    let (job_id, tenant_id, status, exported, total, destination, created_at, completed_at, error) = row;
+    let status = Status::from_stored(&status).ok_or_else(|| AuditError::ExportFailed {
+        reason: format!("export job {job_id} has an unknown status {status:?}"),
+    })?;
+    let destination = serde_json::from_value(destination).map_err(|e| AuditError::ExportFailed {
+        reason: format!("export job {job_id} has an unreadable destination: {e}"),
+    })?;
+    Ok(JobStatus {
+        job_id,
+        tenant_id,
+        status,
+        entries_exported: exported.max(0) as u64,
+        total_entries: total.map(|t| t.max(0) as u64),
+        destination,
+        created_at,
+        completed_at,
+        error,
+    })
+}
+
+/// A job store in memory, for the tests of this module and of `main`.
+#[cfg(test)]
+#[derive(Default)]
+pub struct MemoryJobs {
+    jobs: tokio::sync::Mutex<std::collections::HashMap<Uuid, JobStatus>>,
+}
+
+#[cfg(test)]
+#[async_trait::async_trait]
+impl JobStore for MemoryJobs {
+    /// As [`PgJobs`]: the tenant's jobs that are over, the newest
+    /// [`KEPT_JOBS`] excepted, go first (no stale bound here: a test's job
+    /// is seconds old).
+    async fn insert(&self, job: &JobStatus) -> Result<(), AuditError> {
+        let mut jobs = self.jobs.lock().await;
+        let mut theirs: Vec<(DateTime<Utc>, Uuid, bool)> = jobs
+            .values()
+            .filter(|j| j.tenant_id == job.tenant_id)
+            .map(|j| (j.created_at, j.job_id, matches!(j.status, Status::Completed | Status::Failed)))
+            .collect();
+        theirs.sort_unstable();
+        theirs.reverse();
+        let kept = usize::try_from(KEPT_JOBS).expect("a small constant");
+        for (_, id, over) in theirs.into_iter().skip(kept) {
+            if over {
+                jobs.remove(&id);
+            }
+        }
+        jobs.insert(job.job_id, job.clone());
+        drop(jobs);
+        Ok(())
+    }
+
+    async fn set_running(&self, job_id: Uuid) -> Result<(), AuditError> {
+        if let Some(job) = self.jobs.lock().await.get_mut(&job_id) {
+            job.status = Status::Running;
+        }
+        Ok(())
+    }
+
+    async fn set_total(&self, job_id: Uuid, total: u64) -> Result<(), AuditError> {
+        if let Some(job) = self.jobs.lock().await.get_mut(&job_id) {
+            job.total_entries = Some(total);
+        }
+        Ok(())
+    }
+
+    async fn finish(&self, job_id: Uuid, outcome: Result<u64, String>) -> Result<(), AuditError> {
+        if let Some(job) = self.jobs.lock().await.get_mut(&job_id) {
+            job.completed_at = Some(Utc::now());
+            match outcome {
+                Ok(count) => {
+                    job.status = Status::Completed;
+                    job.entries_exported = count;
+                }
+                Err(reason) => {
+                    job.status = Status::Failed;
+                    job.error = Some(reason);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn get(&self, job_id: Uuid) -> Result<Option<JobStatus>, AuditError> {
+        Ok(self.jobs.lock().await.get(&job_id).cloned())
+    }
+}
+
 /// Manages asynchronous export jobs for the audit log.
 ///
-/// Each export runs as a background Tokio task. The manager tracks job
-/// statuses in memory (in production, this would be persisted to the
-/// database for resilience across restarts).
+/// Each export runs as a background Tokio task on the replica that was
+/// asked; its state is kept in a [`JobStore`] every replica reads.
 pub struct ExportManager<E: AuditExporter> {
     /// Reference to the audit log engine.
     audit_engine: Arc<E>,
-    /// In-memory job status map.
-    jobs: Arc<Mutex<HashMap<Uuid, JobStatus>>>,
+    /// Where the job states are kept.
+    jobs: Arc<dyn JobStore>,
 }
 
 impl<E: AuditExporter> ExportManager<E> {
     /// Creates a new export manager.
     #[must_use]
-    pub fn new(audit_engine: Arc<E>) -> Self {
-        Self {
-            audit_engine,
-            jobs: Arc::new(Mutex::new(HashMap::new())),
-        }
+    pub fn new(audit_engine: Arc<E>, jobs: Arc<dyn JobStore>) -> Self {
+        Self { audit_engine, jobs }
     }
 
     /// Starts an asynchronous export job and returns the job ID.
     ///
-    /// The actual export runs in a background Tokio task.
+    /// The job is recorded before its task starts, so that any replica
+    /// answers for it from the moment its id is handed out.
     ///
     /// # Errors
     ///
-    /// Returns [`AuditError::ExportFailed`] if the job cannot be started.
+    /// When the job cannot be recorded (nothing is started then).
     pub async fn start_export(&self, request: ExportRequest) -> Result<Uuid, AuditError> {
         let job_id = Uuid::new_v4();
         let now = Utc::now();
@@ -166,11 +476,7 @@ impl<E: AuditExporter> ExportManager<E> {
             completed_at: None,
             error: None,
         };
-
-        {
-            let mut jobs = self.jobs.lock().await;
-            jobs.insert(job_id, initial_status);
-        }
+        self.jobs.insert(&initial_status).await?;
 
         tracing::info!(
             job_id = %job_id,
@@ -194,7 +500,7 @@ impl<E: AuditExporter> ExportManager<E> {
                 after,
                 before,
                 &*engine,
-                &jobs,
+                &*jobs,
             )
             .await;
         });
@@ -202,18 +508,22 @@ impl<E: AuditExporter> ExportManager<E> {
         Ok(job_id)
     }
 
-    /// Returns the status of an export job.
+    /// Returns the status of an export job, `None` for an id no replica
+    /// recorded.
     ///
     /// # Errors
     ///
-    /// Returns [`AuditError::ExportFailed`] if the job ID is not found.
-    pub async fn get_job_status(&self, job_id: Uuid) -> Result<JobStatus, AuditError> {
-        let jobs = self.jobs.lock().await;
-        jobs.get(&job_id)
-            .cloned()
-            .ok_or_else(|| AuditError::ExportFailed {
-                reason: format!("Export job {job_id} not found"),
-            })
+    /// When the store cannot be read: never told as "not found".
+    pub async fn get_job_status(&self, job_id: Uuid) -> Result<Option<JobStatus>, AuditError> {
+        self.jobs.get(job_id).await
+    }
+}
+
+/// Logs a job state that could not be written; the job goes on, and a job
+/// left `running` by it is answered `failed` once stale.
+fn log_store_failure(job_id: Uuid, step: &str, result: Result<(), AuditError>) {
+    if let Err(e) = result {
+        tracing::error!(job_id = %job_id, step, error = %e, "the export job's state could not be written");
     }
 }
 
@@ -226,15 +536,9 @@ async fn run_export_task<E: AuditExporter>(
     after: Option<DateTime<Utc>>,
     before: Option<DateTime<Utc>>,
     engine: &E,
-    jobs: &Mutex<HashMap<Uuid, JobStatus>>,
+    jobs: &dyn JobStore,
 ) {
-    // Mark as running.
-    {
-        let mut jobs_guard = jobs.lock().await;
-        if let Some(job) = jobs_guard.get_mut(&job_id) {
-            job.status = Status::Running;
-        }
-    }
+    log_store_failure(job_id, "running", jobs.set_running(job_id).await);
 
     // Fetch entries. A read that failed fails the job, with the reason.
     let entries = match engine.get_raw_entries(tenant_id).await {
@@ -242,13 +546,7 @@ async fn run_export_task<E: AuditExporter>(
         Err(e) => {
             let reason = format!("the audit entries could not be read: {e}");
             tracing::error!(job_id = %job_id, tenant_id = %tenant_id, error = %reason, "Audit export failed");
-            let mut jobs_guard = jobs.lock().await;
-            if let Some(job) = jobs_guard.get_mut(&job_id) {
-                job.status = Status::Failed;
-                job.completed_at = Some(Utc::now());
-                job.error = Some(reason);
-            }
-            drop(jobs_guard);
+            log_store_failure(job_id, "failed", jobs.finish(job_id, Err(reason)).await);
             return;
         }
     };
@@ -260,45 +558,27 @@ async fn run_export_task<E: AuditExporter>(
 
     let total = filtered.len() as u64;
 
-    // Update total.
-    {
-        let mut jobs_guard = jobs.lock().await;
-        if let Some(job) = jobs_guard.get_mut(&job_id) {
-            job.total_entries = Some(total);
-        }
-    }
+    log_store_failure(job_id, "total", jobs.set_total(job_id, total).await);
 
     // Perform the export.
     let result = execute_export(destination, &filtered).await;
 
     // Update final status.
-    let mut jobs_guard = jobs.lock().await;
-    if let Some(job) = jobs_guard.get_mut(&job_id) {
-        match result {
-            Ok(count) => {
-                job.status = Status::Completed;
-                job.entries_exported = count;
-                job.completed_at = Some(Utc::now());
-                tracing::info!(
-                    job_id = %job_id,
-                    tenant_id = %tenant_id,
-                    entries = count,
-                    "Audit export completed"
-                );
-            }
-            Err(reason) => {
-                job.status = Status::Failed;
-                job.completed_at = Some(Utc::now());
-                job.error = Some(reason.clone());
-                tracing::error!(
-                    job_id = %job_id,
-                    tenant_id = %tenant_id,
-                    error = %reason,
-                    "Audit export failed"
-                );
-            }
-        }
+    match &result {
+        Ok(count) => tracing::info!(
+            job_id = %job_id,
+            tenant_id = %tenant_id,
+            entries = count,
+            "Audit export completed"
+        ),
+        Err(reason) => tracing::error!(
+            job_id = %job_id,
+            tenant_id = %tenant_id,
+            error = %reason,
+            "Audit export failed"
+        ),
     }
+    log_store_failure(job_id, "finish", jobs.finish(job_id, result).await);
 }
 
 // =============================================================================
@@ -467,7 +747,7 @@ mod tests {
     #[tokio::test]
     async fn test_start_export_returns_job_id() {
         let engine = test_engine();
-        let manager = ExportManager::new(engine);
+        let manager = ExportManager::new(engine, Arc::new(MemoryJobs::default()));
         let tenant_id = Uuid::new_v4();
 
         let request = ExportRequest {
@@ -499,7 +779,7 @@ mod tests {
                 .unwrap();
         }
 
-        let manager = ExportManager::new(engine);
+        let manager = ExportManager::new(engine, Arc::new(MemoryJobs::default()));
         let request = ExportRequest {
             tenant_id,
             destination: Destination::S3 {
@@ -521,7 +801,7 @@ mod tests {
         // reporting a completed upload. Asserting the refusal is the point:
         // this test previously certified that a no-op had exported three
         // entries.
-        let status = manager.get_job_status(job_id).await.unwrap();
+        let status = manager.get_job_status(job_id).await.unwrap().expect("the job is recorded");
         assert_eq!(status.status, Status::Failed);
         let error = status.error.expect("a failed job must carry a reason");
         assert!(
@@ -540,7 +820,7 @@ mod tests {
             .await
             .unwrap();
 
-        let manager = ExportManager::new(engine);
+        let manager = ExportManager::new(engine, Arc::new(MemoryJobs::default()));
         let request = ExportRequest {
             tenant_id,
             destination: Destination::Syslog {
@@ -559,7 +839,7 @@ mod tests {
 
         // Same as the S3 case: no syslog transport exists, so the job
         // fails rather than claiming to have shipped the entry.
-        let status = manager.get_job_status(job_id).await.unwrap();
+        let status = manager.get_job_status(job_id).await.unwrap().expect("the job is recorded");
         assert_eq!(status.status, Status::Failed);
         let error = status.error.expect("a failed job must carry a reason");
         assert!(
@@ -585,7 +865,7 @@ mod tests {
     /// 2026-10-03; the engine answered an empty list until 2026-10-05).
     #[tokio::test]
     async fn an_unreadable_log_fails_the_export_rather_than_exporting_nothing() {
-        let manager = ExportManager::new(Arc::new(UnreadableLog));
+        let manager = ExportManager::new(Arc::new(UnreadableLog), Arc::new(MemoryJobs::default()));
         let request = ExportRequest {
             tenant_id: Uuid::new_v4(),
             destination: Destination::Syslog {
@@ -600,7 +880,7 @@ mod tests {
         let job_id = manager.start_export(request).await.unwrap();
         tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
 
-        let status = manager.get_job_status(job_id).await.unwrap();
+        let status = manager.get_job_status(job_id).await.unwrap().expect("the job is recorded");
         assert_eq!(status.status, Status::Failed);
         assert_eq!(status.total_entries, None, "a failed read counted entries");
         let error = status.error.expect("a failed job carries its reason");
@@ -608,19 +888,122 @@ mod tests {
         assert!(error.contains("connection refused"), "{error}");
     }
 
+    /// API-1: a job started by one replica is answered by another that
+    /// shares its store, as the two audit-svc replicas share the database.
+    /// To watch it fail: give the second manager a store of its own.
+    #[tokio::test]
+    async fn a_job_started_on_one_replica_is_answered_by_the_other() {
+        let store: Arc<dyn JobStore> = Arc::new(MemoryJobs::default());
+        let first = ExportManager::new(test_engine(), Arc::clone(&store));
+        let second = ExportManager::new(test_engine(), Arc::clone(&store));
+        let request = ExportRequest {
+            tenant_id: Uuid::new_v4(),
+            destination: Destination::Syslog {
+                host: "syslog.example.com".to_string(),
+                port: 514,
+                use_tls: true,
+                facility: None,
+            },
+            after: None,
+            before: None,
+        };
+        let job_id = first.start_export(request).await.unwrap();
+        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+        let status = second
+            .get_job_status(job_id)
+            .await
+            .unwrap()
+            .expect("the other replica does not know the job");
+        assert_eq!(status.job_id, job_id);
+        assert_eq!(status.status, Status::Failed, "{status:?}");
+    }
+
+    /// The pruning statement deletes only one tenant's jobs, only those
+    /// that are over, never one of its newest, and runs before the insert:
+    /// read from the text, the statement itself being run by
+    /// `pg_integration_export_jobs_are_read_by_every_replica`. To watch it
+    /// fail: remove the `PRUNE_JOBS_SQL` query from `PgJobs::insert`.
+    #[test]
+    fn a_start_prunes_the_tenant_s_old_jobs_first() {
+        assert!(PRUNE_JOBS_SQL.starts_with("DELETE FROM audit_export_jobs WHERE tenant_id = $1 AND ("), "{PRUNE_JOBS_SQL}");
+        assert!(PRUNE_JOBS_SQL.contains("status IN ('completed', 'failed') OR created_at <"), "a running job deleted");
+        assert!(PRUNE_JOBS_SQL.contains("ORDER BY created_at DESC, job_id LIMIT $3"), "not the newest kept");
+        assert_eq!(PRUNE_JOBS_SQL.matches("tenant_id = $1").count(), 2, "another tenant's jobs ranked or deleted");
+        let file = include_str!("export.rs");
+        let start = file.find("impl JobStore for PgJobs").expect("the store");
+        let body = &file[start..start + file[start..].find("async fn set_running").expect("the next method")];
+        let prune = body.find("sqlx::query(PRUNE_JOBS_SQL)").expect("a start that prunes nothing");
+        let insert = body.find("sqlx::query(INSERT_JOB_SQL)").expect("the insert");
+        assert!(prune < insert, "the job is recorded before the old ones go");
+        assert!(body[prune..insert].contains(".bind(KEPT_JOBS)") && body[prune..insert].contains("map_err(db_error)?"));
+        assert_eq!(KEPT_JOBS, 200);
+    }
+
+    /// The store of the tests keeps what the real one keeps: past
+    /// [`KEPT_JOBS`], a tenant's oldest finished job is gone and answered as
+    /// unknown, a job still running stays, another tenant's is untouched.
+    #[tokio::test]
+    async fn the_oldest_finished_jobs_of_a_tenant_are_not_kept() {
+        let store = MemoryJobs::default();
+        let (tenant, other) = (Uuid::new_v4(), Uuid::new_v4());
+        let job = |tenant_id: Uuid, age: i64| JobStatus {
+            job_id: Uuid::new_v4(),
+            tenant_id,
+            status: Status::Pending,
+            entries_exported: 0,
+            total_entries: None,
+            destination: Destination::Syslog {
+                host: "syslog.example.com".to_string(),
+                port: 514,
+                use_tls: true,
+                facility: None,
+            },
+            created_at: Utc::now() - chrono::Duration::seconds(age),
+            completed_at: None,
+            error: None,
+        };
+        let (oldest, running, theirs) = (job(tenant, 10_000), job(tenant, 9_000), job(other, 10_000));
+        for j in [&oldest, &running, &theirs] {
+            store.insert(j).await.unwrap();
+        }
+        store.finish(oldest.job_id, Ok(0)).await.unwrap();
+        store.finish(theirs.job_id, Ok(0)).await.unwrap();
+        for n in 0..KEPT_JOBS {
+            let newer = job(tenant, 1_000 - n);
+            store.insert(&newer).await.unwrap();
+            store.finish(newer.job_id, Ok(0)).await.unwrap();
+        }
+        store.insert(&job(tenant, 0)).await.unwrap();
+        assert!(store.get(oldest.job_id).await.unwrap().is_none(), "a finished job past the newest ones is kept");
+        assert!(store.get(running.job_id).await.unwrap().is_some(), "a job being run was deleted");
+        assert!(store.get(theirs.job_id).await.unwrap().is_some(), "another tenant's job was deleted");
+    }
+
+    /// The stored status is the JSON one, both ways, so that the CHECK of
+    /// `audit_export_jobs` and the API's values are one list.
+    #[test]
+    fn the_stored_status_is_the_json_status() {
+        for status in [Status::Pending, Status::Running, Status::Completed, Status::Failed] {
+            let json = serde_json::to_value(&status).unwrap();
+            assert_eq!(json, status.as_str());
+            assert_eq!(Status::from_stored(status.as_str()), Some(status));
+        }
+        assert_eq!(Status::from_stored("done"), None);
+    }
+
     #[tokio::test]
     async fn test_get_nonexistent_job_returns_error() {
         let engine = test_engine();
-        let manager = ExportManager::new(engine);
+        let manager = ExportManager::new(engine, Arc::new(MemoryJobs::default()));
 
         let result = manager.get_job_status(Uuid::new_v4()).await;
-        assert!(result.is_err());
+        assert!(matches!(result, Ok(None)), "{result:?}");
     }
 
     #[tokio::test]
     async fn test_export_empty_log() {
         let engine = test_engine();
-        let manager = ExportManager::new(engine);
+        let manager = ExportManager::new(engine, Arc::new(MemoryJobs::default()));
         let tenant_id = Uuid::new_v4();
 
         let request = ExportRequest {
@@ -643,7 +1026,7 @@ mod tests {
         // nothing to upload, so nothing was lost - but the destination is
         // still not implemented, and a `Completed` job is exactly the
         // signal an operator would read as "the export works".
-        let status = manager.get_job_status(job_id).await.unwrap();
+        let status = manager.get_job_status(job_id).await.unwrap().expect("the job is recorded");
         assert_eq!(status.status, Status::Failed);
         assert!(status.error.is_some());
     }

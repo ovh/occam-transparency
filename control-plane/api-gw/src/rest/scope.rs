@@ -52,6 +52,33 @@ pub struct TenantFilter {
     pub tenant_id: Option<Uuid>,
 }
 
+/// Query string of a listing that answers one page of at most a stated
+/// number of rows (API-4, review of 2026-12-05): the certificates, the
+/// durable revocations and the enrolment credentials. Until then each was a
+/// fixed window onto its newest rows (100, 100, 500), with no way to reach
+/// an older one and nothing saying the list was cut.
+#[derive(Debug, Deserialize)]
+pub struct PageFilter {
+    /// Narrow an admin's fleet-wide listing to one tenant.
+    ///
+    /// Ignored for everyone else - see [`listing_scope`].
+    pub tenant_id: Option<Uuid>,
+    /// Rows to return; the listing's default when absent, cut to its maximum.
+    pub limit: Option<i64>,
+    /// Rows to skip.
+    #[serde(default)]
+    pub offset: i64,
+}
+
+impl PageFilter {
+    /// The `(limit, offset)` to bind: `limit` within `1..=max` (`default`
+    /// when absent), `offset` at least 0.
+    #[must_use]
+    pub fn bounds(&self, default: i64, max: i64) -> (i64, i64) {
+        (self.limit.unwrap_or(default).clamp(1, max), self.offset.max(0))
+    }
+}
+
 /// The tenant a listing should be restricted to, or `None` for all of them.
 ///
 /// - A non-admin always gets their own tenant, whatever they asked for. The
@@ -125,6 +152,19 @@ pub fn is_operator_on_other_tenant(identity: Option<&AuthIdentity>, owner: Uuid)
 mod tests {
     use super::*;
     use crate::middleware::auth::ActorKind;
+
+    /// A page's bounds: the default when no `limit` is named, never more
+    /// than the maximum nor fewer than one row, never a negative offset.
+    /// To watch it fail: drop the `clamp` of `PageFilter::bounds`.
+    #[test]
+    fn a_page_is_held_to_its_default_and_its_maximum() {
+        let page = |limit, offset| PageFilter { tenant_id: None, limit, offset };
+        assert_eq!(page(None, 0).bounds(100, 500), (100, 0));
+        assert_eq!(page(Some(250), 300).bounds(100, 500), (250, 300));
+        assert_eq!(page(Some(10_000), 0).bounds(100, 500), (500, 0), "a limit past the maximum");
+        assert_eq!(page(Some(0), 0).bounds(100, 500), (1, 0));
+        assert_eq!(page(Some(-5), -7).bounds(100, 500), (1, 0), "a negative limit or offset");
+    }
 
     #[test]
     fn only_an_administrator_on_another_tenant_is_the_operator() {

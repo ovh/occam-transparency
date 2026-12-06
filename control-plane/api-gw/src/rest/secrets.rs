@@ -645,6 +645,16 @@ async fn store_secret(
     else {
         return gpu_requirement_lowered();
     };
+    // The tenant's ceiling of secrets (SEC-QUOTA-1), counted here before
+    // the entry, without the tenant's lock: a secret stored again under its
+    // name adds nothing. The lock is taken after the entry, below, so that
+    // the tenant's other stores do not wait for it, each on a connection,
+    // while audit-svc answers.
+    if let Err(refusal) =
+        crate::rest::quota::precheck(&mut *tx, tenant_id, crate::rest::quota::Adding::Secret(&name)).await
+    {
+        return *refusal;
+    }
 
     // Written before the row, like every audited action since 2026-09-28:
     // without its entry the secret is not stored.
@@ -659,6 +669,13 @@ async fn store_secret(
     .is_err()
     {
         return crate::rest::audit_unavailable();
+    }
+    // The count again, under the tenant's lock, held from here to the
+    // commit. Two stores of new names that cross the ceiling together are
+    // both past the first count: the one refused here leaves an entry that
+    // describes its request.
+    if let Err(refusal) = crate::rest::quota::check(&mut tx, tenant_id, crate::rest::quota::Adding::Secret(&name)).await {
+        return *refusal;
     }
 
     let result = match sqlx::query(STORE_SECRET_SQL)

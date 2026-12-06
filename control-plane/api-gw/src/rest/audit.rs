@@ -670,6 +670,15 @@ async fn export_status(
     if resp.status() == StatusCode::NOT_FOUND {
         return not_found();
     }
+    // Its job store (the database since API-1) unreadable: unavailable, and
+    // retried, never told as a missing job or a server fault.
+    if resp.status() == StatusCode::SERVICE_UNAVAILABLE {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            OccamErrorCode::KmsUnavailable,
+            "Audit service temporarily unavailable",
+        );
+    }
     if !resp.status().is_success() {
         tracing::error!(status = %resp.status(), "audit-svc export status refused");
         return error_response(
@@ -1807,6 +1816,31 @@ mod audit_svc_wire_tests {
         assert_eq!(poll(admin(), Some(owner())).await, StatusCode::OK);
         assert_eq!(poll(admin(), Some(stranger())).await, StatusCode::NOT_FOUND);
         assert_eq!(poll(admin(), None).await, StatusCode::OK);
+    }
+
+    /// audit-svc answering 503 for a job (its job store unreadable) is a
+    /// `503 OCCAM_ERR_012` here, to be retried: never the 404 of a job
+    /// nobody started, nor a 500. To watch it fail: remove the
+    /// `SERVICE_UNAVAILABLE` arm of `export_status`.
+    #[tokio::test]
+    async fn an_export_job_whose_store_is_unreadable_is_a_503() {
+        let app = axum::Router::new().fallback(|| async { StatusCode::SERVICE_UNAVAILABLE });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("a local port binds");
+        let url = format!("http://{}", listener.local_addr().expect("a bound address"));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let mut s = state(AuditClient::accept_all(), "", Arc::new(MockKmsClient::new()));
+        s.audit_svc_url = url;
+        let response = export_status(
+            State(s),
+            Extension(TenantCtx { tenant_id: owner() }),
+            Some(Extension(tenant(owner()))),
+            Query(TenantFilter { tenant_id: None }),
+            Path(JOB.parse().unwrap()),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body_json(response).await["error_code"], "OCCAM_ERR_012");
     }
 
     // ── 3. filtered, complete exports ────────────────────────────────────

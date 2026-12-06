@@ -152,7 +152,7 @@ fn parse_args() -> Result<Args, String> {
 /// The Cloud Hypervisor launch's transcript (CH-1), from the same inputs.
 fn run_cloud_hypervisor(args: &Args, firmware: &[u8]) -> Result<String, String> {
     if args.vcpu_type_given {
-        return Err("--vcpu-type with --vmm cloud-hypervisor: that launch's save areas carry rdx 0,                     so no CPU model enters its measurement"
+        return Err("--vcpu-type with --vmm cloud-hypervisor: that launch's save areas carry rdx 0, so no CPU model enters its measurement"
             .to_owned());
     }
     let kernel_sha256 = args.kernel.as_deref().map(sha256_file).transpose()?;

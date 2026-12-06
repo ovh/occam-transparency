@@ -319,7 +319,8 @@ pub struct MailTestOutcome {
     pub sent: bool,
     /// One of [`ERROR_KINDS`] when not.
     pub error_kind: Option<String>,
-    /// What the server or the client said, clipped; never a credential.
+    /// The fixed sentence of that kind ([`failure_sentence`]), never what
+    /// the server or the client said: the detail is in the service log.
     pub message: Option<String>,
 }
 
@@ -392,6 +393,36 @@ impl PasswordFate {
     }
 }
 
+/// Why a name is refused as the SMTP server of new settings, `None` when it
+/// is taken. The control plane connects to that name on an administrator's
+/// word and says how the connection ended, so a name of the control plane's
+/// own network would make the test route a probe of it: an IP address in
+/// any spelling (the last label of a DNS name starts with a letter, the last
+/// part of an address never does, decimal, octal or `0x`), a single-label
+/// name, `localhost` and the cluster's service names (`.svc`,
+/// `.cluster.local`) are refused. What this does not see: a name that
+/// resolves to an internal address, and a `<service>.<namespace>` pair a
+/// pod's resolver completes from its search list.
+#[must_use]
+pub fn smtp_host_problem(host: &str) -> Option<&'static str> {
+    if !hostname_ok(host) {
+        return Some("smtp_host: a host name (letters, digits, dots and dashes)");
+    }
+    let name = host.to_ascii_lowercase();
+    let labels: Vec<&str> = name.split('.').collect();
+    let last = labels.last().copied().unwrap_or_default();
+    if labels.len() < 2 || labels.iter().any(|l| l.is_empty()) {
+        return Some("smtp_host: a fully qualified DNS name (a single-label name is refused)");
+    }
+    if !last.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
+        return Some("smtp_host: a DNS name, not an IP address");
+    }
+    if last == "localhost" || last == "svc" || name.ends_with(".cluster.local") {
+        return Some("smtp_host: a name of the control plane's own network (localhost, .svc, .cluster.local) is refused");
+    }
+    None
+}
+
 /// Why a change is refused, or what it does to the password. `previous` is
 /// the settings in force when enabled.
 ///
@@ -407,8 +438,8 @@ pub fn settings_problem(req: &MailSettingsRequest, previous: Option<&StoredSetti
     if !is_address(&req.from) {
         return Err("from: one address".into());
     }
-    if !hostname_ok(&req.smtp_host) {
-        return Err("smtp_host: a host name (letters, digits, dots and dashes)".into());
+    if let Some(problem) = smtp_host_problem(&req.smtp_host) {
+        return Err(problem.into());
     }
     if req.smtp_port == 0 {
         return Err("smtp_port: 1 to 65535".into());
@@ -758,13 +789,20 @@ pub fn report_mail(report: &serde_json::Value, reasons: &[String], fresh: &[Stri
     lines.extend([
         String::new(),
         "On the control-plane host, as root:".into(),
-        "  python3 /usr/local/lib/occam/bulletin-watch.py status".into(),
-        "  python3 /usr/local/lib/occam/bulletin-watch.py propose-diff /var/lib/occam-bulletin-watch/proposals/<ID>.json".into(),
+        format!("  {HOST_COMMAND} status"),
+        format!("  {HOST_COMMAND} propose-diff /var/lib/occam-bulletin-watch/proposals/<ID>.json"),
         "Runbook: docs/operations/bulletin-watch.md. Nothing here changed the baseline or the floor.".into(),
         "Sent by the control plane (its mail settings, Firmware posture page).".into(),
     ]);
     (subject, lines.join("\n") + "\n")
 }
+
+/// The command the mails tell the operator to type on the control-plane
+/// host: the one `tools/bulletin-watch.py install` writes on root's PATH
+/// (its `COMMAND`), which runs the installed copy with its arguments. The
+/// mails named `python3` and the installed copy's path before it existed;
+/// a test below holds the name to the tool's.
+pub const HOST_COMMAND: &str = "occam-bulletin-watch";
 
 /// The mail of a lateness episode.
 #[must_use]
@@ -788,7 +826,7 @@ pub fn late_mail(newest: Option<(DateTime<Utc>, &str)>, cockpit: Option<&str>) -
         "On the control-plane host, as root:".to_owned(),
         "  systemctl status occam-bulletin-watch.service occam-bulletin-watch.timer".to_owned(),
         "  journalctl -u occam-bulletin-watch.service -n 50".to_owned(),
-        "  python3 /usr/local/lib/occam/bulletin-watch.py status".to_owned(),
+        format!("  {HOST_COMMAND} status"),
         "Runbook: docs/operations/bulletin-watch.md. This mail is sent once per episode.".to_owned(),
     ]);
     (subject, lines.join("\n") + "\n")
@@ -841,6 +879,38 @@ pub struct MailError {
 impl MailError {
     fn new(kind: &'static str, message: impl std::fmt::Display) -> Self {
         Self { kind, message: clip(&message.to_string(), 300) }
+    }
+}
+
+/// What a failed send is answered, by its kind: a fixed sentence, never the
+/// peer's words. The test route answered the SMTP server's or the client's
+/// own text until 2026-12-06, which told an administrator's caller what
+/// listens on a host and port of the control plane's network. The text is
+/// logged with the send's id by [`send_claimed`].
+#[must_use]
+pub fn failure_sentence(kind: &str) -> &'static str {
+    match kind {
+        "connect" => "The SMTP server could not be reached",
+        "tls" => "The TLS session with the SMTP server could not be established",
+        "auth" => "The SMTP server refused the login",
+        "send" => "The SMTP server did not take the message",
+        "config" => "The mail settings in force cannot be used",
+        "kms" => "The stored password could not be opened",
+        _ => "The mail was not sent",
+    }
+}
+
+/// The answer to a test, from the send's outcome: the kind and its fixed
+/// sentence.
+#[must_use]
+pub fn test_outcome(outcome: &Result<(), MailError>) -> MailTestOutcome {
+    match outcome {
+        Ok(()) => MailTestOutcome { sent: true, error_kind: None, message: None },
+        Err(e) => MailTestOutcome {
+            sent: false,
+            error_kind: Some(e.kind.to_owned()),
+            message: Some(failure_sentence(e.kind).to_owned()),
+        },
     }
 }
 
@@ -1389,11 +1459,7 @@ async fn test(State(state): State<AppState>, identity: axum::Extension<AuthIdent
     };
     let (subject, body) = test_mail(now, cockpit_url(&state.issuer).as_deref());
     let outcome = send_claimed(&state, &settings, send_id, &subject, body).await;
-    let v = match outcome {
-        Ok(()) => MailTestOutcome { sent: true, error_kind: None, message: None },
-        Err(e) => MailTestOutcome { sent: false, error_kind: Some(e.kind.to_owned()), message: Some(e.message) },
-    };
-    (StatusCode::OK, Json(v)).into_response()
+    (StatusCode::OK, Json(test_outcome(&outcome))).into_response()
 }
 
 #[cfg(test)]
@@ -1475,6 +1541,70 @@ mod tests {
             change(&mut r);
             assert!(settings_problem(&r, None).is_err(), "{what} was taken");
         }
+    }
+
+    /// The SMTP server of new settings is a public DNS name: an address in
+    /// any spelling, a single-label name, `localhost` and the cluster's
+    /// service names are refused before anything is sealed or written, so
+    /// the test route cannot be pointed at the control plane's own network.
+    #[test]
+    fn an_smtp_host_that_is_an_address_or_an_internal_name_is_refused() {
+        for bad in [
+            "10.0.0.1",
+            "127.0.0.1",
+            "169.254.169.254",
+            "0x7f.0.0.1",
+            "0177.0.0.1",
+            "2130706433",
+            "127.1",
+            "localhost",
+            "LOCALHOST",
+            "smtp",
+            "mail.localhost",
+            "smtp.mail.svc",
+            "smtp.mail.svc.cluster.local",
+            "SMTP.Mail.SVC.Cluster.Local",
+            "kubernetes.default.svc",
+            "occam-db-rw.occam.svc.cluster.local",
+            "relay.cluster.local",
+        ] {
+            let mut r = req();
+            r.smtp_host = bad.into();
+            assert!(smtp_host_problem(bad).is_some(), "{bad} was taken");
+            assert!(settings_problem(&r, None).is_err(), "{bad} was taken by the settings");
+        }
+        for good in ["smtp.example.com", "SMTP.Example.COM", "mail-1.example.co.uk", "mx.xn--p1ai", "smtp.svc.example.com"] {
+            let mut r = req();
+            r.smtp_host = good.into();
+            assert_eq!(smtp_host_problem(good), None, "{good}");
+            assert!(settings_problem(&r, None).is_ok(), "{good} was refused by the settings");
+        }
+    }
+
+    /// A failed test answers its kind and that kind's fixed sentence, never
+    /// what the peer said: the text of an SMTP banner, a refused login or a
+    /// connection error stays in the log. Each kind has its own sentence,
+    /// and the handler answers through `test_outcome` only.
+    #[test]
+    fn a_failed_test_answers_a_fixed_sentence_never_the_peers_text() {
+        let peer = "permanent error (535): 5.7.8 internal-relay-7.cluster.local says no";
+        for kind in ERROR_KINDS {
+            let v = test_outcome(&Err(MailError::new(kind, peer)));
+            assert!(!v.sent);
+            assert_eq!(v.error_kind.as_deref(), Some(kind));
+            assert_eq!(v.message.as_deref(), Some(failure_sentence(kind)));
+            let body = serde_json::to_string(&v).expect("a body");
+            assert!(!body.contains("535") && !body.contains("internal-relay"), "{body}");
+        }
+        let sentences: std::collections::BTreeSet<&str> = ERROR_KINDS.iter().map(|k| failure_sentence(k)).collect();
+        assert_eq!(sentences.len(), ERROR_KINDS.len(), "a sentence per kind");
+        assert!(!sentences.contains(failure_sentence("anything else")));
+        let sent = test_outcome(&Ok(()));
+        assert!(sent.sent && sent.error_kind.is_none() && sent.message.is_none());
+        let src = include_str!("tcb_watch_mail.rs");
+        let handlers = &src[..src.find("mod tests {").expect("the tests")];
+        assert!(handlers.contains("(StatusCode::OK, Json(test_outcome(&outcome))).into_response()"));
+        assert!(!handlers.contains("message: Some(e.message)"), "the peer's text answered");
     }
 
     /// TCB-POSTURE Q9c: the stored password is kept for the same host and
@@ -1680,6 +1810,27 @@ mod tests {
         assert_eq!(hello_name("http://x"), "localhost");
         let (s, b) = late_mail(None, None);
         assert!(s.contains("late") && b.contains("has ever reached the control plane"), "{b}");
+    }
+
+    /// Both mails name the command the watch's install writes on the host,
+    /// read from the tool itself, and never the installed copy's path.
+    #[test]
+    fn the_mails_name_the_command_the_install_writes() {
+        let tool = include_str!("../../../../tools/bulletin-watch.py");
+        let command = format!("COMMAND = \"/usr/local/bin/{HOST_COMMAND}\"");
+        assert!(tool.lines().any(|line| line == command), "the tool's COMMAND moved");
+        let report = serde_json::json!({ "state": "proposals_pending", "proposals_pending": 1,
+                                         "proposals": [{ "id": "AMD-SB-3059", "kind": "revision" }] });
+        let (_, alert) = report_mail(&report, &[], &[], None);
+        let (_, late) = late_mail(None, None);
+        for body in [&alert, &late] {
+            assert!(body.lines().any(|line| line == "  occam-bulletin-watch status"), "{body}");
+            assert!(!body.contains("python3") && !body.contains("/usr/local/lib/occam"), "{body}");
+        }
+        assert!(
+            alert.lines().any(|line| line == "  occam-bulletin-watch propose-diff /var/lib/occam-bulletin-watch/proposals/<ID>.json"),
+            "{alert}"
+        );
     }
 
     /// TCB-POSTURE Q9c: who sends, and the last of each outcome.

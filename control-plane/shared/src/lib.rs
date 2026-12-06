@@ -213,6 +213,7 @@ pub mod kms_envelope;
 pub mod metrics;
 pub mod telemetry;
 pub mod tenant_crypto;
+pub mod tenant_quota;
 pub mod tenant_key_migration;
 pub mod tenant_region;
 pub mod tls;

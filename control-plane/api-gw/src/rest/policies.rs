@@ -1275,14 +1275,44 @@ async fn create_policy(
         identity.as_ref().map(|e| &e.0),
         tenant_ctx.tenant_id,
     );
+    // The tenant's ceilings (SEC-QUOTA-1): its policies and, with an
+    // allowlist, its allowlist bytes, counted here before the entry,
+    // without a lock, and again under the tenant's locks in the transaction
+    // of the INSERT.
+    let allowlist = columns
+        .k8s_allowlist
+        .as_deref()
+        .map(|list| crate::rest::quota::Adding::Allowlist { policy: id, bytes: list.len() });
+    if let Err(refusal) = crate::rest::quota::precheck(&state.db, tenant_id, crate::rest::quota::Adding::Policy).await {
+        return *refusal;
+    }
+    if let Some(adding) = allowlist {
+        if let Err(refusal) = crate::rest::quota::precheck(&state.db, tenant_id, adding).await {
+            return *refusal;
+        }
+    }
     if require_policy_entry(&state, actor.clone(), tenant_id, AuditAction::PolicyCreated, id)
         .await
         .is_err()
     {
         return crate::rest::audit_unavailable();
     }
+    // The locks only now, the entry accepted: nothing but the database is
+    // asked between them and the commit.
+    let mut tx = match state.db.begin().await {
+        Ok(tx) => tx,
+        Err(e) => return crate::rest::read_unavailable("tenant's policies", &e),
+    };
+    if let Err(refusal) = crate::rest::quota::check(&mut tx, tenant_id, crate::rest::quota::Adding::Policy).await {
+        return *refusal;
+    }
+    if let Some(adding) = allowlist {
+        if let Err(refusal) = crate::rest::quota::check(&mut tx, tenant_id, adding).await {
+            return *refusal;
+        }
+    }
 
-    let result = insert_policy_row(&state.db, NewPolicyRow {
+    let result = match insert_policy_row(&mut *tx, NewPolicyRow {
         id,
         tenant_id,
         body: &body,
@@ -1290,7 +1320,11 @@ async fn create_policy(
         created_by: &actor.id,
         now,
     })
-    .await;
+    .await
+    {
+        Ok(row) => tx.commit().await.map(|()| row),
+        Err(e) => Err(e),
+    };
 
     match result {
         Ok(_) => {
@@ -1820,14 +1854,35 @@ async fn update_policy(
         identity.as_ref().map(|e| &e.0),
         tenant_ctx.tenant_id,
     );
+    // An allowlist written counts toward the tenant's allowlist bytes
+    // (SEC-QUOTA-1), the one it replaces excepted: counted here before the
+    // entry, without a lock, and again under the tenant's lock in the
+    // transaction of the UPDATE. Absent or cleared, it adds nothing.
+    let allowlist = columns.k8s_allowlist.as_deref().map_or(0, <[u8]>::len);
+    let adding = crate::rest::quota::Adding::Allowlist { policy: id, bytes: allowlist };
+    if let Err(refusal) = crate::rest::quota::precheck(&state.db, owner_tenant, adding).await {
+        return *refusal;
+    }
     if require_policy_entry(&state, actor, owner_tenant, AuditAction::PolicyUpdated, id)
         .await
         .is_err()
     {
         return crate::rest::audit_unavailable();
     }
+    // The lock only now, the entry accepted: nothing but the database is
+    // asked between it and the commit.
+    let mut tx = match state.db.begin().await {
+        Ok(tx) => tx,
+        Err(e) => return crate::rest::read_unavailable("tenant's policies", &e),
+    };
+    if let Err(refusal) = crate::rest::quota::check(&mut tx, owner_tenant, adding).await {
+        return *refusal;
+    }
 
-    let result = update_policy_row(&state.db, id, scope, &body, &columns, now).await;
+    let result = match update_policy_row(&mut *tx, id, scope, &body, &columns, now).await {
+        Ok(row) => tx.commit().await.map(|()| row),
+        Err(e) => Err(e),
+    };
 
     match result {
         Ok(Some(row)) => updated_policy_response(row, body),
@@ -1862,7 +1917,10 @@ struct NewPolicyRow<'a> {
 /// The `INSERT` of `POST /policies`, its binds positional: a column added in
 /// the middle would write every following value into the wrong column
 /// without erroring, so new columns go last.
-async fn insert_policy_row(db: &sqlx::PgPool, row: NewPolicyRow<'_>) -> Result<IdRow, sqlx::Error> {
+async fn insert_policy_row<'e, E>(db: E, row: NewPolicyRow<'_>) -> Result<IdRow, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
     sqlx::query_as(
         "INSERT INTO policies \
           (id, tenant_id, name, tee_types, mrenclave_whitelist_enc, mrsigner_whitelist_enc, \
@@ -1923,14 +1981,17 @@ async fn insert_policy_row(db: &sqlx::PgPool, row: NewPolicyRow<'_>) -> Result<I
 /// The `UPDATE` of `PUT /policies/:id`, beside its binds for the same reason
 /// as [`insert_policy_row`]. `columns` is what `policy_columns` checked, the
 /// three GPU switches resolved against the row's (lot B300-07/08).
-async fn update_policy_row(
-    db: &sqlx::PgPool,
+async fn update_policy_row<'e, E>(
+    db: E,
     id: Uuid,
     scope: Option<Uuid>,
     body: &UpdatePolicyRequest,
     columns: &PolicyColumns,
     now: DateTime<Utc>,
-) -> Result<Option<PolicyRow>, sqlx::Error> {
+) -> Result<Option<PolicyRow>, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
     sqlx::query_as(
         "UPDATE policies SET name = $1, tee_types = $2::TEXT[], tcb_policy = $3, \
          attestation_ttl_secs = $4, cert_ttl_secs = $5, gpu_required = $6, \
@@ -2579,7 +2640,7 @@ mod tests {
         );
         assert_eq!(handler.matches("policy_columns(").count(), 1, "a second resolution in update_policy");
         assert!(
-            handler.contains(concat!("update_policy_row(&state.db, id, scope, ", "&body, &columns, now)")),
+            handler.contains(concat!("update_policy_row(&mut *tx, id, scope, ", "&body, &columns, now)")),
             "update_policy writes something other than what it checked"
         );
     }

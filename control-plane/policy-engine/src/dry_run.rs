@@ -18,7 +18,10 @@ use uuid::Uuid;
 
 use crate::gpu_policy;
 use crate::pg_store::PgPolicyStore;
-use crate::policy::{PolicyDetail, PolicyStore, VerificationResult};
+#[cfg(test)]
+use crate::policy::PolicyStore;
+use crate::policy::{PolicyDetail, VerificationResult};
+#[cfg(test)]
 use occam_shared::kms_client::KmsClient;
 use occam_shared::PolicyError;
 
@@ -26,8 +29,8 @@ use occam_shared::PolicyError;
 ///
 /// This crate has two stores with byte-identical `get` and `evaluate`
 /// signatures and no trait between them: `PgPolicyStore`, which runs in
-/// production, and `PolicyStore`, which is in-memory and is what the tests
-/// use. `execute_dry_run` was narrowed to the concrete PostgreSQL type,
+/// production, and `PolicyStore`, which is in-memory, is what the tests
+/// use and exists under `#[cfg(test)]` only (since 2026-12-05). `execute_dry_run` was narrowed to the concrete PostgreSQL type,
 /// which is why its own tests stopped compiling against the other one.
 ///
 /// The missing abstraction was not only a compilation problem. Nothing
@@ -73,6 +76,7 @@ impl PolicyEvaluator for PgPolicyStore {
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::use_self)] // same reasoning as the impl above
 #[async_trait::async_trait]
 impl<K: KmsClient + Send + Sync> PolicyEvaluator for PolicyStore<K> {

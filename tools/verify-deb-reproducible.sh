@@ -126,7 +126,7 @@ note "compiling (this takes a few minutes)"
     [ "${local_cargo_home}" = "${build_cargo_home}" ] \
         || remap_home="--remap-path-prefix=${local_cargo_home}=${build_cargo_home}"
     RUSTFLAGS="--remap-path-prefix=${work}/src=/build/occam ${remap_home}" \
-        cargo build --release -p occam-agent >/dev/null
+        cargo build --release --locked -p occam-agent >/dev/null
 )
 
 # Reassemble the package. The layout, the control file and the determinism

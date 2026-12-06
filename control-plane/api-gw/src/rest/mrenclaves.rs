@@ -619,6 +619,11 @@ async fn add_mrenclave(
              was computed from (an image digest, a build id, a tag)",
         );
     }
+    // The service's own sentences are the service's alone: before the entry,
+    // before any write.
+    if let Some(message) = source_ref.and_then(caller_source_ref_refusal) {
+        return error_response(StatusCode::BAD_REQUEST, OccamErrorCode::ValidationFailed, message);
+    }
 
     // The entry before the write, and no write without it (2026-09-28: an
     // audit entry is mandatory). Until then it was written only when a row
@@ -629,13 +634,21 @@ async fn add_mrenclave(
         identity.as_ref().map(|e| &e.0),
         tenant_ctx.tenant_id,
     );
+    // The tenant's ceiling of measurements (SEC-QUOTA-1), counted here
+    // before the entry, without a lock, and again under the tenant's lock in
+    // the transaction of the write (`store_registered`): a value registered
+    // again adds nothing.
+    if let Err(refusal) =
+        crate::rest::quota::precheck(&state.db, tenant_id, crate::rest::quota::Adding::Measurement(&bytes)).await
+    {
+        return *refusal;
+    }
     let entry = approval_entry(tenant_id, actor, &bytes, body.source, source_ref, None);
     if state.audit_client.require(entry).await.is_err() {
         return crate::rest::audit_unavailable();
     }
 
-    let result = store_registered(&state, tenant_id, &bytes, body.source.as_str(), source_ref)
-        .await;
+    let result = store_registered(&state, tenant_id, &bytes, body.source.as_str(), source_ref).await;
 
     match result {
         Ok(rows_written) => {
@@ -963,6 +976,39 @@ fn computed_response(
 /// names no firmware, and [`firmware_sha256_of`] answers `None` for it.
 pub const FIRMWARE_SHA256_MARKER: &str = "OVMF sha256 ";
 
+/// What every `source_ref` this service writes itself opens with: the three
+/// `/compute` sentences ([`provenance`], `tdx::source_ref`,
+/// `cloud_hypervisor::source_ref`). The listings read a row's launch from
+/// what follows it (`enclave_role::CLOUD_HYPERVISOR_SOURCE_REF_PREFIX`,
+/// `firmware_usage`'s SEV-SNP sentence), so a caller's own text may not open
+/// with it ([`caller_source_ref_refusal`]).
+pub const SERVICE_SOURCE_REF_PREFIX: &str = "computed by api-gw:";
+
+/// The 400 of a caller's `source_ref` that reads as one the service wrote.
+const CALLER_SOURCE_REF_REFUSED: &str = "source_ref may not contain \"OVMF sha256 \" nor start with \
+     \"computed by api-gw:\": the service writes both itself, for a measurement it computed \
+     (POST /enclaves/mrenclaves/compute), and reads them back to link a row to its firmware \
+     and its launch. Name the artefact another way (an image digest, a build id, a tag)";
+
+/// Why `POST /enclaves/mrenclaves` refuses a caller's `source_ref` (trimmed),
+/// or `None`.
+///
+/// A row's `source_ref` is read back by the service: [`firmware_sha256_of`]
+/// links it to a published firmware (the enclave's page, a firmware's usage,
+/// the guard of its unpublication), and a sentence opening with
+/// [`SERVICE_SOURCE_REF_PREFIX`] is read as one `/compute` wrote (the
+/// enclave's role, a SEV-SNP row naming no firmware). Until 2026-12-05 a
+/// tenant could type either: a row naming two firmwares was classified under
+/// the first by the usage view while the unpublication's guard matched the
+/// second, so an administrator was told the firmware could be unpublished
+/// and every attempt answered 409. `/compute` writes its sentences itself
+/// and never comes through here. Rows already stored are not rewritten: the
+/// SQL of `firmware_usage` reads them exactly as [`firmware_sha256_of`] does.
+fn caller_source_ref_refusal(source_ref: &str) -> Option<&'static str> {
+    (source_ref.contains(FIRMWARE_SHA256_MARKER) || source_ref.starts_with(SERVICE_SOURCE_REF_PREFIX))
+        .then_some(CALLER_SOURCE_REF_REFUSED)
+}
+
 /// The SHA-256 of the firmware a `source_ref` names, lowercase hex, or
 /// `None` when it names none (an `observed` row, a SEV-SNP row written
 /// before 2026-11-28, a sentence of another writer).
@@ -970,6 +1016,13 @@ pub const FIRMWARE_SHA256_MARKER: &str = "OVMF sha256 ";
 /// The one reader of what [`provenance`] and `tdx::source_ref` write, both
 /// in this crate: the enclave's measurement route links the enclave to its
 /// published firmware through it (`rest::enclave_measurement`).
+///
+/// The rule, which `firmware_usage::ROWS_SQL` and `UNPUBLISH_SQL` restate
+/// in SQL and a test holds to this function over one table of strings
+/// (`FIRMWARE_NAMING_CASES`): the FIRST marker in the text, then exactly
+/// 64 characters of lowercase hexadecimal, then the end of the text or a
+/// character that is no hexadecimal digit of either case. Anything else
+/// names no firmware, a second marker further on included.
 #[must_use]
 pub fn firmware_sha256_of(source_ref: &str) -> Option<String> {
     let (_, after) = source_ref.split_once(FIRMWARE_SHA256_MARKER)?;
@@ -977,6 +1030,53 @@ pub fn firmware_sha256_of(source_ref: &str) -> Option<String> {
     let ends = after[64..].chars().next().is_none_or(|c| !c.is_ascii_hexdigit());
     let lower_hex = hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
     (ends && lower_hex).then(|| hex.to_owned())
+}
+
+/// Strings and the firmware each names (`"-"`: none), `{A}` and `{B}` standing
+/// for two SHA-256 in lowercase hex and `{AU}` for the first in upper case:
+/// the one table [`firmware_sha256_of`] and the SQL of `firmware_usage` are
+/// both held to ([`firmware_naming_cases`] expands it).
+#[cfg(test)]
+pub const FIRMWARE_NAMING_CASES: [(&str, &str); 16] = [
+    ("computed by api-gw: firmware 1 bytes, OVMF sha256 {A}, 2 x EPYC-v4", "A"),
+    ("computed by api-gw: TDX, OVMF sha256 {B}, memory 8G", "B"),
+    ("OVMF sha256 {A}", "A"),
+    ("OVMF sha256 {A} and more", "A"),
+    // Two markers: the first decides, whatever the second names.
+    ("OVMF sha256 {A} OVMF sha256 {B}", "A"),
+    ("OVMF sha256 {B}, then OVMF sha256 {A}", "B"),
+    ("OVMF sha256 0000000000000000000000000000000000000000000000000000000000000000 OVMF sha256 {B}", "0"),
+    // A first marker that names nothing hides a well-formed second one.
+    ("OVMF sha256 none, OVMF sha256 {A}", "-"),
+    ("OVMF sha256 {AU}", "-"),
+    ("OVMF sha256 {AU}, OVMF sha256 {A}", "-"),
+    // 65 hexadecimal digits, of either case, are not a SHA-256.
+    ("OVMF sha256 {A}a, x", "-"),
+    ("OVMF sha256 {A}F", "-"),
+    // 63, and a character of several bytes inside the 64.
+    ("OVMF sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde", "-"),
+    ("OVMF sha256 \u{e9}123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0", "-"),
+    ("computed by api-gw: firmware 4194304 bytes, 2 x EPYC-v4, sev_features 0x1, covers OVMF", "-"),
+    ("observed on the lab", "-"),
+];
+
+/// [`FIRMWARE_NAMING_CASES`] for the firmwares `a` and `b` (lowercase hex):
+/// each string, and the SHA-256 [`firmware_sha256_of`] must read from it.
+#[cfg(test)]
+pub fn firmware_naming_cases(a: &str, b: &str) -> Vec<(String, Option<String>)> {
+    FIRMWARE_NAMING_CASES
+        .iter()
+        .map(|(text, names)| {
+            let text = text.replace("{AU}", &a.to_uppercase()).replace("{A}", a).replace("{B}", b);
+            let names = match *names {
+                "A" => Some(a.to_owned()),
+                "B" => Some(b.to_owned()),
+                "0" => Some("0".repeat(64)),
+                _ => None,
+            };
+            (text, names)
+        })
+        .collect()
 }
 
 /// What this measurement covers, and the sentence recording how it was
@@ -1102,6 +1202,7 @@ async fn store_registered(
     // Never a root hash here: this path takes a caller's number, and only
     // `/compute` has the command line to check a root hash against.
     let (scheme, mac) = row_mac(state, tenant_id, mrenclave, source, source_ref, None).await?;
+    let mut tx = counted_tx(state, tenant_id, mrenclave).await?;
 
     // `DO UPDATE ... WHERE mac_scheme = 0` et non `DO NOTHING`, corrige le
     // 2026-09-21 : sans cela, reenregistrer une mesure deja presente ne faisait
@@ -1119,7 +1220,7 @@ async fn store_registered(
     //     une seconde approbation changerait `source` sous une ligne que la
     //     porte 1 protege, ce qui reviendrait a offrir par l'API l'attaque que
     //     la porte refuse en base.
-    sqlx::query(
+    let rows = sqlx::query(
         "INSERT INTO mrenclave_whitelist \
            (tenant_id, mrenclave, source, source_ref, mac, mac_scheme) \
          VALUES ($1, $2, $3, $4, $5, $6) \
@@ -1136,7 +1237,7 @@ async fn store_registered(
     .bind(source_ref)
     .bind(mac.as_slice())
     .bind(scheme.as_i16())
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await
     .map(|r| r.rows_affected())
     .map_err(|e| {
@@ -1146,7 +1247,8 @@ async fn store_registered(
             OccamErrorCode::KmsUnavailable,
             "Could not store the measurement",
         ))
-    })
+    })?;
+    committed(tx, rows).await
 }
 
 async fn store_computed(
@@ -1165,6 +1267,7 @@ async fn store_computed(
         root_hash,
     )
     .await?;
+    let mut tx = counted_tx(state, tenant_id, stored).await?;
 
     // `DO UPDATE ... WHERE mac_scheme = 0` et non `DO NOTHING`, corrige le
     // 2026-09-21 : sans cela, reenregistrer une mesure deja presente ne faisait
@@ -1190,7 +1293,7 @@ async fn store_computed(
     // from an image that measures to exactly this row's value; nothing in it
     // is a caller's assertion. A row that already records a root hash is
     // never rewritten, and no path here ever removes one.
-    sqlx::query(
+    let rows = sqlx::query(
         "INSERT INTO mrenclave_whitelist \
            (tenant_id, mrenclave, source, source_ref, mac, mac_scheme, root_hash) \
          VALUES ($1, $2, $3, $4, $5, $6, $7) \
@@ -1210,11 +1313,44 @@ async fn store_computed(
     .bind(mac.as_slice())
     .bind(scheme.as_i16())
     .bind(root_hash)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await
     .map(|r| r.rows_affected())
     .map_err(|e| {
         tracing::error!(error = %e, "failed to store a computed measurement");
+        Box::new(error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            OccamErrorCode::KmsUnavailable,
+            "Could not store the measurement",
+        ))
+    })?;
+    committed(tx, rows).await
+}
+
+/// The transaction of a whitelist write, the tenant's ceiling of
+/// measurements counted in it under the tenant's lock (SEC-QUOTA-1). Begun
+/// once the row's MAC is computed, so that neither the key's load nor the
+/// audit entry is waited for under the lock: the write and the commit are
+/// all that follow.
+async fn counted_tx(
+    state: &AppState,
+    tenant_id: uuid::Uuid,
+    value: &[u8],
+) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, Box<axum::response::Response>> {
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|e| Box::new(crate::rest::read_unavailable("tenant's whitelist", &e)))?;
+    crate::rest::quota::check(&mut tx, tenant_id, crate::rest::quota::Adding::Measurement(value)).await?;
+    Ok(tx)
+}
+
+/// `rows`, once `tx` is committed: a commit that fails stores nothing, and
+/// answers as a write that failed.
+async fn committed(tx: sqlx::Transaction<'_, sqlx::Postgres>, rows: u64) -> Result<u64, Box<axum::response::Response>> {
+    tx.commit().await.map(|()| rows).map_err(|e| {
+        tracing::error!(error = %e, "failed to commit a measurement");
         Box::new(error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             OccamErrorCode::KmsUnavailable,
@@ -1445,6 +1581,10 @@ async fn approve_computed(
         Some(source_ref),
         root_hash,
     );
+    // The tenant's ceiling of measurements (SEC-QUOTA-1), as `add_mrenclave`
+    // counts it: here before the entry, without a lock, and again under the
+    // tenant's lock in the transaction of the write (`store_computed`).
+    crate::rest::quota::precheck(&state.db, tenant_id, crate::rest::quota::Adding::Measurement(stored)).await?;
     if state.audit_client.require(entry).await.is_err() {
         return Err(Box::new(crate::rest::audit_unavailable()));
     }
@@ -1942,6 +2082,49 @@ mod tests {
 
     const ROOT: &str = "2f1c0a9e8b7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a3928170615e4d3";
 
+    /// The review of 2026-12-05: what the three `/compute` writers write
+    /// opens with the service's prefix, and is exactly what
+    /// `POST /enclaves/mrenclaves` refuses from a caller (they never come
+    /// through that route).
+    #[test]
+    fn the_services_sentences_are_what_a_caller_is_refused() {
+        let firmware = vec![0_u8; 16];
+        let guest = occam_shared::snp_measurement::GuestShape {
+            firmware: &firmware,
+            vcpus: 2,
+            vcpu_sig: occam_shared::snp_vmsa::cpu_sig(23, 1, 2),
+            sev_features: 1,
+            direct_boot: None,
+        };
+        let (_, qemu) = provenance(&compute_query(false, None), firmware.len(), &"9b".repeat(32), &guest, None);
+        for written in [
+            qemu.as_str(),
+            tdx::SOURCE_REF_MARKER,
+            occam_shared::enclave_role::CLOUD_HYPERVISOR_SOURCE_REF_PREFIX,
+        ] {
+            assert!(written.starts_with(SERVICE_SOURCE_REF_PREFIX), "{written}");
+            assert!(caller_source_ref_refusal(written).is_some(), "{written}");
+        }
+        assert_eq!(caller_source_ref_refusal("sha256:9f2c (occam-guest-1.0.0.qcow2)"), None);
+    }
+
+    /// The one table of strings, read by the Rust reader: the first marker
+    /// decides, and only 64 lowercase hexadecimal characters followed by the
+    /// end or a character that is no hexadecimal digit name a firmware.
+    /// `firmware_usage`'s `pg_integration` applies the same table to its SQL.
+    #[test]
+    fn the_naming_table_is_what_the_reader_reads() {
+        let (a, b) = ("9b".repeat(32), "c4".repeat(32));
+        let cases = firmware_naming_cases(&a, &b);
+        assert_eq!(cases.len(), FIRMWARE_NAMING_CASES.len());
+        for (text, names) in &cases {
+            assert_eq!(firmware_sha256_of(text), *names, "{text:?}");
+        }
+        for wanted in [Some(a), Some(b), Some("0".repeat(64)), None] {
+            assert!(cases.iter().any(|(_, n)| *n == wanted), "no case naming {wanted:?}");
+        }
+    }
+
     /// ENCLAVE-PAGE (2026-11-28): a SEV-SNP `build` row names the firmware's
     /// SHA-256 as a TDX row does, under the one marker, and
     /// `firmware_sha256_of` reads it back; a row written before (its size
@@ -2183,10 +2366,17 @@ mod audit_refusal_tests {
         assert_ne!(code, "OCCAM_ERR_016");
     }
 
-    /// An approval whose entry audit-svc refuses is answered 503
-    /// `OCCAM_ERR_016`, before the MAC key is loaded or the row written.
+    /// An approval that cannot count the tenant's measurements stops there:
+    /// 503 `OCCAM_ERR_012`, before its entry (audit-svc, which refuses here,
+    /// is never asked: it would answer `OCCAM_ERR_016`) and before the row.
+    ///
+    /// Until the tenant's ceiling was counted first (SEC-QUOTA-1) this test
+    /// read the entry's refusal, `OCCAM_ERR_016`, with no database behind
+    /// it. The count needs one, so the order of the entry and the INSERT is
+    /// now held by `the_approval_entry_is_required_before_the_row_is_written`.
+    /// To watch it fail: answer `audit_unavailable()` when the count fails.
     #[tokio::test]
-    async fn an_approval_whose_entry_is_refused_writes_nothing() {
+    async fn an_approval_that_cannot_count_the_tenant_s_measurements_writes_nothing() {
         let tenant = Uuid::new_v4();
         let body: AddMrenclaveRequest =
             serde_json::from_value(serde_json::json!({ "mrenclave": MEASUREMENT }))
@@ -2201,9 +2391,80 @@ mod audit_refusal_tests {
         .into_response();
         assert_eq!(
             test_state::status_and_code(response).await,
-            (StatusCode::SERVICE_UNAVAILABLE, "OCCAM_ERR_016".to_owned()),
-            "refused at the entry, before the INSERT"
+            (StatusCode::SERVICE_UNAVAILABLE, "OCCAM_ERR_012".to_owned()),
+            "refused at the count, before the entry and the INSERT"
         );
+    }
+
+    /// The review of 2026-12-05: a caller's `source_ref` that names a
+    /// firmware under the service's marker, or opens as a sentence `/compute`
+    /// writes, is refused 400 before the count of the tenant's measurements,
+    /// the entry and any write; an ordinary reference goes on to the count.
+    ///
+    /// To watch it fail: drop the `caller_source_ref_refusal` call from
+    /// `add_mrenclave`.
+    #[tokio::test]
+    async fn a_callers_source_ref_cannot_read_as_the_services() {
+        async fn approve(source: &str, source_ref: &str) -> (StatusCode, String) {
+            let tenant = Uuid::new_v4();
+            let body: AddMrenclaveRequest = serde_json::from_value(serde_json::json!({
+                "mrenclave": MEASUREMENT, "source": source, "source_ref": source_ref,
+            }))
+            .expect("a valid request");
+            let response = add_mrenclave(
+                State(test_state::with_audit(AuditClient::refuse_all())),
+                axum::Extension(TenantCtx { tenant_id: tenant }),
+                Some(tenant_user(tenant)),
+                Json(body),
+            )
+            .await
+            .into_response();
+            test_state::status_and_code(response).await
+        }
+        let sha = "9b".repeat(32);
+        let refused = (StatusCode::BAD_REQUEST, "OCCAM_ERR_014".to_owned());
+        for source_ref in [
+            format!("OVMF sha256 {} OVMF sha256 {sha}", "0".repeat(64)),
+            format!("my image, OVMF sha256 {sha}"),
+            "OVMF sha256 anything".to_owned(),
+            "computed by api-gw: Cloud Hypervisor v55.0 SEV-SNP launch".to_owned(),
+            "  computed by api-gw: firmware 4194304 bytes  ".to_owned(),
+            "computed by api-gw:".to_owned(),
+        ] {
+            for source in ["build", "observed"] {
+                assert_eq!(approve(source, &source_ref).await, refused, "{source} {source_ref:?}");
+            }
+        }
+        // Past the refusal the handler counts the tenant's measurements
+        // (its ceiling) before the entry: with no database here, a 503
+        // `OCCAM_ERR_012`, which is how this test sees the reference go on.
+        let at_the_count = (StatusCode::SERVICE_UNAVAILABLE, "OCCAM_ERR_012".to_owned());
+        for source_ref in ["sha256:9f2c (occam-guest-1.0.0.qcow2)", "ovmf sha256 of my build", "not computed by api-gw: mine"] {
+            assert_eq!(approve("build", source_ref).await, at_the_count, "{source_ref:?}");
+        }
+        assert!(CALLER_SOURCE_REF_REFUSED.contains(FIRMWARE_SHA256_MARKER));
+        assert!(CALLER_SOURCE_REF_REFUSED.contains(SERVICE_SOURCE_REF_PREFIX));
+    }
+
+    /// Both approval routes require their entry before they write the row,
+    /// and answer `audit_unavailable` without it: read from the sources,
+    /// since the handlers count the tenant's measurements in a database
+    /// first. To watch it fail: move `store_registered(` above the entry.
+    #[test]
+    fn the_approval_entry_is_required_before_the_row_is_written() {
+        let file = include_str!("mrenclaves.rs");
+        for (handler, write) in [
+            ("async fn add_mrenclave(", concat!("store_", "registered(&state, tenant_id")),
+            ("async fn approve_computed(", concat!("store_", "computed(state, tenant_id")),
+        ] {
+            let start = file.find(handler).unwrap_or_else(|| panic!("{handler} not found"));
+            let body = &file[start..start + file[start..].find("\n}\n").expect("its end")];
+            let entry = body.find(".require(entry).await.is_err()").unwrap_or_else(|| panic!("{handler}: no entry"));
+            let refused = body[entry..].find("audit_unavailable()").unwrap_or_else(|| panic!("{handler}: no refusal"));
+            let written = body.find(write).unwrap_or_else(|| panic!("{handler}: no {write}"));
+            assert_eq!(body.matches(write).count(), 1, "{handler}: a second write");
+            assert!(entry + refused < written, "{handler}: the row is written before its entry is required");
+        }
     }
 
     /// Both approval routes write the same details, and `/compute`'s names

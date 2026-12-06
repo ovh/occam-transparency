@@ -171,37 +171,51 @@ fn view(row: Row, now: DateTime<Utc>) -> EnrolmentCredential {
     }
 }
 
-/// Query of the listing.
-#[derive(Debug, Deserialize)]
-pub struct ListQuery {
-    /// For an administrator: one tenant.
-    pub tenant_id: Option<Uuid>,
-}
+/// Rows a page of the listing returns when the caller names no `limit`
+/// (API-4, review of 2026-12-05): the 500 it always answered, so an older
+/// caller reading one answer sees what it saw.
+pub const CREDENTIAL_LIST_LIMIT: i64 = 500;
+
+/// The most rows one page of the listing returns.
+pub const CREDENTIAL_LIST_MAX: i64 = 500;
 
 /// `GET /enrolment-credentials`.
 async fn list(
     State(state): State<AppState>,
     tenant_ctx: axum::Extension<TenantCtx>,
     identity: Option<axum::Extension<AuthIdentity>>,
-    Query(q): Query<ListQuery>,
+    Query(q): Query<crate::rest::scope::PageFilter>,
 ) -> Response {
     let scope = crate::rest::scope::listing_scope(
         identity.as_ref().map(|e| &e.0),
         tenant_ctx.tenant_id,
         q.tenant_id,
     );
+    let (limit, offset) = q.bounds(CREDENTIAL_LIST_LIMIT, CREDENTIAL_LIST_MAX);
+    let total: Result<i64, _> =
+        sqlx::query_scalar("SELECT count(*) FROM enrolment_credentials WHERE ($1::uuid IS NULL OR tenant_id = $1)")
+            .bind(scope)
+            .fetch_one(&state.db)
+            .await;
     let rows: Result<Vec<Row>, _> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "{SELECT_COLUMNS} WHERE ($1::uuid IS NULL OR tenant_id = $1) ORDER BY created_at DESC LIMIT 500"
+        "{SELECT_COLUMNS} WHERE ($1::uuid IS NULL OR tenant_id = $1) ORDER BY created_at DESC, id LIMIT $2 OFFSET $3"
     )))
     .bind(scope)
+    .bind(limit)
+    .bind(offset)
     .fetch_all(&state.db)
     .await;
-    match rows {
-        Ok(rows) => {
+    match rows.and_then(|rows| total.map(|total| (rows, total))) {
+        Ok((rows, total)) => {
             let now = Utc::now();
             let out: Vec<EnrolmentCredential> = rows.into_iter().map(|r| view(r, now)).collect();
-            // `{"data": […]}`, the shape of every list of this API.
-            (StatusCode::OK, Json(serde_json::json!({ "data": out }))).into_response()
+            // `{"data": [...], "total", "offset", "limit"}`, the shape of
+            // every paged list of this API (API-4).
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({ "data": out, "total": total, "offset": offset, "limit": limit })),
+            )
+                .into_response()
         }
         Err(e) => {
             tracing::error!(error = %e, "listing enrolment credentials failed");
@@ -375,6 +389,16 @@ async fn create(
     let actor = crate::middleware::auth::audit_actor(identity, tenant_ctx.tenant_id);
     let key_digest = hex::encode(Sha256::digest(&checked.public_key));
     let max_label = checked.max_nodes.map_or_else(|| "none".to_owned(), |n| n.to_string());
+    // The tenant's two ceilings of credentials (SEC-QUOTA-1), the live ones
+    // and all of them (a revoked or expired credential keeps its row):
+    // counted here before the entry, without a lock, and again under the
+    // tenant's locks in the transaction of the INSERT.
+    let ceilings = [crate::rest::quota::Adding::LiveCredential, crate::rest::quota::Adding::Credential];
+    for adding in ceilings {
+        if let Err(refusal) = crate::rest::quota::precheck(&state.db, tenant_id, adding).await {
+            return *refusal;
+        }
+    }
     if state
         .audit_client
         .require(AuditEntry {
@@ -400,6 +424,17 @@ async fn create(
     }
     let measurements: Vec<Vec<u8>> = checked.measurements.iter().map(|m| m.as_bytes().to_vec()).collect();
     let max_nodes = checked.max_nodes.map(|n| i32::try_from(n).unwrap_or(i32::MAX));
+    // The locks only now, the entry accepted: nothing but the database is
+    // asked between them and the commit.
+    let mut tx = match state.db.begin().await {
+        Ok(tx) => tx,
+        Err(e) => return crate::rest::read_unavailable("tenant's enrolment credentials", &e),
+    };
+    for adding in ceilings {
+        if let Err(refusal) = crate::rest::quota::check(&mut tx, tenant_id, adding).await {
+            return *refusal;
+        }
+    }
     let inserted = sqlx::query(
         "INSERT INTO enrolment_credentials \
          (id, tenant_id, public_key, label, expires_at, max_nodes, measurements, tenant_signature, created_by) \
@@ -414,8 +449,12 @@ async fn create(
     .bind(&measurements)
     .bind(&checked.signature)
     .bind(&actor.id)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await;
+    let inserted = match inserted {
+        Ok(_) => tx.commit().await,
+        Err(e) => Err(e),
+    };
     if let Err(e) = inserted {
         if crate::rest::policies::is_unique_violation(&e) {
             return error_response(

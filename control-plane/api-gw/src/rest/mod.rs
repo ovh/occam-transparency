@@ -41,6 +41,7 @@ pub mod policy_signature;
 pub mod policy_set_agent;
 pub mod pki;
 pub mod policies;
+pub mod quota;
 pub mod revocations;
 pub mod scope;
 pub mod secrets;
@@ -2467,6 +2468,40 @@ pub mod tests {
                 .collect::<Vec<_>>(),
             "the Error schema must list every code the service can emit"
         );
+    }
+
+    /// API-4 (review of 2026-12-05): the three listings that used to be a
+    /// fixed window page now, and the document states each one's default
+    /// and maximum as the handler applies them. To watch it fail: change
+    /// one constant, or one `page_params` call of `tools/gen-openapi.py`.
+    #[test]
+    fn the_capped_listings_document_their_page_bounds() {
+        let s = spec();
+        for (path, default, max) in [
+            ("/api/v1/pki/certs", super::pki::CERT_LIST_LIMIT, super::pki::CERT_LIST_MAX),
+            ("/api/v1/pki/certificates", super::pki::CERT_LIST_LIMIT, super::pki::CERT_LIST_MAX),
+            ("/api/v1/revocations", super::revocations::REVOCATION_LIST_LIMIT, super::revocations::REVOCATION_LIST_MAX),
+            (
+                "/api/v1/enrolment-credentials",
+                super::enrolment_credentials::CREDENTIAL_LIST_LIMIT,
+                super::enrolment_credentials::CREDENTIAL_LIST_MAX,
+            ),
+        ] {
+            let params = s["paths"][path]["get"]["parameters"].as_array().expect("query parameters");
+            let limit = &params.iter().find(|p| p["name"] == "limit").unwrap_or_else(|| panic!("{path}: no limit"))["schema"];
+            assert_eq!(limit["default"].as_i64(), Some(default), "{path}");
+            assert_eq!(limit["maximum"].as_i64(), Some(max), "{path}");
+            assert!(params.iter().any(|p| p["name"] == "offset"), "{path}: no offset");
+        }
+        for schema in ["RevocationList", "EnrolmentCredentialList"] {
+            let required = &s["components"]["schemas"][schema]["required"];
+            for key in ["data", "total", "offset", "limit"] {
+                assert!(required.as_array().expect("required").iter().any(|k| k == key), "{schema}: {key}");
+            }
+        }
+        // The SDK pages with 100 rows: within every maximum.
+        const { assert!(super::pki::CERT_LIST_MAX >= 100 && super::revocations::REVOCATION_LIST_MAX >= 100) };
+        const { assert!(super::enrolment_credentials::CREDENTIAL_LIST_MAX >= 100) };
     }
 
     #[test]

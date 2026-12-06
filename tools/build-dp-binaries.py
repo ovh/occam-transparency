@@ -9,7 +9,7 @@ The decision-plane archive (deployment/snp/build-decision-plane-initrd.sh)
 carries ``occam-api-gw``, ``occam-verifier-svc`` and ``occam-policy-engine``,
 and their bytes are in the measurement every Relying Party pins. By default
 the archive takes them from ``/opt/occam/target/release``, the deploy's
-``cargo build --release`` of a working tree: reproducible only in that
+``cargo build --release --locked`` of a working tree: reproducible only in that
 directory, with that toolchain and that lock file, and measured to move with
 the target directory and with the set of packages built (CLAUDE.md, *An
 agent change is any change to a crate it builds from*). A third party cannot

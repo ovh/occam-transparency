@@ -487,7 +487,7 @@ mod pg_integration {
     async fn seed(conn: &mut sqlx::PgConnection) -> Result<(), String> {
         run(
             conn,
-            "CREATE TABLE enclaves (id UUID PRIMARY KEY, tenant_id UUID NOT NULL, node_id TEXT NOT NULL,              status TEXT NOT NULL)",
+            "CREATE TABLE enclaves (id UUID PRIMARY KEY, tenant_id UUID NOT NULL, node_id TEXT NOT NULL, status TEXT NOT NULL)",
         )
         .await;
         run(
@@ -575,16 +575,22 @@ mod pg_integration {
             return Err(format!("platform order or verdict: {platforms:?}"));
         }
 
-        let previous: Option<Option<String>> = sqlx::query_scalar(crate::rest::attest::PREVIOUS_PLATFORM_VERDICT_SQL)
-            .bind(&p1)
-            .fetch_optional(&mut *conn)
-            .await
-            .map_err(|e| format!("previous: {e}"))?;
-        if previous.flatten().as_deref() != Some("behind") {
-            return Err("the platform's previous verdict is not its newest record's".to_owned());
+        // Two enclaves of one platform, two verdicts: each reads its own
+        // (e1 behind at 60 s, e2 current at 120 s), never the other's.
+        for (enclave, want) in [(e1, Some("behind")), (e2, Some("current")), (e3, None)] {
+            let previous: Option<Option<String>> = sqlx::query_scalar(crate::rest::attest::PREVIOUS_POSTURE_VERDICT_SQL)
+                .bind(&p1)
+                .bind(enclave)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(|e| format!("previous: {e}"))?;
+            if previous.flatten().as_deref() != want {
+                return Err(format!("the previous verdict of {enclave} on the platform is not its own newest ({want:?})"));
+            }
         }
-        let none: Option<Option<String>> = sqlx::query_scalar(crate::rest::attest::PREVIOUS_PLATFORM_VERDICT_SQL)
+        let none: Option<Option<String>> = sqlx::query_scalar(crate::rest::attest::PREVIOUS_POSTURE_VERDICT_SQL)
             .bind("3".repeat(64))
+            .bind(e1)
             .fetch_optional(&mut *conn)
             .await
             .map_err(|e| format!("previous: {e}"))?;

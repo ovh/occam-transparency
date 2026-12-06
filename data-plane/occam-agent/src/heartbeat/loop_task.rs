@@ -926,7 +926,7 @@ impl HeartbeatLoop {
 
         let status = response.status();
         if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
+            let body = crate::http_limits::excerpt(response).await;
             tracing::warn!(
                 url = %url,
                 %status,
@@ -939,7 +939,7 @@ impl HeartbeatLoop {
             return Err(occam_shared::AgentError::ControlPlaneUnreachable);
         }
 
-        response.json::<HeartbeatResponse>().await.map_err(|e| {
+        crate::http_limits::json_capped::<HeartbeatResponse>(response, crate::http_limits::HEARTBEAT_MAX).await.map_err(|e| {
             tracing::warn!(url = %url, error = %e, "heartbeat: accepted, but the body did not parse");
             occam_shared::AgentError::ControlPlaneUnreachable
         })

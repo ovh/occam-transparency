@@ -399,6 +399,66 @@ pub enum MakeError {
     /// The client exists (its Keycloak id), and a later step failed.
     #[error("{1}")]
     After(String, String),
+    /// The creation was sent and the client's Keycloak id is not known: the
+    /// POST did not answer or answered a 5xx (Keycloak may have committed
+    /// it), or it succeeded and the lookup that follows failed or listed
+    /// nothing. The client MAY exist, with a secret nobody holds: the caller
+    /// looks it up again and deletes it ([`delete_unknown`]), so that the
+    /// creation can be retried. Until 2026-12-05 this was `Before`: the
+    /// client stayed, the next creation answered 409 and a regeneration
+    /// failed its proof.
+    #[error("{0}")]
+    Unknown(String),
+}
+
+/// Whether a refused or unanswered `POST /clients` may have created the
+/// client all the same: no answer (a timeout after Keycloak committed), or a
+/// 5xx. A 4xx is Keycloak's refusal, with nothing made.
+#[must_use]
+pub const fn creation_uncertain(e: &KcError) -> bool {
+    match e {
+        KcError::Unavailable(_) => true,
+        KcError::Refused { status, .. } => *status >= 500,
+    }
+}
+
+/// In a listing of clients, Keycloak's id of the one this module made for
+/// `tenant` under `client_id`: the id exactly, and the description api-gw
+/// writes naming that tenant ([`owner_of`]). Never a client made by hand,
+/// by the tool, or for another tenant.
+#[must_use]
+pub fn made_client(listing: &[serde_json::Value], client_id: &str, tenant: Uuid) -> Option<String> {
+    listing
+        .iter()
+        .find(|c| {
+            c.get("clientId").and_then(serde_json::Value::as_str) == Some(client_id)
+                && c.get("description").and_then(serde_json::Value::as_str).and_then(owner_of)
+                    == Some((tenant, MadeBy::ApiGw))
+        })
+        .and_then(|c| c.get("id"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+}
+
+/// Keycloak's id of the client this module made for `tenant` under
+/// `client_id`, or `None` when Keycloak lists none.
+async fn find_made(admin: &Admin, client_id: &str, tenant: Uuid) -> Result<Option<String>, KcError> {
+    let found: Vec<serde_json::Value> = admin.get(&format!("/clients?clientId={client_id}"), "the new client").await?;
+    Ok(made_client(&found, client_id, tenant))
+}
+
+/// After [`MakeError::Unknown`]: looks the client up again and deletes it.
+/// `true` when one was deleted, `false` when Keycloak lists none (the
+/// creation did not happen).
+///
+/// # Errors
+///
+/// [`KcError`]: the client may still exist.
+pub async fn delete_unknown(admin: &Admin, client_id: &str, tenant: Uuid) -> Result<bool, KcError> {
+    match find_made(admin, client_id, tenant).await? {
+        Some(uuid) => delete(admin, &uuid).await.map(|()| true),
+        None => Ok(false),
+    }
 }
 
 /// Makes the client: the template under `client_id` with api-gw's
@@ -407,7 +467,8 @@ pub enum MakeError {
 ///
 /// # Errors
 ///
-/// [`MakeError`]; `After` names a client the caller must delete again.
+/// [`MakeError`]; `After` names a client the caller must delete again,
+/// `Unknown` one it must look up and delete ([`delete_unknown`]).
 pub async fn make(
     admin: &Admin,
     client_id: &str,
@@ -428,17 +489,16 @@ pub async fn make(
     let mut body = client_template();
     body["clientId"] = serde_json::Value::String(client_id.to_owned());
     body["description"] = serde_json::Value::String(description(tenant, tenant_name));
-    admin.send(Method::POST, "/clients", Some(&body), "the client's creation").await.map_err(MakeError::Before)?;
-    let found: Vec<serde_json::Value> = admin
-        .get(&format!("/clients?clientId={client_id}"), "the new client")
-        .await
-        .map_err(MakeError::Before)?;
-    let uuid = found
-        .first()
-        .and_then(|c| c.get("id"))
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| MakeError::Before(KcError::Unavailable("Keycloak lists no client after creating it".into())))?
-        .to_owned();
+    // From here the client may exist: no failure is `Before` any more,
+    // but a 4xx of the creation itself.
+    if let Err(e) = admin.send(Method::POST, "/clients", Some(&body), "the client's creation").await {
+        return Err(if creation_uncertain(&e) { MakeError::Unknown(e.to_string()) } else { MakeError::Before(e) });
+    }
+    let uuid = match find_made(admin, client_id, tenant).await {
+        Ok(Some(uuid)) => uuid,
+        Ok(None) => return Err(MakeError::Unknown("Keycloak lists no client after creating it".to_owned())),
+        Err(e) => return Err(MakeError::Unknown(e.to_string())),
+    };
     let after = |e: KcError| MakeError::After(uuid.clone(), e.to_string());
     admin
         .send(Method::PUT, &format!("/clients/{uuid}/default-client-scopes/{scope}"), None, "the scope's attachment")
@@ -630,5 +690,149 @@ mod tests {
         let payload = occam_shared::crypto::base64url_encode(br#"{"tenant_id":"x"}"#);
         assert_eq!(unverified_claims(&format!("h.{payload}.s"))["tenant_id"], "x");
         assert_eq!(unverified_claims("garbage"), serde_json::Value::Null);
+    }
+}
+
+/// `make` against a Keycloak of the test's own (an HTTP server on the
+/// loopback, the admin API's paths this module calls): what happens to a
+/// client whose creation was sent and whose id was never learnt.
+#[cfg(test)]
+mod creation_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use axum::extract::{Path, State};
+    use axum::http::StatusCode;
+    use axum::routing::{delete as http_delete, get, post};
+    use axum::Json;
+
+    /// What the fake holds: the clients created, the lookups to fail first,
+    /// the status of the creation, the ids deleted.
+    #[derive(Default)]
+    struct Fake {
+        clients: Mutex<Vec<serde_json::Value>>,
+        lookups_to_fail: AtomicUsize,
+        creation_status: AtomicUsize,
+        deleted: Mutex<Vec<String>>,
+    }
+
+    async fn create_client(State(fake): State<Arc<Fake>>, Json(mut body): Json<serde_json::Value>) -> StatusCode {
+        let status = fake.creation_status.load(Ordering::SeqCst);
+        // 201: created. 500: created, and the answer lost. 409: not created.
+        if status != 409 {
+            body["id"] = serde_json::Value::String("kc-id-1".to_owned());
+            fake.clients.lock().expect("lock").push(body);
+        }
+        StatusCode::from_u16(u16::try_from(status).unwrap_or(500)).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+    }
+
+    async fn list_clients(State(fake): State<Arc<Fake>>) -> Result<Json<Vec<serde_json::Value>>, StatusCode> {
+        let fail = fake
+            .lookups_to_fail
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok();
+        if fail {
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        Ok(Json(fake.clients.lock().expect("lock").clone()))
+    }
+
+    async fn delete_client(State(fake): State<Arc<Fake>>, Path(id): Path<String>) -> StatusCode {
+        fake.clients.lock().expect("lock").retain(|c| c["id"] != id.as_str());
+        fake.deleted.lock().expect("lock").push(id);
+        StatusCode::NO_CONTENT
+    }
+
+    /// The fake, listening, and a session on it.
+    async fn session(creation_status: usize, lookups_to_fail: usize) -> (Arc<Fake>, Admin) {
+        // The process default every `main` installs: reqwest takes it.
+        occam_shared::tls_provider::install_process_default();
+        let fake = Arc::new(Fake::default());
+        fake.creation_status.store(creation_status, Ordering::SeqCst);
+        fake.lookups_to_fail.store(lookups_to_fail, Ordering::SeqCst);
+        let named = |name: &str| Json(serde_json::json!([{"id": format!("id-of-{name}"), "name": name}]));
+        let app = axum::Router::new()
+            .route(
+                "/realms/occam/protocol/openid-connect/token",
+                post(|| async { Json(serde_json::json!({"access_token": "t"})) }),
+            )
+            .route("/admin/realms/occam/client-scopes", get(move || async move { named(CUSTOMER_SCOPE) }))
+            .route("/admin/realms/occam/groups", get(move || async move { named(CUSTOMER_GROUP) }))
+            .route("/admin/realms/occam/clients", post(create_client).get(list_clients))
+            .route("/admin/realms/occam/clients/{id}", http_delete(delete_client))
+            .with_state(Arc::clone(&fake));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("a loopback port");
+        let address = listener.local_addr().expect("its address");
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let admin = Admin::connect(Config {
+            base_url: format!("http://{address}"),
+            realm: "occam".to_owned(),
+            client_id: ONBOARD_CLIENT_ID.to_owned(),
+            client_secret: zeroize::Zeroizing::new("s".to_owned()),
+        })
+        .await
+        .expect("the fake answers a token");
+        (fake, admin)
+    }
+
+    const TENANT: Uuid = Uuid::from_u128(7);
+
+    /// The review of 2026-12-05: the creation succeeded and the lookup that
+    /// follows failed. The client exists with a secret nobody holds: `make`
+    /// says `Unknown` (never `Before`), `delete_unknown` finds it again and
+    /// deletes it, and Keycloak holds no client: the creation is retryable.
+    ///
+    /// To watch it fail: map the lookup's failure to `MakeError::Before`
+    /// again.
+    #[tokio::test]
+    async fn a_client_created_and_not_found_again_is_deleted() {
+        let (fake, admin) = session(201, 1).await;
+        let made = make(&admin, "occam-acme", TENANT, "acme").await;
+        assert!(matches!(made, Err(MakeError::Unknown(_))), "{made:?}");
+        assert_eq!(fake.clients.lock().expect("lock").len(), 1, "the client exists in Keycloak");
+        assert_eq!(delete_unknown(&admin, "occam-acme", TENANT).await.ok(), Some(true));
+        assert_eq!(*fake.deleted.lock().expect("lock"), ["kc-id-1"]);
+        assert!(fake.clients.lock().expect("lock").is_empty(), "nothing is left to answer 409 to a retry");
+    }
+
+    /// A creation Keycloak answered 5xx may have been committed: `Unknown`,
+    /// and deleted. A 4xx made nothing: `Before`, and nothing to delete.
+    #[tokio::test]
+    async fn a_creation_answered_5xx_is_looked_up_and_a_4xx_is_not() {
+        let (fake, admin) = session(500, 0).await;
+        let made = make(&admin, "occam-acme", TENANT, "acme").await;
+        assert!(matches!(made, Err(MakeError::Unknown(_))), "{made:?}");
+        assert_eq!(delete_unknown(&admin, "occam-acme", TENANT).await.ok(), Some(true));
+        assert!(fake.clients.lock().expect("lock").is_empty());
+
+        let (fake, admin) = session(409, 0).await;
+        let made = make(&admin, "occam-acme", TENANT, "acme").await;
+        assert!(matches!(made, Err(MakeError::Before(KcError::Refused { status: 409, .. }))), "{made:?}");
+        assert_eq!(delete_unknown(&admin, "occam-acme", TENANT).await.ok(), Some(false));
+        assert!(fake.deleted.lock().expect("lock").is_empty());
+    }
+
+    /// Only the client api-gw made for this tenant under this id is found
+    /// again: never one made by hand, by the tool, for another tenant, or of
+    /// another id.
+    #[test]
+    fn only_the_client_this_module_made_is_found_again() {
+        let entry = |id: &str, client_id: &str, description: String| {
+            serde_json::json!({"id": id, "clientId": client_id, "description": description})
+        };
+        let tool = format!("{TOOL_MARK}{OWNER_INFIX}{TENANT} (acme); client_credentials only");
+        let listing = [
+            entry("a", "occam-acme", "made by hand".to_owned()),
+            entry("b", "occam-acme", tool),
+            entry("c", "occam-acme", description(Uuid::from_u128(8), "acme")),
+            entry("d", "occam-acme-2", description(TENANT, "acme")),
+            entry("e", "occam-acme", description(TENANT, "acme")),
+        ];
+        assert_eq!(made_client(&listing, "occam-acme", TENANT).as_deref(), Some("e"));
+        assert_eq!(made_client(&listing[..4], "occam-acme", TENANT), None);
+        assert!(creation_uncertain(&KcError::Unavailable("timeout".to_owned())));
+        assert!(creation_uncertain(&KcError::Refused { what: "x", status: 502 }));
+        assert!(!creation_uncertain(&KcError::Refused { what: "x", status: 409 }));
     }
 }

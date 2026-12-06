@@ -11,11 +11,11 @@
 #![allow(clippy::module_name_repetitions)]
 
 use chrono::{DateTime, Utc};
+#[cfg(test)]
 use occam_shared::kms_client::KmsClient;
-use occam_shared::{
-    GpuPolicySpec, KeyRef, KmsError, Measurement, PolicyError, PolicyResult, PolicySpec, TcbStatus,
-    TeeType,
-};
+use occam_shared::{GpuPolicySpec, Measurement, PolicySpec, TcbStatus, TeeType};
+#[cfg(test)]
+use occam_shared::{KeyRef, KmsError, PolicyError, PolicyResult};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -174,29 +174,61 @@ pub struct PolicyDetail {
 }
 
 // =============================================================================
-// In-memory policy store (production would use PostgreSQL via sqlx)
+// In-memory policy store: the tests' double of `PgPolicyStore`
 // =============================================================================
 
-/// In-memory policy store for development and testing.
+/// In-memory policy store, for this crate's tests only.
 ///
-/// In production, this would be backed by PostgreSQL via sqlx.
+/// Production is `pg_store::PgPolicyStore` and nothing else: until
+/// 2026-12-05 this store and its evaluator were compiled into the service's
+/// binary (no `cfg(test)`, under the crate's `allow(dead_code)`), a second
+/// evaluator that never read a policy's TCB posture requirement and so
+/// passed a result production refuses. It is behind `#[cfg(test)]` since,
+/// with its `PolicyEvaluator` impl (`dry_run.rs`), and its `evaluate` asks
+/// the one judgement the PostgreSQL store asks
+/// (`tcb_posture_requirement::refusal`), at the same step: a test of
+/// `pg_store` holds the two to the same verdict.
 /// All operations are tenant-scoped for isolation.
+#[cfg(test)]
 #[derive(Debug)]
 pub struct PolicyStore<K: KmsClient> {
     /// Stored policies, keyed by policy ID.
     policies: tokio::sync::RwLock<Vec<StoredPolicy>>,
+    /// Each policy's TCB posture requirement (`policies.tcb_posture_mode`
+    /// and its advisories in production, which `PolicySpec` does not carry):
+    /// absent is `none`. Set by [`PolicyStore::require_posture`].
+    posture: tokio::sync::RwLock<std::collections::HashMap<Uuid, TcbPostureRequirement>>,
     /// KMS client for encrypting/decrypting MRENCLAVE whitelists.
     kms: K,
 }
 
+#[cfg(test)]
+use occam_shared::tcb_posture_requirement::TcbPostureRequirement;
+
+#[cfg(test)]
 impl<K: KmsClient> PolicyStore<K> {
     /// Creates a new, empty policy store.
     #[must_use]
     pub fn new(kms: K) -> Self {
         Self {
             policies: tokio::sync::RwLock::new(Vec::new()),
+            posture: tokio::sync::RwLock::new(std::collections::HashMap::new()),
             kms,
         }
+    }
+
+    /// Sets a stored policy's TCB posture requirement, as the row's columns
+    /// hold it in production.
+    pub async fn require_posture(&self, policy_id: Uuid, requirement: TcbPostureRequirement) {
+        self.posture.write().await.insert(policy_id, requirement);
+    }
+
+    /// Why the policy's TCB posture requirement refuses `result`, or `None`:
+    /// the one judgement `PgPolicyStore::judge` asks. Out of `evaluate` for
+    /// clippy's 100-line limit.
+    async fn posture_refusal(&self, policy_id: Uuid, result: &VerificationResult) -> Option<String> {
+        let requirement = self.posture.read().await.get(&policy_id).cloned().unwrap_or_default();
+        occam_shared::tcb_posture_requirement::refusal(&requirement, result.tcb_posture.as_ref())
     }
 
     /// Lists all policies for a given tenant.
@@ -512,6 +544,12 @@ impl<K: KmsClient> PolicyStore<K> {
             });
         }
 
+        // The posture requirement, after the TCB status it refines and
+        // before the GPUs, as in `PgPolicyStore::judge`: the one judgement.
+        if let Some(reason) = self.posture_refusal(policy_id, result).await {
+            return Ok(PolicyResult { pass: false, policy_id, fail_reason: Some(reason), posture_compliance: None });
+        }
+
         // Step 6: Evaluate GPU policy if present.
         if let Some(ref gpu_spec) = snapshot.gpu_policy {
             let gpu_result =
@@ -587,6 +625,10 @@ impl<K: KmsClient> PolicyStore<K> {
 /// 2026-09-13 so that `api-gw` - which runs its own INSERT for
 /// `POST /api/v1/policies` - validates with this function instead of not
 /// validating at all. The callers and tests in this crate are unchanged.
+/// Its callers here are the two test-only stores' writes, so the re-export
+/// is the tests' too (the service's binary validates nothing: the policies
+/// are api-gw's).
+#[cfg(test)]
 pub use occam_shared::policy_rules::validate_policy_spec;
 
 // A whitelist is stored as `occam_shared::policy_whitelist` writes it, format
@@ -599,6 +641,7 @@ pub use occam_shared::policy_rules::validate_policy_spec;
 // Takes the error by value because every caller is a `map_err`, which hands
 // it over by value. A reference signature would push a closure onto each of
 // those call sites to say the same thing.
+#[cfg(test)]
 #[allow(clippy::needless_pass_by_value)]
 fn kms_to_policy_error(err: KmsError) -> PolicyError {
     // SECURITY: Log the real error internally, return a generic one to the caller.
@@ -607,6 +650,7 @@ fn kms_to_policy_error(err: KmsError) -> PolicyError {
 }
 
 /// Hex-encodes a measurement at its full length: 64 or 96 characters.
+#[cfg(test)]
 fn hex_encode(hash: &Measurement) -> String {
     hash.to_hex()
 }

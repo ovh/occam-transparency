@@ -121,11 +121,20 @@ const READ_SQL: &str = "SELECT t.require_secret_wrap_v2, \
          AND e.encryption_pubkey_mlkem1024p384 IS NULL) \
      FROM tenants t WHERE t.id = $1";
 
-/// The write, after its entry. One bind: the tenant. Only ever to `true`.
-const WRITE_SQL: &str = "UPDATE tenants SET require_secret_wrap_v2 = true WHERE id = $1";
+/// The write, after its entry: ONE statement for both requirements, so
+/// that what the entry says changed is what changed, all of it or none.
+/// Binds: the tenant, whether v2 is turned on, whether v3 is. `OR` only ever
+/// leaves a requirement as it is or turns it on.
+///
+/// Until 2026-12-05 there were two statements outside any transaction: the
+/// second failing left v2 on for good and v3 off under an entry recording
+/// both.
+const WRITE_SQL: &str = "UPDATE tenants SET require_secret_wrap_v2 = require_secret_wrap_v2 OR $2, require_secret_wrap_v3 = require_secret_wrap_v3 OR $3 WHERE id = $1";
 
-/// The v3 write, after its entry. One bind: the tenant. Only ever to `true`.
-const WRITE_V3_SQL: &str = "UPDATE tenants SET require_secret_wrap_v3 = true WHERE id = $1";
+/// Turn on the requirements named, in the one statement.
+async fn write(db: &sqlx::PgPool, tenant_id: Uuid, turn_on_v2: bool, turn_on_v3: bool) -> Result<(), sqlx::Error> {
+    sqlx::query(WRITE_SQL).bind(tenant_id).bind(turn_on_v2).bind(turn_on_v3).execute(db).await.map(|_| ())
+}
 
 /// The refusal of `false` once the requirement is on.
 pub const ONE_WAY: &str =
@@ -283,12 +292,8 @@ async fn put_policy(
     if state.audit_client.require(entry).await.is_err() {
         return crate::rest::audit_unavailable();
     }
-    for (turn_on, statement) in [(turn_on_v2, WRITE_SQL), (turn_on_v3, WRITE_V3_SQL)] {
-        if turn_on {
-            if let Err(e) = sqlx::query(statement).bind(tenant_id).execute(&state.db).await {
-                return unavailable("writing the setting", &e);
-            }
-        }
+    if let Err(e) = write(&state.db, tenant_id, turn_on_v2, turn_on_v3).await {
+        return unavailable("writing the setting", &e);
     }
     match read(&state, tenant_id).await {
         Ok(Some(p)) => (StatusCode::OK, Json(p)).into_response(),
@@ -340,8 +345,26 @@ mod tests {
         assert_eq!(READ_SQL.matches("e.status != 'revoked'").count(), 2, "each count, live enclaves only");
         assert!(READ_SQL.contains("e.encryption_pubkey_xwing IS NULL AND e.encryption_pubkey_mlkem1024p384 IS NULL"));
         assert!(READ_SQL.contains("AND e.encryption_pubkey_mlkem1024p384 IS NULL) FROM"));
-        assert!(WRITE_SQL.contains("require_secret_wrap_v2 = true"));
-        assert!(WRITE_V3_SQL.contains("require_secret_wrap_v3 = true"));
+        assert!(WRITE_SQL.contains("require_secret_wrap_v2 = require_secret_wrap_v2 OR $2"));
+        assert!(WRITE_SQL.contains("require_secret_wrap_v3 = require_secret_wrap_v3 OR $3"));
+    }
+
+    /// The review of 2026-12-05: one audit entry, one write. Both
+    /// requirements go in ONE statement, executed once by the handler, so a
+    /// failure cannot leave one on and the other off under an entry that
+    /// records both.
+    ///
+    /// To watch it fail: give the handler a second `sqlx::query(` UPDATE.
+    #[test]
+    fn both_requirements_are_written_by_one_statement() {
+        assert_eq!(WRITE_SQL.matches("UPDATE").count(), 1);
+        assert_eq!(WRITE_SQL.matches(';').count(), 0);
+        let source = include_str!("secret_wrap_policy.rs");
+        let production = source.split("#[cfg(test)]").next().unwrap_or_default();
+        assert_eq!(production.matches("UPDATE tenants").count(), 1, "one UPDATE of tenants in this module");
+        assert_eq!(production.matches("sqlx::query(").count(), 1, "one write, in `write`");
+        assert_eq!(production.matches("write(&state.db, tenant_id, turn_on_v2, turn_on_v3)").count(), 1);
+        assert!(!production.contains("begin()"), "one statement needs no transaction");
     }
 }
 
@@ -464,8 +487,19 @@ mod pg_integration {
             if row != (false, 2, false, 3) {
                 return Err(format!("the read gave {row:?}, not (false, 2, false, 3)").into());
             }
-            sqlx::query(WRITE_SQL).bind(tenant).execute(&app).await?;
-            sqlx::query(WRITE_V3_SQL).bind(tenant).execute(&app).await?;
+            // The one statement: nothing asked changes nothing, v3 alone
+            // leaves v2, and a later write asking nothing of v3 leaves it on.
+            write(&app, tenant, false, false).await?;
+            let row: (bool, i64, bool, i64) = sqlx::query_as(READ_SQL).bind(tenant).fetch_one(&app).await?;
+            if row.0 || row.2 {
+                return Err("a write asking nothing turned a requirement on".into());
+            }
+            write(&app, tenant, false, true).await?;
+            let row: (bool, i64, bool, i64) = sqlx::query_as(READ_SQL).bind(tenant).fetch_one(&app).await?;
+            if row.0 || !row.2 {
+                return Err(format!("v3 alone gave {row:?}").into());
+            }
+            write(&app, tenant, true, false).await?;
             let row: (bool, i64, bool, i64) = sqlx::query_as(READ_SQL).bind(tenant).fetch_one(&app).await?;
             if !row.0 || !row.2 {
                 return Err("the writes did not turn them on".into());

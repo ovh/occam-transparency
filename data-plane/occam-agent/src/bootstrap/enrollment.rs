@@ -834,7 +834,7 @@ impl EnrollmentClient {
             .map_err(|_| AttemptFailed::not_delivered(occam_shared::AgentError::ControlPlaneUnreachable))?;
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            let body = crate::http_limits::excerpt(resp).await;
             return Err(AttemptFailed {
                 delivery: if status.is_client_error() {
                     Delivery::Refused
@@ -848,7 +848,7 @@ impl EnrollmentClient {
                 rate_limited: status == reqwest::StatusCode::TOO_MANY_REQUESTS,
             });
         }
-        let parsed: EnrollNonceResponse = resp.json().await.map_err(|e| {
+        let parsed: EnrollNonceResponse = crate::http_limits::json_capped(resp, crate::http_limits::NONCE_MAX).await.map_err(|e| {
             AttemptFailed::not_delivered(occam_shared::AgentError::BootstrapFailed {
                 reason: format!("Enrolment nonce response was not usable: {e}"),
             })
@@ -899,7 +899,7 @@ impl EnrollmentClient {
 
         if !response.status().is_success() {
             let status = response.status();
-            let body = response.text().await.unwrap_or_default();
+            let body = crate::http_limits::excerpt(response).await;
             // A renewal route the control plane does not serve: nothing
             // reached enrollment-svc, and `renew` falls back to /v1/enroll.
             if matches!(route, Route::Renew(_))
@@ -933,8 +933,9 @@ impl EnrollmentClient {
             });
         }
 
-        // A 2xx whose body cannot be read: the control plane has issued.
-        response.json::<EnrollResponse>().await.map_err(|e| AttemptFailed {
+        // A 2xx whose body cannot be read, or is past its bound: the
+        // control plane has issued.
+        crate::http_limits::json_capped::<EnrollResponse>(response, crate::http_limits::ENROL_ANSWER_MAX).await.map_err(|e| AttemptFailed {
             delivery: Delivery::Unknown,
             error: occam_shared::AgentError::BootstrapFailed {
                 reason: format!("Failed to parse enrollment response: {e}"),

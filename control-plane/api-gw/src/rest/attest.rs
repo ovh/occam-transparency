@@ -1253,16 +1253,20 @@ async fn attest_handler(
     }
 
     // TCB-POSTURE (P3, 2026-11-30): the platform and the posture the verifier
-    // answered, kept beside the record; and, when this platform's verdict
-    // differs from its newest recorded one (or it has none), a
-    // `platform.posture_changed` entry first, under the system tenant (a
-    // platform hosts several tenants). Under the enclave's row lock, as the
-    // entry above; two attestations of one platform at once may both write
-    // it, never neither.
+    // answered, kept beside the record; and, when this enclave's verdict on
+    // this platform differs from its newest recorded one there (or it has
+    // none), a `platform.posture_changed` entry first, under the system
+    // tenant (a platform hosts several tenants). Read per enclave since
+    // 2026-12-06: a posture is judged on the guest's own launch TCB, so two
+    // enclaves of one platform can hold two verdicts, and a previous verdict
+    // read per platform made the entry alternate on every attestation of
+    // either. Under the enclave's row lock, as the entry above, which
+    // serialises one enclave's attestations: one entry per change.
     let (platform_id, tcb_posture) = recorded_posture(&verify_json);
     if let (Some(pid), Some(posture)) = (platform_id.as_deref(), tcb_posture.as_ref()) {
-        let previous: Result<Option<Option<String>>, sqlx::Error> = sqlx::query_scalar(PREVIOUS_PLATFORM_VERDICT_SQL)
+        let previous: Result<Option<Option<String>>, sqlx::Error> = sqlx::query_scalar(PREVIOUS_POSTURE_VERDICT_SQL)
             .bind(pid)
+            .bind(req.enclave_id)
             .fetch_optional(&mut *tx)
             .await;
         match previous {
@@ -1291,14 +1295,9 @@ async fn attest_handler(
                     return crate::rest::audit_unavailable();
                 }
             }
-            Err(e) => {
-                tracing::error!(error = %e, "attest: failed to read the platform's previous posture");
-                return error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    OccamErrorCode::KmsUnavailable,
-                    "Failed to persist attestation",
-                );
-            }
+            // A failed read is a 503 (`rest::read_unavailable`), which the
+            // agent backs off on, never a 500: nothing was recorded.
+            Err(e) => return crate::rest::read_unavailable("enclave's previous posture", &e),
         }
     }
     let tcb_posture_json = tcb_posture.as_ref().and_then(|p| serde_json::to_value(p).ok());
@@ -1973,14 +1972,17 @@ fn recorded_posture(
     (platform_id, verified_posture(verify_json))
 }
 
-/// The verdict of a platform's newest record that carries a posture
-/// (TCB-POSTURE P3), read by `idx_attestations_platform`.
-pub const PREVIOUS_PLATFORM_VERDICT_SQL: &str = "SELECT tcb_posture->>'verdict' FROM attestation_records \
-     WHERE platform_id = $1 AND tcb_posture IS NOT NULL \
+/// The verdict of an enclave's newest record on a platform that carries a
+/// posture (TCB-POSTURE P3), read by `idx_attestations_enclave_time`. Per
+/// enclave and platform, never per platform alone: the verdict is judged on
+/// the guest's launch TCB, so two enclaves of one platform may differ, and
+/// the newest record of the platform is then the other enclave's.
+pub const PREVIOUS_POSTURE_VERDICT_SQL: &str = "SELECT tcb_posture->>'verdict' FROM attestation_records \
+     WHERE platform_id = $1 AND enclave_id = $2 AND tcb_posture IS NOT NULL \
      ORDER BY attested_at DESC LIMIT 1";
 
-/// Whether a platform's posture changed: its first posture counts as one
-/// (from none), so the audit log says where each platform started.
+/// Whether an enclave's posture on its platform changed: its first posture
+/// there counts as one (from none), so the audit log says where each started.
 fn posture_changed(previous: Option<&str>, now: occam_shared::tcb_baseline::PostureVerdict) -> bool {
     previous != Some(now.as_str())
 }
@@ -2566,6 +2568,43 @@ mod tests {
         let posture = binds.find(".bind(tcb_posture_json)").expect("the posture bound");
         assert!(latency < pid && pid < posture, "bound in column order");
         assert!(handler.contains("let (platform_id, tcb_posture) = recorded_posture(&verify_json);"));
+    }
+
+    /// The previous verdict is the enclave's own on that platform: read per
+    /// platform alone, two enclaves of one platform holding two verdicts
+    /// (each judged on its launch TCB) made `platform.posture_changed`
+    /// alternate on every attestation. The handler binds the platform, then
+    /// the enclave.
+    #[test]
+    fn the_previous_verdict_is_read_for_the_enclave_on_its_platform() {
+        assert!(
+            PREVIOUS_POSTURE_VERDICT_SQL.contains("WHERE platform_id = $1 AND enclave_id = $2 AND tcb_posture IS NOT NULL"),
+            "{PREVIOUS_POSTURE_VERDICT_SQL}"
+        );
+        let src = include_str!("attest.rs");
+        let handler = &src[..src.find("#[cfg(test)]").expect("the tests")];
+        let read = handler.find("sqlx::query_scalar(PREVIOUS_POSTURE_VERDICT_SQL)").expect("the read");
+        let binds = &handler[read..read + 160];
+        let pid = binds.find(".bind(pid)").expect("the platform bound");
+        let enclave = binds.find(".bind(req.enclave_id)").expect("the enclave bound");
+        assert!(pid < enclave, "{binds}");
+    }
+
+    /// That read failing is a 503 through `rest::read_unavailable`, as every
+    /// failed read of this crate, and not a 500: read in the handler's
+    /// source, between the read and the record.
+    #[test]
+    fn a_previous_posture_that_cannot_be_read_is_a_503() {
+        let src = include_str!("attest.rs");
+        let handler = &src[..src.find("#[cfg(test)]").expect("the tests")];
+        let read = handler.find("sqlx::query_scalar(PREVIOUS_POSTURE_VERDICT_SQL)").expect("the read");
+        let record = handler.find("INSERT INTO attestation_records").expect("the record");
+        let between = &handler[read..record];
+        assert!(
+            between.contains("Err(e) => return crate::rest::read_unavailable(\"enclave's previous posture\", &e),"),
+            "{between}"
+        );
+        assert!(!between.contains("INTERNAL_SERVER_ERROR"), "{between}");
     }
 
     /// A TDX answer's `tdx_registers` reach `cpu_claims.tdx` (2026-10-02):

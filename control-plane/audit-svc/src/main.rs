@@ -90,7 +90,7 @@ use crate::audit_log::{
     EntryView, ListQuery,
 };
 use crate::details_envelope::LegacyDetails;
-use crate::export::{ExportManager, ExportRequest, JobStatus};
+use crate::export::{ExportManager, ExportRequest, JobStatus, PgJobs};
 use crate::pg_engine::PgAuditLogEngine;
 
 // =============================================================================
@@ -518,10 +518,11 @@ async fn start_export(
 /// Returns the current status of the specified export job, including
 /// progress, completion, or error information.
 ///
-/// An unknown id is a 404 - `get_job_status` fails only for that. It was a
-/// 500 until 2026-09-29, which api-gw passed on as a server fault. Jobs live
-/// in this replica's memory: one started on another replica, or before a
-/// restart, is unknown here too.
+/// An unknown id is a 404. It was a 500 until 2026-09-29, which api-gw
+/// passed on as a server fault. Jobs live in the database since API-1
+/// (review of 2026-12-05), so a job started on the other replica, or before
+/// a restart, is answered here too; a store that cannot be read is a 503,
+/// never "not found".
 async fn get_export_status(
     State(state): State<Arc<AppState>>,
     Path(job_id): Path<Uuid>,
@@ -535,25 +536,33 @@ async fn get_export_status(
     );
 
     match state.export_manager.get_job_status(job_id).await {
-        Ok(status) => {
+        Ok(Some(status)) => {
             let body = ApiResponse::<JobStatus> {
                 data: status,
                 request_id,
             };
             (StatusCode::OK, Json(body)).into_response()
         }
-        Err(e) => {
-            tracing::warn!(
-                request_id = %request_id,
-                job_id = %job_id,
-                error = %e,
-                "Export job not found"
-            );
+        Ok(None) => {
+            tracing::warn!(request_id = %request_id, job_id = %job_id, "Export job not found");
             let body = ApiError {
                 error: format!("Export job {job_id} not found"),
                 request_id,
             };
             (StatusCode::NOT_FOUND, Json(body)).into_response()
+        }
+        Err(e) => {
+            tracing::error!(
+                request_id = %request_id,
+                job_id = %job_id,
+                error = %e,
+                "Export job state unreadable"
+            );
+            let body = ApiError {
+                error: "The export job's state could not be read".to_string(),
+                request_id,
+            };
+            (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response()
         }
     }
 }
@@ -835,7 +844,8 @@ async fn main() -> anyhow::Result<()> {
     );
 
     // Initialize the export manager.
-    let export_manager = Arc::new(ExportManager::new(Arc::clone(&audit_engine)));
+    // Its job states in the database, read by every replica (API-1).
+    let export_manager = Arc::new(ExportManager::new(Arc::clone(&audit_engine), Arc::new(PgJobs::new(db.clone()))));
 
     // Build application state.
     let state = Arc::new(AppState {
@@ -896,20 +906,18 @@ mod tests {
             .expect("a connection string that is never reached")
     }
 
+    /// The state of [`state_over`], its export jobs in `jobs`.
+    fn state_with_jobs(db: sqlx::PgPool, jobs: Arc<dyn crate::export::JobStore>) -> Arc<AppState> {
+        let kms: Arc<dyn KmsClient> = Arc::new(MockKmsClient::new());
+        let audit_engine = Arc::new(PgAuditLogEngine::new(kms, db.clone(), "test-region".to_string()));
+        let export_manager = Arc::new(ExportManager::new(Arc::clone(&audit_engine), jobs));
+        Arc::new(AppState { db, audit_engine, export_manager })
+    }
+
     /// The service's real state over `db`, with the test KMS double.
     fn state_over(db: sqlx::PgPool) -> Arc<AppState> {
-        let kms: Arc<dyn KmsClient> = Arc::new(MockKmsClient::new());
-        let audit_engine = Arc::new(PgAuditLogEngine::new(
-            kms,
-            db.clone(),
-            "test-region".to_string(),
-        ));
-        let export_manager = Arc::new(ExportManager::new(Arc::clone(&audit_engine)));
-        Arc::new(AppState {
-            db,
-            audit_engine,
-            export_manager,
-        })
+        let jobs = Arc::new(PgJobs::new(db.clone()));
+        state_with_jobs(db, jobs)
     }
 
     /// The status line `GET path` receives from `app` over a real socket, so
@@ -1051,11 +1059,13 @@ mod tests {
     /// The status line of `GET path` with the Control-Plane token, as
     /// api-gw sends it.
     async fn authorised_status_line(path: &str) -> String {
+        authorised_status_line_over(state_over(unreachable_pool(Duration::from_millis(250))), path).await
+    }
+
+    /// [`authorised_status_line`] against `state`.
+    async fn authorised_status_line_over(state: Arc<AppState>, path: &str) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let app = build_router(
-            state_over(unreachable_pool(Duration::from_millis(250))),
-            occam_shared::internal_auth::AcceptList::api_gw(TOKEN),
-        );
+        let app = build_router(state, occam_shared::internal_auth::AcceptList::api_gw(TOKEN));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind a loopback port");
@@ -1199,11 +1209,21 @@ mod tests {
     /// An export job nobody started is a 404, not the 500 it used to be.
     #[tokio::test]
     async fn an_unknown_export_job_is_a_404() {
-        let line = authorised_status_line(
-            "/api/v1/audit/export/7d1c6a2e-5b4f-4c3d-9e8a-1f2b3c4d5e6f",
-        )
-        .await;
+        let state = state_with_jobs(
+            unreachable_pool(Duration::from_millis(250)),
+            Arc::new(crate::export::MemoryJobs::default()),
+        );
+        let line =
+            authorised_status_line_over(state, "/api/v1/audit/export/7d1c6a2e-5b4f-4c3d-9e8a-1f2b3c4d5e6f").await;
         assert!(line.starts_with("HTTP/1.1 404"), "answered {line:?}");
+    }
+
+    /// An export job whose store cannot be read is a 503, never the 404 of
+    /// a job nobody started (API-1: the jobs are in the database).
+    #[tokio::test]
+    async fn an_unreadable_export_job_store_is_a_503() {
+        let line = authorised_status_line("/api/v1/audit/export/7d1c6a2e-5b4f-4c3d-9e8a-1f2b3c4d5e6f").await;
+        assert!(line.starts_with("HTTP/1.1 503"), "answered {line:?}");
     }
 
     // ── the bytes api-gw's tests read ───────────────────────────────────
@@ -1517,11 +1537,111 @@ mod db_role_tests {
             "SELECT 1 FROM released_secrets LIMIT 1",
             "DELETE FROM audit_log",
             "UPDATE tenants SET status = status",
+            "TRUNCATE audit_export_jobs",
         ] {
             let r = sqlx::query(refused).execute(&pool).await;
             assert!(is_permission_denied(&r), "occam_audit ran `{refused}`: {r:?}");
         }
         pool.close().await;
+        db.drop().await;
+    }
+
+    /// API-1 (review of 2026-12-05): an export job recorded by one replica,
+    /// as `occam_audit`, is read by another replica over a pool of its own,
+    /// through every state; a job left `running` past the stale bound is
+    /// answered `failed`. And a start deletes the tenant's finished jobs
+    /// past its newest `KEPT_JOBS`, as `occam_audit` (the DELETE it is
+    /// granted), never a running one nor another tenant's.
+    ///
+    /// To watch it fail: drop `audit_export_jobs` from `occam_audit`'s grants
+    /// in the schema's service-roles block (or its DELETE alone), make
+    /// `PgJobs::get` skip `FAIL_STALE_JOB_SQL`, or drop `status IN
+    /// ('completed', 'failed') OR` from `PRUNE_JOBS_SQL`.
+    #[tokio::test]
+    #[ignore = "pg_integration: needs OCCAM_TEST_DATABASE_URL (a superuser)"]
+    async fn pg_integration_export_jobs_are_read_by_every_replica() {
+        use crate::export::{Destination, JobStatus, JobStore, PgJobs, Status, STALE_REASON};
+        let Some(url) = test_url() else { return };
+        let db = ScratchDb::new(&url).await;
+        let (pool_a, pool_b) = (db.pool_as(Service::AuditSvc).await, db.pool_as(Service::AuditSvc).await);
+        let first = PgJobs::new(pool_a.clone());
+        let second = PgJobs::new(pool_b.clone());
+        let job = JobStatus {
+            job_id: Uuid::new_v4(),
+            tenant_id: Uuid::new_v4(),
+            status: Status::Pending,
+            entries_exported: 0,
+            total_entries: None,
+            destination: Destination::Syslog {
+                host: "syslog.example.com".into(),
+                port: 6514,
+                use_tls: true,
+                facility: None,
+            },
+            created_at: chrono::Utc::now(),
+            completed_at: None,
+            error: None,
+        };
+        first.insert(&job).await.expect("recorded as occam_audit");
+        let read = second.get(job.job_id).await.expect("read").expect("the other replica knows the job");
+        assert_eq!(read.status, Status::Pending);
+        assert!(matches!(read.destination, Destination::Syslog { port: 6514, .. }), "{:?}", read.destination);
+        first.set_running(job.job_id).await.expect("running");
+        first.set_total(job.job_id, 7).await.expect("total");
+        let read = second.get(job.job_id).await.expect("read").expect("job");
+        assert_eq!((read.status, read.total_entries), (Status::Running, Some(7)));
+        first.finish(job.job_id, Ok(7)).await.expect("finished");
+        let read = second.get(job.job_id).await.expect("read").expect("job");
+        assert_eq!((read.status, read.entries_exported), (Status::Completed, 7));
+        assert!(read.completed_at.is_some());
+        assert!(second.get(Uuid::new_v4()).await.expect("read").is_none(), "an id nobody recorded");
+
+        // A replica that stopped mid-export: its job is answered failed once stale.
+        let stale = JobStatus { job_id: Uuid::new_v4(), created_at: chrono::Utc::now() - chrono::Duration::hours(2), ..job.clone() };
+        first.insert(&stale).await.expect("recorded");
+        first.set_running(stale.job_id).await.expect("running");
+        let read = second.get(stale.job_id).await.expect("read").expect("job");
+        assert_eq!(read.status, Status::Failed);
+        assert_eq!(read.error.as_deref(), Some(STALE_REASON));
+
+        // Retention: one tenant's finished jobs past its newest KEPT_JOBS go
+        // at its next start; a running job and another tenant's job stay.
+        let (tenant, other) = (Uuid::new_v4(), Uuid::new_v4());
+        let aged = |tenant_id: Uuid, secs: i64| JobStatus {
+            job_id: Uuid::new_v4(),
+            tenant_id,
+            created_at: chrono::Utc::now() - chrono::Duration::seconds(secs),
+            ..job.clone()
+        };
+        let (oldest, running, theirs) = (aged(tenant, 3000), aged(tenant, 2900), aged(other, 3000));
+        for j in [&oldest, &running, &theirs] {
+            first.insert(j).await.expect("recorded");
+        }
+        first.finish(oldest.job_id, Ok(0)).await.expect("finished");
+        first.finish(theirs.job_id, Ok(0)).await.expect("finished");
+        first.set_running(running.job_id).await.expect("running");
+        sqlx::query(
+            "INSERT INTO audit_export_jobs (job_id, tenant_id, status, destination, created_at, completed_at) \
+             SELECT uuid_generate_v4(), $1, 'completed', '{}'::jsonb, NOW() - (g * INTERVAL '1 second'), NOW() \
+             FROM generate_series(1, $2) AS g",
+        )
+        .bind(tenant)
+        .bind(crate::export::KEPT_JOBS)
+        .execute(&db.admin)
+        .await
+        .expect("the newer jobs");
+        second.insert(&aged(tenant, 0)).await.expect("a start that prunes, as occam_audit");
+        assert!(second.get(oldest.job_id).await.expect("read").is_none(), "a finished job past the newest is kept");
+        assert!(second.get(running.job_id).await.expect("read").is_some(), "a job being run was deleted");
+        assert!(second.get(theirs.job_id).await.expect("read").is_some(), "another tenant's job was deleted");
+        let held: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_export_jobs WHERE tenant_id = $1")
+            .bind(tenant)
+            .fetch_one(&db.admin)
+            .await
+            .expect("count");
+        assert_eq!(held, crate::export::KEPT_JOBS + 2, "the newest, the running one and the one just started");
+        pool_a.close().await;
+        pool_b.close().await;
         db.drop().await;
     }
 }

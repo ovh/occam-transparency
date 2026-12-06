@@ -904,7 +904,7 @@ async fn list_revocations(
     State(state): State<AppState>,
     tenant_ctx: Option<Extension<crate::middleware::tenant_ctx::TenantCtx>>,
     identity: Option<Extension<AuthIdentity>>,
-    axum::extract::Query(filter): axum::extract::Query<crate::rest::scope::TenantFilter>,
+    axum::extract::Query(filter): axum::extract::Query<crate::rest::scope::PageFilter>,
 ) -> impl axum::response::IntoResponse {
     let own = tenant_ctx.as_ref().map_or_else(
         || identity.as_ref().map_or_else(Uuid::nil, |i| i.tenant_id),
@@ -913,32 +913,50 @@ async fn list_revocations(
     let scope =
         crate::rest::scope::listing_scope(identity.as_ref().map(|e| &e.0), own, filter.tenant_id);
 
+    // One page (API-4, review of 2026-12-05): it was the 100 newest rows and
+    // nothing else, so one fleet-wide revocation hid every earlier one.
+    let (limit, offset) = filter.bounds(REVOCATION_LIST_LIMIT, REVOCATION_LIST_MAX);
+    let total: Result<i64, sqlx::Error> = sqlx::query_scalar(
+        "SELECT count(*) FROM revocation_list r WHERE ($1::uuid IS NULL OR r.tenant_id = $1)",
+    )
+    .bind(scope)
+    .fetch_one(&state.db)
+    .await;
     let read: Result<Vec<RevocationRow>, sqlx::Error> = sqlx::query_as(
         "SELECT r.jti, r.enclave_id, r.tenant_id, e.node_id AS enclave_name, \
          r.reason, r.revoked_at \
          FROM revocation_list r \
          LEFT JOIN enclaves e ON e.id = r.enclave_id \
          WHERE ($1::uuid IS NULL OR r.tenant_id = $1) \
-         ORDER BY r.revoked_at DESC \
-         LIMIT 100",
+         ORDER BY r.revoked_at DESC, r.enclave_id, r.jti \
+         LIMIT $2 OFFSET $3",
     )
     .bind(scope)
+    .bind(limit)
+    .bind(offset)
     .fetch_all(&state.db)
     .await;
     // A failed read is a 503, never `{"data": []}`, which reads as "nothing
     // revoked" (F-EMPTYLIST). A Relying Party's own check, the public lookup
     // `/.well-known/revocations/{jti}`, already failed closed the same way.
-    let rows = match read {
-        Ok(rows) => rows,
-        Err(e) => return crate::rest::read_unavailable("revocations", &e),
+    let (rows, total) = match (read, total) {
+        (Ok(rows), Ok(total)) => (rows, total),
+        (Err(e), _) | (_, Err(e)) => return crate::rest::read_unavailable("revocations", &e),
     };
 
     (
         axum::http::StatusCode::OK,
-        axum::Json(serde_json::json!({ "data": rows })),
+        axum::Json(serde_json::json!({ "data": rows, "total": total, "offset": offset, "limit": limit })),
     )
         .into_response()
 }
+
+/// Rows a page of `GET /revocations` returns when the caller names no
+/// `limit` (API-4): the 100 the listing always answered.
+pub const REVOCATION_LIST_LIMIT: i64 = 100;
+
+/// The most rows one page of `GET /revocations` returns.
+pub const REVOCATION_LIST_MAX: i64 = 500;
 
 // ═══════════════════════════════════════════════════════════════════════════
 // The public lookup
@@ -2158,7 +2176,7 @@ mod read_failure_tests {
     use super::list_revocations;
     use crate::middleware::tenant_ctx::TenantCtx;
     use crate::rest::collateral_endpoints::tests::{admin, assert_unavailable, without_database};
-    use crate::rest::scope::TenantFilter;
+    use crate::rest::scope::PageFilter;
     use axum::extract::{Query, State};
     use axum::response::IntoResponse as _;
 
@@ -2169,7 +2187,7 @@ mod read_failure_tests {
             State(without_database()),
             Some(axum::Extension(TenantCtx { tenant_id: uuid::Uuid::nil() })),
             Some(axum::Extension(admin())),
-            Query(TenantFilter { tenant_id: None }),
+            Query(PageFilter { tenant_id: None, limit: None, offset: 0 }),
         )
         .await
         .into_response();

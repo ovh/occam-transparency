@@ -69,26 +69,55 @@ pub const NEWEST_SQL: &str = "SELECT NOT EXISTS (SELECT 1 FROM published_firmwar
      WHERE n.tee_type = f.tee_type AND n.published_at > f.published_at) \
      FROM published_firmware f WHERE f.sha256 = $1";
 
-/// The whitelist rows that name this firmware (`$2`, the marker and the
-/// hex), and those that name no firmware at all; the rows naming another
-/// firmware are left out by the database. The exact reading is
-/// [`firmware_sha256_of`]'s, applied to what comes back.
+/// The whitelist rows that name this firmware (`$2`, its SHA-256 in
+/// lowercase hex; `$3`, the marker), and those that name no firmware at all;
+/// the rows naming another firmware are left out by the database.
+///
+/// # The reading is [`firmware_sha256_of`]'s, restated in SQL
+///
+/// `substring(source_ref from strpos(source_ref, $3) + char_length($3) for
+/// 65)` is the 65 characters after the FIRST marker (`strpos` answers the
+/// first occurrence, as `split_once` does). A row names `$2` when a marker
+/// exists and those characters are `$2` followed by the end of the text or a
+/// character that is no hexadecimal digit of either case; it names a
+/// firmware at all when they are 64 lowercase hexadecimal characters
+/// followed likewise. In PostgreSQL's regular expressions `$` is the end of
+/// the text only and a bracket expression matches a newline, as the Rust
+/// reads them; 64 characters of `[0-9a-f]` are 64 bytes, so counting
+/// characters here and bytes there reads the same rows. `$2` goes into a
+/// pattern: it is the hex of a SHA-256 this service encoded, never a
+/// caller's text.
+///
+/// Until 2026-12-05 both statements looked for the marker and the hex with
+/// one `strpos`, the firmware named ANYWHERE in the text: a row naming two firmwares
+/// was held by the unpublication's guard for the second while the usage
+/// showed it under the first. `pg_integration_the_sql_reads_a_row_as_the_reader_does`
+/// holds both statements to the Rust over `mrenclaves::FIRMWARE_NAMING_CASES`.
 pub const ROWS_SQL: &str = "SELECT tenant_id, mrenclave, source, source_ref, created_at \
      FROM mrenclave_whitelist WHERE ($1::uuid IS NULL OR tenant_id = $1) \
-       AND (strpos(source_ref, $2) > 0 OR source_ref IS NULL OR strpos(source_ref, $3) = 0) \
+       AND (source_ref IS NULL OR strpos(source_ref, $3::text) = 0 \
+            OR substring(source_ref from strpos(source_ref, $3::text) + char_length($3::text) for 65) \
+               ~ ('^' || $2::text || '([^0-9A-Fa-f]|$)') \
+            OR substring(source_ref from strpos(source_ref, $3::text) + char_length($3::text) for 65) \
+               !~ '^[0-9a-f]{64}([^0-9A-Fa-f]|$)') \
      ORDER BY tenant_id, created_at DESC";
 
 /// The enclaves, not revoked, and their newest passing result.
 pub const ENCLAVES_SQL_HEAD: &str = "SELECT e.id, e.tenant_id, e.node_id, e.status, e.tee_type, lp.jwt FROM enclaves e";
 
 /// The unpublication, guarded: no launch profile names it, a newer firmware
-/// of its TEE exists, and no whitelist row names it. A row written between
-/// the read and this statement leaves the firmware in place (0 rows).
+/// of its TEE exists, and no whitelist row names it (`$2` its SHA-256 in
+/// lowercase hex, `$3` the marker: [`ROWS_SQL`]'s reading of "names it",
+/// which is [`firmware_sha256_of`]'s). A row written between the read and
+/// this statement leaves the firmware in place (0 rows).
 pub const UNPUBLISH_SQL: &str = "DELETE FROM published_firmware f WHERE f.sha256 = $1 \
        AND cardinality(f.profiles) = 0 \
        AND EXISTS (SELECT 1 FROM published_firmware n \
                     WHERE n.tee_type = f.tee_type AND n.published_at > f.published_at) \
-       AND NOT EXISTS (SELECT 1 FROM mrenclave_whitelist w WHERE strpos(w.source_ref, $2) > 0) \
+       AND NOT EXISTS (SELECT 1 FROM mrenclave_whitelist w \
+                        WHERE strpos(w.source_ref, $3::text) > 0 \
+                          AND substring(w.source_ref from strpos(w.source_ref, $3::text) + char_length($3::text) for 65) \
+                              ~ ('^' || $2::text || '([^0-9A-Fa-f]|$)')) \
      RETURNING f.name";
 
 /// What a SEV-SNP `build` row's sentence starts with (`mrenclaves::provenance`):
@@ -343,11 +372,6 @@ fn parse_address(text: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-/// The marker and the hex a `source_ref` naming this firmware carries.
-fn needle(sha_hex: &str) -> String {
-    format!("{FIRMWARE_SHA256_MARKER}{sha_hex}")
-}
-
 /// One enclave as [`ENCLAVES_SQL_HEAD`] reads it.
 #[derive(Debug, sqlx::FromRow)]
 struct EnclaveRow {
@@ -382,7 +406,7 @@ async fn read_usage(
         .map_err(|e| e.to_string())?;
     let rows: Vec<WhitelistRow> = sqlx::query_as(ROWS_SQL)
         .bind(scope)
-        .bind(needle(&firmware.sha256))
+        .bind(&firmware.sha256)
         .bind(FIRMWARE_SHA256_MARKER)
         .fetch_all(&state.db)
         .await
@@ -578,7 +602,8 @@ pub async fn unpublish_firmware(
     }
     let deleted: Result<Option<String>, _> = sqlx::query_scalar(UNPUBLISH_SQL)
         .bind(address.as_slice())
-        .bind(needle(&usage.firmware.sha256))
+        .bind(&usage.firmware.sha256)
+        .bind(FIRMWARE_SHA256_MARKER)
         .fetch_optional(&state.db)
         .await;
     match deleted {
@@ -709,15 +734,47 @@ mod tests {
 
     /// The statements carry what the module says they do: the DELETE is
     /// guarded by the profiles, a newer firmware and the rows, and the rows'
-    /// read leaves out only the rows naming another firmware.
+    /// read leaves out only the rows naming another firmware. Both read
+    /// "names it" from the 65 characters after the FIRST marker, never from
+    /// the firmware's hex found anywhere in the text (the review of
+    /// 2026-12-05).
     #[test]
     fn the_statements_carry_their_guards() {
-        for needle in ["cardinality(f.profiles) = 0", "n.published_at > f.published_at", "NOT EXISTS", "strpos(w.source_ref, $2) > 0"] {
-            assert!(UNPUBLISH_SQL.contains(needle), "{needle}");
+        let flat = |sql: &str| sql.split_whitespace().collect::<Vec<_>>().join(" ");
+        let names_it = |c: &str| {
+            format!(
+                "substring({c} from strpos({c}, $3::text) + char_length($3::text) for 65) ~ ('^' || $2::text || '([^0-9A-Fa-f]|$)')"
+            )
+        };
+        let (unpublish, rows) = (flat(UNPUBLISH_SQL), flat(ROWS_SQL));
+        for needle in [
+            "cardinality(f.profiles) = 0".to_owned(),
+            "n.published_at > f.published_at".to_owned(),
+            format!("NOT EXISTS (SELECT 1 FROM mrenclave_whitelist w WHERE strpos(w.source_ref, $3::text) > 0 AND {})", names_it("w.source_ref")),
+        ] {
+            assert!(unpublish.contains(&needle), "{needle}");
         }
-        assert!(ROWS_SQL.contains("source_ref IS NULL OR strpos(source_ref, $3) = 0"));
-        assert_eq!(needle(THIS), format!("OVMF sha256 {THIS}"));
+        assert!(rows.contains(&format!(
+            "(source_ref IS NULL OR strpos(source_ref, $3::text) = 0 OR {} OR substring(source_ref from strpos(source_ref, $3::text) + char_length($3::text) for 65) !~ '^[0-9a-f]{{64}}([^0-9A-Fa-f]|$)')",
+            names_it("source_ref")
+        )));
+        for sql in [UNPUBLISH_SQL, ROWS_SQL] {
+            assert!(!sql.contains("$2) > 0") && !sql.contains("|| $3"), "the hex anywhere in the text: {sql}");
+        }
         assert!(snp_ref(None).starts_with(SNP_BUILD_PREFIX));
+        assert!(SNP_BUILD_PREFIX.starts_with(crate::rest::mrenclaves::SERVICE_SOURCE_REF_PREFIX));
+    }
+
+    /// The review of 2026-12-05: a row naming two firmwares is the first
+    /// one's alone, for the usage view as for the guard (`ROWS_SQL` and
+    /// `UNPUBLISH_SQL` read it as `firmware_sha256_of` does, held on a
+    /// database by `pg_integration_the_sql_reads_a_row_as_the_reader_does`).
+    #[test]
+    fn a_row_naming_two_firmwares_is_the_first_ones() {
+        let none: &[String] = &[];
+        let both = format!("OVMF sha256 {OTHER} OVMF sha256 {THIS}");
+        assert_eq!(classify(Some(&both), THIS, "SEV_SNP", none), RowClass::Other);
+        assert_eq!(classify(Some(&both), OTHER, "SEV_SNP", none), RowClass::Recorded);
     }
 
     /// The entry is the system tenant's and names the firmware.
@@ -890,11 +947,12 @@ mod pg_integration {
         let pool = db.pool_as(Service::ApiGw).await;
         let delete = |p: &sqlx::PgPool| {
             let p = p.clone();
-            let n = needle(&old_hex);
+            let n = old_hex.clone();
             async move {
                 sqlx::query_scalar::<_, String>(UNPUBLISH_SQL)
                     .bind(old.as_slice())
                     .bind(n)
+                    .bind(FIRMWARE_SHA256_MARKER)
                     .fetch_optional(&p)
                     .await
                     .expect("the DELETE as occam_api_gw")
@@ -904,7 +962,7 @@ mod pg_integration {
         assert!(newest, "the only firmware is the newest");
         let rows: Vec<WhitelistRow> = sqlx::query_as(ROWS_SQL)
             .bind(None::<Uuid>)
-            .bind(needle(&old_hex))
+            .bind(&old_hex)
             .bind(FIRMWARE_SHA256_MARKER)
             .fetch_all(&pool)
             .await
@@ -931,6 +989,100 @@ mod pg_integration {
             .await
             .expect("count");
         assert_eq!(left, 1, "the newer firmware stays");
+        pool.close().await;
+        db.drop().await;
+    }
+
+    /// The review of 2026-12-05: both statements read a row exactly as
+    /// `firmware_sha256_of` does, over the one table of strings
+    /// (`mrenclaves::FIRMWARE_NAMING_CASES`), as `occam_api_gw`. For each
+    /// string alone on the whitelist and each of three firmwares: the rows'
+    /// read returns it when the reader says it names that firmware or none,
+    /// and the guarded DELETE (nothing else holding the firmware) is stopped
+    /// when, and only when, the reader says it names that firmware.
+    ///
+    /// To watch it fail: put `strpos(w.source_ref, $3::text || $2::text) > 0`
+    /// back as `UNPUBLISH_SQL`'s whole row condition (the row naming two
+    /// firmwares then holds the second).
+    #[tokio::test]
+    #[ignore = "pg_integration: needs OCCAM_TEST_DATABASE_URL (a superuser)"]
+    async fn pg_integration_the_sql_reads_a_row_as_the_reader_does() {
+        let Some(url) = test_url() else { return };
+        let db = ScratchDb::new(&url).await;
+        let tenant = Uuid::new_v4();
+        let s = tenant.simple().to_string();
+        sqlx::query(
+            "INSERT INTO tenants (id, name, home_region, encryption_key_ref, pki_ca_key_ref) \
+             VALUES ($1, $2, 'GRA', $3, $4)",
+        )
+        .bind(tenant)
+        .bind(format!("t-{s}"))
+        .bind(format!("T_{s}_ENC"))
+        .bind(format!("T_{s}_PKI"))
+        .execute(&db.admin)
+        .await
+        .expect("the tenant");
+        let (a, b, zero) = ([0x9b_u8; 32], [0xc4_u8; 32], [0_u8; 32]);
+        let newer = [0xee_u8; 32];
+        let pool = db.pool_as(Service::ApiGw).await;
+        let cases = crate::rest::mrenclaves::firmware_naming_cases(&hex::encode(a), &hex::encode(b));
+        let mut held = 0;
+        for (text, names) in &cases {
+            assert_eq!(firmware_sha256_of(text), *names, "the table and the reader: {text:?}");
+            sqlx::query("DELETE FROM mrenclave_whitelist WHERE tenant_id = $1")
+                .bind(tenant)
+                .execute(&db.admin)
+                .await
+                .expect("the whitelist emptied");
+            sqlx::query("INSERT INTO mrenclave_whitelist (tenant_id, mrenclave, source, source_ref) VALUES ($1, $2, 'build', $3)")
+                .bind(tenant)
+                .bind(vec![0xaa_u8; 48])
+                .bind(text)
+                .execute(&db.admin)
+                .await
+                .expect("the row");
+            for firmware in [a, b, zero] {
+                let fw_hex = hex::encode(firmware);
+                sqlx::query("DELETE FROM published_firmware").execute(&db.admin).await.expect("no firmware");
+                publish(&db.admin, firmware, "fw-read", &[], "2026-10-01T00:00:00Z").await;
+                publish(&db.admin, newer, "fw-newer", &[], "2026-11-01T00:00:00Z").await;
+                let rows: Vec<WhitelistRow> = sqlx::query_as(ROWS_SQL)
+                    .bind(Some(tenant))
+                    .bind(&fw_hex)
+                    .bind(FIRMWARE_SHA256_MARKER)
+                    .fetch_all(&pool)
+                    .await
+                    .expect("the rows as occam_api_gw");
+                let names_it = names.as_deref() == Some(fw_hex.as_str());
+                assert_eq!(rows.len() == 1, names_it || names.is_none(), "ROWS_SQL, {fw_hex}: {text:?}");
+                let deleted: Option<String> = sqlx::query_scalar(UNPUBLISH_SQL)
+                    .bind(firmware.as_slice())
+                    .bind(&fw_hex)
+                    .bind(FIRMWARE_SHA256_MARKER)
+                    .fetch_optional(&pool)
+                    .await
+                    .expect("the DELETE as occam_api_gw");
+                assert_eq!(deleted.is_none(), names_it, "UNPUBLISH_SQL, {fw_hex}: {text:?}");
+                held += usize::from(names_it);
+            }
+        }
+        assert!(held >= 7, "the table holds a firmware in {held} cases only");
+        // A row with no `source_ref` names none: read, and holding nothing.
+        sqlx::query("DELETE FROM mrenclave_whitelist WHERE tenant_id = $1").bind(tenant).execute(&db.admin).await.expect("emptied");
+        sqlx::query("INSERT INTO mrenclave_whitelist (tenant_id, mrenclave) VALUES ($1, $2)")
+            .bind(tenant)
+            .bind(vec![0xaa_u8; 48])
+            .execute(&db.admin)
+            .await
+            .expect("a row without a reference");
+        let rows: Vec<WhitelistRow> = sqlx::query_as(ROWS_SQL)
+            .bind(Some(tenant))
+            .bind(hex::encode(newer))
+            .bind(FIRMWARE_SHA256_MARKER)
+            .fetch_all(&pool)
+            .await
+            .expect("the rows as occam_api_gw");
+        assert_eq!(rows.len(), 1, "a row without a reference names no firmware");
         pool.close().await;
         db.drop().await;
     }

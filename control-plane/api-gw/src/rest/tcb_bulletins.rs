@@ -96,16 +96,18 @@ pub const NEWEST_RECORDS_SQL: &str = "SELECT DISTINCT ON (r.bulletin_id) r.recor
 const RECORDS_OF_SQL: &str = "SELECT record_sha256, bulletin_id, record_json, received_at, 0::bigint AS stored \
        FROM tcb_bulletin_records WHERE bulletin_id = $1 ORDER BY received_at DESC, record_sha256 LIMIT 100";
 /// The newest status of every bulletin that has one.
-pub const NEWEST_STATUS_SQL: &str = "SELECT DISTINCT ON (bulletin_id) bulletin_id, status, note, actor, at \
+pub const NEWEST_STATUS_SQL: &str = "SELECT DISTINCT ON (bulletin_id) bulletin_id, status, note, actor, at, record_sha256 \
        FROM tcb_bulletin_status ORDER BY bulletin_id, at DESC, id";
 /// Every status of one bulletin, newest first.
-const STATUSES_OF_SQL: &str = "SELECT bulletin_id, status, note, actor, at FROM tcb_bulletin_status \
+const STATUSES_OF_SQL: &str = "SELECT bulletin_id, status, note, actor, at, record_sha256 FROM tcb_bulletin_status \
       WHERE bulletin_id = $1 ORDER BY at DESC, id LIMIT 200";
-/// A click.
-const INSERT_STATUS_SQL: &str = "INSERT INTO tcb_bulletin_status (id, bulletin_id, status, note, actor) \
-     VALUES ($1, $2, $3, $4, $5) RETURNING at";
-/// Whether a bulletin has a record.
-const HAS_RECORD_SQL: &str = "SELECT EXISTS (SELECT 1 FROM tcb_bulletin_records WHERE bulletin_id = $1)";
+/// A click, with the key of the record it was made on.
+const INSERT_STATUS_SQL: &str = "INSERT INTO tcb_bulletin_status (id, bulletin_id, status, note, actor, record_sha256) \
+     VALUES ($1, $2, $3, $4, $5, $6) RETURNING at";
+/// The key of a bulletin's newest record, no row when it has none: the
+/// order of [`NEWEST_RECORDS_SQL`] within one bulletin.
+const NEWEST_RECORD_KEY_SQL: &str = "SELECT record_sha256 FROM tcb_bulletin_records WHERE bulletin_id = $1 \
+      ORDER BY received_at DESC, record_sha256 LIMIT 1";
 /// Each live enclave's newest passing record: what the exposure judges. The
 /// newest PASS, as `ENCLAVES_BY_POSTURE_SQL` and `NEWEST_PASS_POSTURE_JOIN`
 /// read it, over the statuses the gauge counts.
@@ -629,7 +631,10 @@ pub fn judge(record: &BulletinRecord, single: Option<&Baseline>, e: &LiveEnclave
         // vulnerable where Intel's standard TCB info lists it against the
         // TD's level, and unknown otherwise: that feed may lag Intel's newer
         // evaluation, so its silence is not "met". A posture of before
-        // TDX-POSTURE (`intel_tcb_level`) listed Intel's advisories only.
+        // TDX-POSTURE (`intel_tcb_level`) listed Intel's advisories only and
+        // was judged against no baseline entry: it never reads "met" (it
+        // did until 2026-12-06, on its silence), only vulnerable where the
+        // advisory is listed, and unknown otherwise.
         let legacy = e.posture.as_ref().is_some_and(|p| p.level == tcb_baseline::LEVEL_INTEL);
         let listed = e.posture.as_ref().and_then(|p| p.advisories.iter().find(|a| a.id == record.id));
         if let Some(p) = &e.posture {
@@ -646,7 +651,7 @@ pub fn judge(record: &BulletinRecord, single: Option<&Baseline>, e: &LiveEnclave
             || (status.is_none() && e.intel_advisories.contains(&record.id))
         {
             EnclaveExposure::Vulnerable
-        } else if status == Some(AdvisoryStatus::Met) || (status.is_none() && legacy) {
+        } else if status == Some(AdvisoryStatus::Met) && !legacy {
             EnclaveExposure::Met
         } else {
             EnclaveExposure::Unknown
@@ -798,9 +803,20 @@ pub fn baseline_holds(b: &Baseline, r: &BulletinRecord) -> (bool, bool) {
         let min = held.and_then(|h| h.min);
         differs |= f.firmware.as_ref().is_some_and(|v| firmware != Some(v))
             || f.sev_firmware.as_ref().is_some_and(|v| sev != Some(v))
-            || f.min.as_ref().is_some_and(|m| min != Some(components_of(m)));
+            || f.min.as_ref().is_some_and(|m| states_another(&components_of(m), min.as_ref()));
     }
     (true, differs)
+}
+
+/// Whether a record's components state a value the entry's do not hold. A
+/// component the record does not state is not compared: a revision keeps
+/// the entry's (`tcb_baseline_next::revise`), so the record's silence is not
+/// a difference.
+fn states_another(stated: &Components, held: Option<&Components>) -> bool {
+    let held = held.copied().unwrap_or_default();
+    [(stated.fmc, held.fmc), (stated.bl, held.bl), (stated.tee, held.tee), (stated.snp, held.snp), (stated.ucode, held.ucode)]
+        .iter()
+        .any(|(s, h)| s.is_some() && s != h)
 }
 
 // =============================================================================
@@ -860,6 +876,10 @@ pub struct VulnerabilityRow {
     pub in_baseline: bool,
     /// It does, and the record states a value its entry does not hold.
     pub baseline_differs: bool,
+    /// The newest click approved the bulletin on another record than the
+    /// newest one (or before clicks named their record): the approval no
+    /// longer holds and the status reads `new`.
+    pub approval_lapsed: bool,
     /// The newest record's key.
     pub record_sha256: String,
     /// When it was received.
@@ -904,6 +924,14 @@ pub struct VulnerabilitiesView {
     pub summary: VulnerabilitySummary,
     /// Whether archived bulletins are listed.
     pub include_archived: bool,
+    /// Whether the read stopped at one of its limits ([`MAX_BULLETINS`]
+    /// bulletins, [`MAX_LIVE_ENCLAVES`] live enclaves): the list and its
+    /// counts are then those of what was read, not of everything stored.
+    pub truncated: bool,
+    /// The bulletins whose newest stored record was left out because it no
+    /// longer hashes to its key or no longer reads as a record (each logged
+    /// with its key): they are absent from `bulletins` and from the counts.
+    pub records_unreadable: usize,
     /// The bulletins, most exposed first, then newest.
     pub bulletins: Vec<VulnerabilityRow>,
 }
@@ -941,6 +969,9 @@ pub struct StatusEvent {
     pub actor: String,
     /// When.
     pub at: DateTime<Utc>,
+    /// The key of the bulletin's newest record when the click was made;
+    /// `null` on a click stored before clicks named it (2026-12-05).
+    pub record_sha256: Option<String>,
 }
 
 /// `GET /api/v1/tcb/vulnerabilities/{id}`.
@@ -999,6 +1030,35 @@ fn checked(row: RecordRow) -> Option<StoredRecord> {
     }
 }
 
+/// The rows that read, and how many did not: a row left out is counted,
+/// never only logged, so a view can say its list is short.
+fn checked_all(rows: Vec<RecordRow>) -> (Vec<StoredRecord>, usize) {
+    let read = rows.len();
+    let records: Vec<StoredRecord> = rows.into_iter().filter_map(checked).collect();
+    let unreadable = read - records.len();
+    (records, unreadable)
+}
+
+/// Hold `rows` to `max`: whether there were more. A read asks for one row
+/// more than its limit, so that reaching the limit exactly is not mistaken
+/// for a cut list.
+fn cut<T>(rows: &mut Vec<T>, max: i64) -> bool {
+    let max = usize::try_from(max).unwrap_or(usize::MAX);
+    let over = rows.len() > max;
+    rows.truncate(max);
+    over
+}
+
+/// What a read left out, which a view says ([`VulnerabilitiesView`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Reading {
+    /// More bulletins than [`MAX_BULLETINS`] or more live enclaves than
+    /// [`MAX_LIVE_ENCLAVES`]: the rest was not read.
+    pub truncated: bool,
+    /// Newest records left out by [`checked`].
+    pub records_unreadable: usize,
+}
+
 /// Everything a view reads, once.
 #[derive(Debug, Default)]
 pub struct Loaded {
@@ -1016,31 +1076,75 @@ pub struct Loaded {
 ///
 /// What failed, and the database's error.
 pub async fn load(db: &sqlx::PgPool) -> Result<Loaded, (&'static str, sqlx::Error)> {
-    let rows: Vec<RecordRow> = sqlx::query_as(NEWEST_RECORDS_SQL)
-        .bind(MAX_BULLETINS)
+    load_reading(db).await.map(|(loaded, _)| loaded)
+}
+
+/// [`load`], with what the read left out: a list cut at a limit and the
+/// records that no longer read, both logged here.
+///
+/// # Errors
+///
+/// What failed, and the database's error.
+pub async fn load_reading(db: &sqlx::PgPool) -> Result<(Loaded, Reading), (&'static str, sqlx::Error)> {
+    let mut rows: Vec<RecordRow> = sqlx::query_as(NEWEST_RECORDS_SQL)
+        .bind(MAX_BULLETINS + 1)
         .fetch_all(db)
         .await
         .map_err(|e| ("bulletin records", e))?;
     let statuses: Vec<StatusEvent> =
         sqlx::query_as(NEWEST_STATUS_SQL).fetch_all(db).await.map_err(|e| ("bulletin statuses", e))?;
-    let live: Vec<LiveRow> = sqlx::query_as(LIVE_ENCLAVES_SQL)
-        .bind(MAX_LIVE_ENCLAVES)
+    let mut live: Vec<LiveRow> = sqlx::query_as(LIVE_ENCLAVES_SQL)
+        .bind(MAX_LIVE_ENCLAVES + 1)
         .fetch_all(db)
         .await
         .map_err(|e| ("live enclaves", e))?;
-    Ok(Loaded {
-        records: rows.into_iter().filter_map(checked).collect(),
-        statuses: statuses.into_iter().map(|s| (s.bulletin_id.clone(), s)).collect(),
-        live: live.into_iter().map(LiveEnclave::from).collect(),
-    })
+    let bulletins_cut = cut(&mut rows, MAX_BULLETINS);
+    let enclaves_cut = cut(&mut live, MAX_LIVE_ENCLAVES);
+    if bulletins_cut || enclaves_cut {
+        tracing::warn!(
+            bulletins_cut,
+            enclaves_cut,
+            max_bulletins = MAX_BULLETINS,
+            max_live_enclaves = MAX_LIVE_ENCLAVES,
+            "bulletins: the read stopped at a limit: the view is truncated"
+        );
+    }
+    let (records, records_unreadable) = checked_all(rows);
+    if records_unreadable > 0 {
+        tracing::error!(records_unreadable, "bulletins: stored records left out of the view (each named above)");
+    }
+    Ok((
+        Loaded {
+            records,
+            statuses: statuses.into_iter().map(|s| (s.bulletin_id.clone(), s)).collect(),
+            live: live.into_iter().map(LiveEnclave::from).collect(),
+        },
+        Reading { truncated: bulletins_cut || enclaves_cut, records_unreadable },
+    ))
+}
+
+/// Whether the newest click approved the bulletin on another record than
+/// `newest`, its newest record's key: an approval is a person's reading of
+/// one record's values, so a record that arrives later under the same id
+/// (the vendor revised its page, or the page was read otherwise) is not
+/// approved by it. A click stored before clicks named their record names
+/// none and does not hold either.
+#[must_use]
+pub fn approval_lapsed(click: Option<&StatusEvent>, newest: &str) -> bool {
+    click.is_some_and(|c| c.status == "approved_for_baseline" && c.record_sha256.as_deref() != Some(newest))
 }
 
 /// The effective status: `in_baseline` when the baseline holds the record,
-/// else the newest click's, else `new`.
+/// else the newest click's, else `new`; an approval made on another record
+/// than `newest` ([`approval_lapsed`]) reads `new`, never
+/// `approved_for_baseline`.
 #[must_use]
-pub fn effective_status(in_baseline: bool, differs: bool, click: Option<&StatusEvent>) -> String {
+pub fn effective_status(in_baseline: bool, differs: bool, click: Option<&StatusEvent>, newest: &str) -> String {
     if in_baseline && !differs {
         return "in_baseline".to_owned();
+    }
+    if approval_lapsed(click, newest) {
+        return "new".to_owned();
     }
     click.map_or_else(|| "new".to_owned(), |c| c.status.clone())
 }
@@ -1082,12 +1186,13 @@ pub fn row_of(
         fixed: r.fixed.clone(),
         exposure: exposure_of(&list),
         action: action_of(r, &list),
-        status: effective_status(in_baseline, differs, click),
+        status: effective_status(in_baseline, differs, click, &stored.sha),
         status_note: click.and_then(|c| c.note.clone()),
         status_at: click.map(|c| c.at),
         status_by: click.map(|c| c.actor.clone()),
         in_baseline,
         baseline_differs: in_baseline && differs,
+        approval_lapsed: (!in_baseline || differs) && approval_lapsed(click, &stored.sha),
         record_sha256: stored.sha.clone(),
         record_received_at: stored.received_at,
         records_stored: stored.stored,
@@ -1101,9 +1206,22 @@ fn fix_missing(r: &BulletinRecord) -> bool {
 }
 
 /// The rows, the archived left out unless asked, most exposed first then
-/// newest; the counts over the rows listed.
+/// newest; the counts over the rows listed. A complete read: delegates to
+/// [`view_of_reading`] with nothing left out.
 #[must_use]
 pub fn view_of(loaded: &Loaded, baseline: Option<&Baseline>, include_archived: bool) -> VulnerabilitiesView {
+    view_of_reading(loaded, Reading::default(), baseline, include_archived)
+}
+
+/// [`view_of`], saying what the read left out (`truncated`,
+/// `records_unreadable`).
+#[must_use]
+pub fn view_of_reading(
+    loaded: &Loaded,
+    reading: Reading,
+    baseline: Option<&Baseline>,
+    include_archived: bool,
+) -> VulnerabilitiesView {
     let mut rows = Vec::new();
     let mut vulnerable: BTreeSet<Uuid> = BTreeSet::new();
     let mut fix_not_published = 0;
@@ -1132,6 +1250,8 @@ pub fn view_of(loaded: &Loaded, baseline: Option<&Baseline>, include_archived: b
         }),
         summary,
         include_archived,
+        truncated: reading.truncated,
+        records_unreadable: reading.records_unreadable,
         bulletins: rows,
     }
 }
@@ -1168,7 +1288,7 @@ pub fn keep_subjects(loaded: &Loaded, baseline: Option<&Baseline>) -> Vec<String
     for stored in &loaded.records {
         let r = &stored.record;
         let (in_b, differs) = baseline.map_or((false, false), |b| baseline_holds(b, r));
-        if effective_status(in_b, differs, loaded.statuses.get(&r.id)) != "archived" {
+        if effective_status(in_b, differs, loaded.statuses.get(&r.id), &stored.sha) != "archived" {
             keep.insert(r.id.clone());
             keep.extend(r.cves.iter().map(|c| c.id.clone()));
         }
@@ -1293,11 +1413,11 @@ async fn list(
     if !identity.is_admin {
         return forbidden();
     }
-    let loaded = match load(&state.db).await {
+    let (loaded, reading) = match load_reading(&state.db).await {
         Ok(l) => l,
         Err((what, e)) => return crate::rest::read_unavailable(what, &e),
     };
-    let view = view_of(&loaded, tcb_baseline::embedded(), q.include_archived.unwrap_or(false));
+    let view = view_of_reading(&loaded, reading, tcb_baseline::embedded(), q.include_archived.unwrap_or(false));
     (StatusCode::OK, Json(view)).into_response()
 }
 
@@ -1377,6 +1497,11 @@ pub struct StatusChange {
     /// Required for `on_hold` and `archived`, 1 to 500 characters.
     #[serde(default)]
     pub note: Option<String>,
+    /// The key of the record the caller read (the row's `record_sha256`):
+    /// required for `approved_for_baseline`; when given, the click is
+    /// refused (409) unless it is still the bulletin's newest record.
+    #[serde(default)]
+    pub record_sha256: Option<String>,
 }
 
 /// Why a click is refused, `None` when it holds.
@@ -1384,6 +1509,15 @@ pub struct StatusChange {
 pub fn status_problem(c: &StatusChange) -> Option<&'static str> {
     if !CLICKED_STATUSES.contains(&c.status.as_str()) {
         return Some("status: new, on_hold, archived or approved_for_baseline");
+    }
+    match c.record_sha256.as_deref() {
+        None if c.status == "approved_for_baseline" => {
+            return Some("record_sha256: required to approve, the key of the record that was read");
+        }
+        Some(k) if k.len() != 64 || !k.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) => {
+            return Some("record_sha256: 64 lowercase hexadecimal digits");
+        }
+        _ => {}
     }
     match c.note.as_deref() {
         None if c.status == "on_hold" || c.status == "archived" => Some("note: required to put on hold or to archive"),
@@ -1402,10 +1536,21 @@ pub struct StatusReceipt {
     pub status: String,
     /// When.
     pub at: DateTime<Utc>,
+    /// The record the click was made on: the bulletin's newest then.
+    pub record_sha256: String,
 }
 
-/// The `tcb_bulletin.status_changed` entry, under the system tenant.
-fn status_entry(system_tenant: Uuid, actor: &AuditActor, id: &str, from: &str, change: &StatusChange) -> AuditEntry {
+/// The `tcb_bulletin.status_changed` entry, under the system tenant; it
+/// names the record the click is made on, so that the trail says which
+/// values a person approved.
+fn status_entry(
+    system_tenant: Uuid,
+    actor: &AuditActor,
+    id: &str,
+    from: &str,
+    change: &StatusChange,
+    record: &str,
+) -> AuditEntry {
     AuditEntry {
         tenant_id: system_tenant,
         actor: actor.kind.clone(),
@@ -1413,7 +1558,7 @@ fn status_entry(system_tenant: Uuid, actor: &AuditActor, id: &str, from: &str, c
         action: AuditAction::TcbBulletinStatusChanged,
         enclave_id: None,
         details_plaintext: format!(
-            "bulletin:{id} from:{from} to:{} note_chars:{}",
+            "bulletin:{id} from:{from} to:{} note_chars:{} record:{record}",
             change.status,
             change.note.as_deref().map_or(0, |n| n.chars().count())
         )
@@ -1422,8 +1567,10 @@ fn status_entry(system_tenant: Uuid, actor: &AuditActor, id: &str, from: &str, c
 }
 
 /// `POST /api/v1/tcb/vulnerabilities/{id}/status`. Administrators only
-/// (403); 400 for an id, a status or a note off its rule; 404 when no record
-/// names the bulletin; audited first (503 without the entry).
+/// (403); 400 for an id, a status, a note or a record key off its rule; 404
+/// when no record names the bulletin; 409 when the record the caller read is
+/// no longer the bulletin's newest; audited first (503 without the entry).
+/// The click is stored with the key of the newest record.
 async fn set_status(
     State(state): State<AppState>,
     identity: axum::Extension<AuthIdentity>,
@@ -1437,15 +1584,22 @@ async fn set_status(
         return bad_id();
     }
     let Ok(change) = serde_json::from_slice::<StatusChange>(&body) else {
-        return error_response(StatusCode::BAD_REQUEST, OccamErrorCode::ValidationFailed, "body: {status, note}");
+        return error_response(StatusCode::BAD_REQUEST, OccamErrorCode::ValidationFailed, "body: {status, note, record_sha256}");
     };
     if let Some(p) = status_problem(&change) {
         return error_response(StatusCode::BAD_REQUEST, OccamErrorCode::ValidationFailed, p);
     }
-    match sqlx::query_scalar::<_, bool>(HAS_RECORD_SQL).bind(&id).fetch_one(&state.db).await {
-        Ok(true) => {}
-        Ok(false) => return no_such_bulletin(),
+    let newest: String = match sqlx::query_scalar::<_, String>(NEWEST_RECORD_KEY_SQL).bind(&id).fetch_optional(&state.db).await {
+        Ok(Some(key)) => key,
+        Ok(None) => return no_such_bulletin(),
         Err(e) => return crate::rest::read_unavailable("bulletin records", &e),
+    };
+    if change.record_sha256.as_deref().is_some_and(|read| read != newest) {
+        return error_response(
+            StatusCode::CONFLICT,
+            OccamErrorCode::ValidationFailed,
+            "The bulletin's record changed since it was read: read it again, then set its status",
+        );
     }
     let previous: Option<StatusEvent> = match sqlx::query_as(STATUSES_OF_SQL).bind(&id).fetch_optional(&state.db).await {
         Ok(p) => p,
@@ -1453,7 +1607,7 @@ async fn set_status(
     };
     let from = previous.map_or_else(|| "new".to_owned(), |p| p.status);
     let actor = crate::middleware::auth::audit_actor(Some(&identity.0), identity.tenant_id);
-    if state.audit_client.require(status_entry(state.system_tenant_id, &actor, &id, &from, &change)).await.is_err() {
+    if state.audit_client.require(status_entry(state.system_tenant_id, &actor, &id, &from, &change, &newest)).await.is_err() {
         return crate::rest::audit_unavailable();
     }
     let inserted: Result<(DateTime<Utc>,), _> = sqlx::query_as(INSERT_STATUS_SQL)
@@ -1462,10 +1616,13 @@ async fn set_status(
         .bind(&change.status)
         .bind(change.note.as_deref())
         .bind(&actor.id)
+        .bind(&newest)
         .fetch_one(&state.db)
         .await;
     match inserted {
-        Ok((at,)) => (StatusCode::OK, Json(StatusReceipt { id, status: change.status, at })).into_response(),
+        Ok((at,)) => {
+            (StatusCode::OK, Json(StatusReceipt { id, status: change.status, at, record_sha256: newest })).into_response()
+        }
         Err(e) => {
             tracing::error!(error = %e, "a bulletin's status was not stored");
             error_response(StatusCode::SERVICE_UNAVAILABLE, OccamErrorCode::KmsUnavailable, "The status could not be stored")
@@ -1705,7 +1862,10 @@ pub mod tests {
         assert_eq!(list.iter().map(|e| e.status).collect::<Vec<_>>(), [EnclaveExposure::Vulnerable, EnclaveExposure::Unknown]);
         assert_eq!(action_of(&r, &list).kind, "patch_required");
 
-        // A stored posture of before TDX-POSTURE: Intel's list was the posture.
+        // A stored posture of before TDX-POSTURE: Intel's list was the
+        // posture, nothing judged it against the baseline, so its silence
+        // about an advisory is unknown, never met; a "met" it would carry
+        // is not believed either, and what it lists behind stays vulnerable.
         let mut old = enclave(4, "TDX", None, None, "9");
         old.posture = Some(TcbPosture {
             baseline: None,
@@ -1714,7 +1874,16 @@ pub mod tests {
             verdict: PostureVerdict::Behind,
             advisories: Vec::new(),
         });
-        assert_eq!(judge(&r, None, &old).map(|e| e.status), Some(EnclaveExposure::Met));
+        assert_eq!(judge(&r, None, &old).map(|e| e.status), Some(EnclaveExposure::Unknown));
+        let advisory = |status| tcb_baseline::AdvisoryPosture { id: r.id.clone(), status, missing: None, of_interest: false };
+        if let Some(p) = old.posture.as_mut() {
+            p.advisories = vec![advisory(AdvisoryStatus::Met)];
+        }
+        assert_eq!(judge(&r, None, &old).map(|e| e.status), Some(EnclaveExposure::Unknown));
+        if let Some(p) = old.posture.as_mut() {
+            p.advisories = vec![advisory(AdvisoryStatus::Behind)];
+        }
+        assert_eq!(judge(&r, None, &old).map(|e| e.status), Some(EnclaveExposure::Vulnerable));
     }
 
     /// TCB-POSTURE Q9d: `in_baseline` is computed: the bulletin in service
@@ -1732,13 +1901,14 @@ pub mod tests {
             note: None,
             actor: "a".into(),
             at: now(),
+            record_sha256: Some("c".repeat(64)),
         };
-        assert_eq!(effective_status(true, false, Some(&click)), "in_baseline");
+        assert_eq!(effective_status(true, false, Some(&click), &"c".repeat(64)), "in_baseline");
         let mut newer = r;
         newer.fixed.get_mut("Turin").expect("Turin").min = Some(BTreeMap::from([("snp".to_owned(), 9)]));
         assert_eq!(baseline_holds(b, &newer), (true, true));
-        assert_eq!(effective_status(true, true, Some(&click)), "approved_for_baseline");
-        assert_eq!(effective_status(false, false, None), "new");
+        assert_eq!(effective_status(true, true, Some(&click), &"c".repeat(64)), "approved_for_baseline");
+        assert_eq!(effective_status(false, false, None, &"c".repeat(64)), "new");
         assert_eq!(baseline_holds(b, &record(&intel_01580())), (false, false));
         let mut held = record(&intel_01580());
         held.id = "INTEL-SA-01442".into();
@@ -1762,6 +1932,7 @@ pub mod tests {
             note: Some("no TD".into()),
             actor: "a".into(),
             at: now(),
+            record_sha256: Some("c".repeat(64)),
         };
         let loaded = Loaded {
             records: vec![stored(intel), stored(other), stored(amd)],
@@ -1789,11 +1960,58 @@ pub mod tests {
         assert_eq!(v.bulletins[0].max_cvss.as_ref().map(|m| m.cvss.score), Some(5.9));
     }
 
+    /// A view says what its read left out: a list cut at a limit
+    /// (`truncated`, the limit itself reached exactly is not a cut) and the
+    /// stored records that no longer hash to their key or no longer read
+    /// (`records_unreadable`), which were logged and dropped without a
+    /// count until 2026-12-06. The list route passes both to the view.
+    #[test]
+    fn a_view_says_a_cut_read_and_counts_the_records_that_do_not_read() {
+        let mut exact: Vec<u8> = vec![0; 3];
+        assert!(!cut(&mut exact, 3), "the limit reached exactly is not a cut");
+        assert_eq!(exact.len(), 3);
+        let mut over: Vec<u8> = vec![0; 4];
+        assert!(cut(&mut over, 3));
+        assert_eq!(over.len(), 3, "held to the limit");
+
+        let json = canonical(&record(&amd_3059())).expect("a record");
+        let row = |sha: String, json: &str| RecordRow {
+            record_sha256: sha,
+            bulletin_id: "AMD-SB-3059".to_owned(),
+            record_json: json.to_owned(),
+            received_at: now(),
+            stored: 1,
+        };
+        let (records, unreadable) = checked_all(vec![
+            row(sha256_hex(json.as_bytes()), &json),
+            row("0".repeat(64), &json),
+            row(sha256_hex(b"{}"), "{}"),
+        ]);
+        assert_eq!((records.len(), unreadable), (1, 2), "a wrong key and a record that does not parse are counted");
+
+        let loaded = Loaded { records, ..Loaded::default() };
+        let whole = serde_json::to_value(view_of(&loaded, None, false)).expect("a view");
+        assert_eq!((&whole["truncated"], &whole["records_unreadable"]), (&serde_json::json!(false), &serde_json::json!(0)));
+        let reading = Reading { truncated: true, records_unreadable: unreadable };
+        let short = serde_json::to_value(view_of_reading(&loaded, reading, None, false)).expect("a view");
+        assert_eq!((&short["truncated"], &short["records_unreadable"]), (&serde_json::json!(true), &serde_json::json!(2)));
+        assert_eq!(short["bulletins"].as_array().map(Vec::len), Some(1));
+
+        let src = include_str!("tcb_bulletins.rs");
+        let handlers = &src[..src.find("pub mod tests {").expect("the tests")];
+        assert!(handlers.contains(".bind(MAX_BULLETINS + 1)") && handlers.contains(".bind(MAX_LIVE_ENCLAVES + 1)"));
+        assert!(handlers.contains("let view = view_of_reading(&loaded, reading, tcb_baseline::embedded(),"));
+    }
+
     /// TCB-POSTURE Q9d: a click's note is required to put on hold or to
     /// archive, and held to 500 characters.
     #[test]
     fn tcb_posture_q9d_a_click_is_held_to_its_rule() {
-        let c = |s: &str, n: Option<&str>| StatusChange { status: s.into(), note: n.map(str::to_owned) };
+        let c = |s: &str, n: Option<&str>| StatusChange {
+            status: s.into(),
+            note: n.map(str::to_owned),
+            record_sha256: Some("c".repeat(64)),
+        };
         assert_eq!(status_problem(&c("approved_for_baseline", None)), None);
         assert_eq!(status_problem(&c("archived", Some("not our hardware"))), None);
         assert!(status_problem(&c("archived", None)).is_some());
@@ -1801,6 +2019,73 @@ pub mod tests {
         assert!(status_problem(&c("on_hold", Some(&"x".repeat(501)))).is_some());
         assert!(status_problem(&c("in_baseline", None)).is_some(), "computed, never clicked");
         assert!(status_problem(&c("new", Some("a\u{1b}[31m"))).is_some());
+    }
+
+    /// An approval names the record that was read (2026-12-05): none, or a
+    /// key off its shape, is refused; the other statuses may name none.
+    #[test]
+    fn an_approval_names_the_record_it_was_made_on() {
+        let c = |s: &str, n: Option<&str>, k: Option<&str>| StatusChange {
+            status: s.into(),
+            note: n.map(str::to_owned),
+            record_sha256: k.map(str::to_owned),
+        };
+        let key = "c".repeat(64);
+        assert_eq!(status_problem(&c("approved_for_baseline", None, Some(&key))), None);
+        assert!(status_problem(&c("approved_for_baseline", None, None)).is_some(), "an approval of nothing read");
+        assert_eq!(status_problem(&c("on_hold", Some("wait"), None)), None);
+        for bad in [String::new(), "c".to_owned(), "C".repeat(64), "g".repeat(64), "c".repeat(63), "c".repeat(65)] {
+            assert!(status_problem(&c("approved_for_baseline", None, Some(&bad))).is_some(), "{bad}");
+            assert!(status_problem(&c("on_hold", Some("wait"), Some(&bad))).is_some(), "{bad}");
+        }
+    }
+
+    /// An approval holds for the record it was made on and for no other: a
+    /// record that arrives later under the same id reads `new`, and so does
+    /// an approval stored before clicks named their record. The other
+    /// statuses follow the bulletin, not the record.
+    #[test]
+    fn an_approval_lapses_when_another_record_arrives() {
+        let click = |status: &str, key: Option<&str>| StatusEvent {
+            bulletin_id: "AMD-SB-3059".into(),
+            status: status.into(),
+            note: None,
+            actor: "op".into(),
+            at: DateTime::<Utc>::UNIX_EPOCH,
+            record_sha256: key.map(str::to_owned),
+        };
+        let (read, later) = ("c".repeat(64), "d".repeat(64));
+        let approved = click("approved_for_baseline", Some(&read));
+        assert!(!approval_lapsed(Some(&approved), &read));
+        assert_eq!(effective_status(false, false, Some(&approved), &read), "approved_for_baseline");
+        assert!(approval_lapsed(Some(&approved), &later));
+        assert_eq!(effective_status(false, false, Some(&approved), &later), "new");
+        let legacy = click("approved_for_baseline", None);
+        assert!(approval_lapsed(Some(&legacy), &read), "a click that names no record approves none");
+        assert_eq!(effective_status(false, false, Some(&legacy), &read), "new");
+        let held = click("on_hold", Some(&read));
+        assert!(!approval_lapsed(Some(&held), &later));
+        assert_eq!(effective_status(false, false, Some(&held), &later), "on_hold");
+        assert!(!approval_lapsed(None, &read));
+        assert_eq!(effective_status(true, false, Some(&approved), &later), "in_baseline", "what is in service is computed");
+    }
+
+    /// The entry of a click names the record a person approved, and the
+    /// handler reads that key before it writes the entry.
+    #[test]
+    fn a_click_s_audit_entry_names_its_record() {
+        let actor = AuditActor { kind: occam_shared::ActorType::Admin, id: "op".into() };
+        let change = StatusChange { status: "approved_for_baseline".into(), note: None, record_sha256: Some("c".repeat(64)) };
+        let e = status_entry(Uuid::from_u128(1), &actor, "AMD-SB-3059", "new", &change, &"c".repeat(64));
+        assert_eq!(e.action, AuditAction::TcbBulletinStatusChanged);
+        assert_eq!(
+            String::from_utf8(e.details_plaintext).expect("text"),
+            format!("bulletin:AMD-SB-3059 from:new to:approved_for_baseline note_chars:0 record:{}", "c".repeat(64))
+        );
+        let src = include_str!("tcb_bulletins.rs");
+        let handler = &src[src.find("async fn set_status(").expect("the handler")..];
+        let key = handler.find("NEWEST_RECORD_KEY_SQL").expect("the newest key is read");
+        assert!(key < handler.find(".require(status_entry(").expect("the entry"), "the key is read before the entry names it");
     }
 
     /// TCB-POSTURE Q9d: every write is audited before it is stored.
@@ -1975,6 +2260,7 @@ mod pg_integration {
                 .bind(status)
                 .bind(note)
                 .bind("op")
+                .bind((status == "approved_for_baseline").then(|| "c".repeat(64)))
                 .fetch_one(&mut *conn)
                 .await
                 .map_err(|e| format!("status: {e}"))?;
@@ -1992,12 +2278,28 @@ mod pg_integration {
         if newest.len() != 1 || newest[0].status != "approved_for_baseline" {
             return Err(format!("newest status: {newest:?}"));
         }
-        let has: bool = sqlx::query_scalar(HAS_RECORD_SQL)
-            .bind("AMD-SB-9999")
-            .fetch_one(&mut *conn)
+        if newest[0].record_sha256.as_deref() != Some("c".repeat(64).as_str()) {
+            return Err(format!("the approval lost the record it was made on: {newest:?}"));
+        }
+        if sqlx::query(INSERT_STATUS_SQL)
+            .bind(Uuid::new_v4())
+            .bind("AMD-SB-3059")
+            .bind("approved_for_baseline")
+            .bind(None::<String>)
+            .bind("op")
+            .bind("not a key")
+            .execute(&mut *conn)
             .await
-            .map_err(|e| format!("has: {e}"))?;
-        if has {
+            .is_ok()
+        {
+            return Err("a record key that is not 64 hex digits was stored".into());
+        }
+        let key: Option<String> = sqlx::query_scalar(NEWEST_RECORD_KEY_SQL)
+            .bind("AMD-SB-9999")
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(|e| format!("key: {e}"))?;
+        if key.is_some() {
             return Err("a bulletin with no record has one".into());
         }
         Ok(())

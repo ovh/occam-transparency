@@ -21,8 +21,12 @@
 //! carries the tenant, `occam-api` in `aud` and no `occam-admin`, and the
 //! tenant listing for that identity ([`crate::rest::tenants::list_query`])
 //! lists that tenant and no other. A client this route made that fails it is
-//! deleted again. Each action stores its audit entry first; no secret in an
-//! entry, a log line or an error.
+//! deleted again. A proof that could not be MADE (the token endpoint or
+//! Keycloak's keys unobtainable, the tenant listing unread) is not a proof
+//! that failed ([`Proof`]): the answer says so and says to ask again, and
+//! never that the client is not the tenant's. Each action stores its audit
+//! entry first; no secret in an entry, a log line or an error, and no
+//! database error in an answer.
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -140,22 +144,97 @@ async fn status(
     }
 }
 
+/// What the proof of a client concluded.
+///
+/// Until 2026-12-05 there were two cases, and a proof that could not be made
+/// was answered as one that failed: after a regeneration (the old secret
+/// dead already, the new one not answered) the 503 said the client "is not a
+/// customer client of" its tenant, with the database's error text in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Proof {
+    /// It is a customer client of the tenant.
+    Proved,
+    /// It is not: the problems, a verdict on the client.
+    Wrong(Vec<String>),
+    /// No verdict could be reached now (Keycloak or the database did not
+    /// answer): what was missing, with nothing of the error's own text but
+    /// Keycloak's status. Asking again recovers.
+    NotNow(String),
+}
+
+/// The sentence [`crate::middleware::auth::verify_keycloak_bearer`] answers
+/// when Keycloak's keys could not be obtained: no verdict on the token. A
+/// test holds it to that function's source.
+const KEYS_UNAVAILABLE: &str = "Keycloak's keys could not be obtained to verify it (503)";
+
+/// A token Keycloak did not give: no answer or a 5xx is no verdict; a 4xx
+/// is Keycloak refusing the client's own secret.
+fn token_failure(e: &crate::keycloak_purge::KcError) -> Proof {
+    if onboard::creation_uncertain(e) {
+        Proof::NotNow(format!("no client_credentials token: {e}"))
+    } else {
+        Proof::Wrong(vec![format!("no client_credentials token: {e}")])
+    }
+}
+
+/// A token api-gw's verification did not pass: refused is a verdict, keys
+/// that could not be obtained are not.
+fn bearer_failure(why: &'static str) -> Proof {
+    if why == KEYS_UNAVAILABLE {
+        Proof::NotNow(format!("its token: {why}"))
+    } else {
+        Proof::Wrong(vec![format!("its token: {why}")])
+    }
+}
+
+/// The tenant listing that could not be read: no verdict. The error goes to
+/// the log, never into the answer.
+fn listing_failure(e: &sqlx::Error) -> Proof {
+    tracing::error!(error = %e, "API access: the tenant listing for the new client's token could not be read");
+    Proof::NotNow("the tenant listing for its token could not be read".to_owned())
+}
+
 /// The proof: the new client's token as api-gw judges it, then what it
-/// would list. The problems, empty when it is a customer client of `tenant`.
-async fn prove(state: &AppState, admin: &Admin, client_id: &str, secret: &str, tenant: Uuid) -> Vec<String> {
+/// would list.
+async fn prove(state: &AppState, admin: &Admin, client_id: &str, secret: &str, tenant: Uuid) -> Proof {
     let token = match admin.client_token(client_id, secret, &state.keycloak_issuer).await {
         Ok(t) => t,
-        Err(e) => return vec![format!("no client_credentials token: {e}")],
+        Err(e) => return token_failure(&e),
     };
     let identity = match crate::middleware::auth::verify_keycloak_bearer(&token, state).await {
         Ok(i) => i,
-        Err(why) => return vec![format!("its token: {why}")],
+        Err(why) => return bearer_failure(why),
     };
     let listed: Vec<Uuid> = match crate::rest::tenants::list_query(&identity, false).fetch_all(&state.db).await {
         Ok(rows) => rows.into_iter().map(|r| r.0).collect(),
-        Err(e) => return vec![format!("the tenant listing for its token could not be read: {e}")],
+        Err(e) => return listing_failure(&e),
     };
-    onboard::proof_problems(&onboard::unverified_claims(&token), identity.is_admin, tenant, &listed)
+    let wrong = onboard::proof_problems(&onboard::unverified_claims(&token), identity.is_admin, tenant, &listed);
+    if wrong.is_empty() {
+        Proof::Proved
+    } else {
+        Proof::Wrong(wrong)
+    }
+}
+
+/// The 503 of a creation whose proof could not be made: the client was
+/// taken back (`gone`), nothing is said against it, a retry recovers.
+fn created_not_proved_now(client_id: &str, why: &str, gone: &str) -> String {
+    format!(
+        "{client_id} was created and could not be proved now ({why}); {gone}. Nothing says it was wrong: \
+         create the API access again"
+    )
+}
+
+/// The 503 of a regeneration whose proof could not be made: the previous
+/// secret is dead, the new one is not answered, another regeneration
+/// recovers.
+fn rotated_not_proved_now(client_id: &str, why: &str) -> String {
+    format!(
+        "{client_id}'s secret was regenerated (the previous one no longer works) and the new one could not \
+         be proved now ({why}), so it is not answered. Nothing says the client is wrong: regenerate the \
+         secret again"
+    )
 }
 
 /// The answer that carries a secret: the client, the secret once, the
@@ -261,16 +340,32 @@ async fn create(
             let gone = take_back(&admin, &uuid).await;
             return keycloak_down(&format!("{client_id} created, then: {why}; {gone}"));
         }
+        // Sent, and its Keycloak id never learnt: looked up again and
+        // deleted, so that this creation can be asked again.
+        Err(onboard::MakeError::Unknown(why)) => {
+            let gone = take_back_unknown(&admin, &client_id, tenant.id).await;
+            return keycloak_down(&format!("{client_id}'s creation was sent, then: {why}; {gone}"));
+        }
         Err(e) => return keycloak_down(&e),
     };
-    let wrong = prove(&state, &admin, &client_id, &secret, tenant.id).await;
-    if !wrong.is_empty() {
-        let gone = take_back(&admin, &uuid).await;
-        return refused(
-            StatusCode::SERVICE_UNAVAILABLE,
-            OccamErrorCode::KmsUnavailable,
-            &format!("{client_id} is not a customer client of {}, {gone}: {}", tenant.id, wrong.join("; ")),
-        );
+    match prove(&state, &admin, &client_id, &secret, tenant.id).await {
+        Proof::Proved => {}
+        Proof::Wrong(wrong) => {
+            let gone = take_back(&admin, &uuid).await;
+            return refused(
+                StatusCode::SERVICE_UNAVAILABLE,
+                OccamErrorCode::KmsUnavailable,
+                &format!("{client_id} is not a customer client of {}, {gone}: {}", tenant.id, wrong.join("; ")),
+            );
+        }
+        Proof::NotNow(why) => {
+            let gone = take_back(&admin, &uuid).await;
+            return refused(
+                StatusCode::SERVICE_UNAVAILABLE,
+                OccamErrorCode::KmsUnavailable,
+                &created_not_proved_now(&client_id, &why, &gone),
+            );
+        }
     }
     tracing::info!(tenant_id = %tenant.id, client_id = %client_id, "API client created and proved");
     with_secret(StatusCode::CREATED, &state, &tenant, &client_id, &secret)
@@ -280,6 +375,16 @@ async fn take_back(admin: &Admin, uuid: &str) -> String {
     match onboard::delete(admin, uuid).await {
         Ok(()) => "it was deleted again".to_owned(),
         Err(e) => format!("it could NOT be deleted ({e}): remove it in Keycloak"),
+    }
+}
+
+/// After a creation whose Keycloak id was never learnt
+/// (`onboard::MakeError::Unknown`): what became of the client.
+async fn take_back_unknown(admin: &Admin, client_id: &str, tenant: Uuid) -> String {
+    match onboard::delete_unknown(admin, client_id, tenant).await {
+        Ok(true) => "it existed and was deleted again: create the API access again".to_owned(),
+        Ok(false) => "Keycloak lists no such client: create the API access again".to_owned(),
+        Err(e) => format!("whether it exists could NOT be settled ({e}): look for it in Keycloak and remove it"),
     }
 }
 
@@ -336,19 +441,28 @@ async fn rotate(
         Ok(s) => s,
         Err(e) => return keycloak_down(&e),
     };
-    let wrong = prove(&state, &admin, &client.client_id, &secret, tenant.id).await;
-    if !wrong.is_empty() {
-        return refused(
-            StatusCode::SERVICE_UNAVAILABLE,
-            OccamErrorCode::KmsUnavailable,
-            &format!(
-                "{}'s secret was regenerated (the previous one no longer works), and the client is not a \
-                 customer client of {}: {} - look at it in Keycloak, or run tools/onboard-customer.py",
-                client.client_id,
-                tenant.id,
-                wrong.join("; ")
-            ),
-        );
+    match prove(&state, &admin, &client.client_id, &secret, tenant.id).await {
+        Proof::Proved => {}
+        Proof::Wrong(wrong) => {
+            return refused(
+                StatusCode::SERVICE_UNAVAILABLE,
+                OccamErrorCode::KmsUnavailable,
+                &format!(
+                    "{}'s secret was regenerated (the previous one no longer works), and the client is not a \
+                     customer client of {}: {} - look at it in Keycloak, or run tools/onboard-customer.py",
+                    client.client_id,
+                    tenant.id,
+                    wrong.join("; ")
+                ),
+            );
+        }
+        Proof::NotNow(why) => {
+            return refused(
+                StatusCode::SERVICE_UNAVAILABLE,
+                OccamErrorCode::KmsUnavailable,
+                &rotated_not_proved_now(&client.client_id, &why),
+            );
+        }
     }
     tracing::info!(tenant_id = %tenant.id, client_id = %client.client_id, "API client secret rotated and proved");
     with_secret(StatusCode::OK, &state, &tenant, &client.client_id, &secret)
@@ -389,6 +503,59 @@ mod tests {
     }
 
     const T: &str = "/api/v1/api-clients/00000000-0000-4000-8000-000000000007";
+
+    /// The review of 2026-12-05: a proof that could not be made is no
+    /// verdict. Keycloak not answering or answering 5xx for the token, its
+    /// keys unobtainable, the tenant listing unread: `NotNow`. Keycloak
+    /// refusing the client's secret (4xx), api-gw refusing its token: `Wrong`,
+    /// as before.
+    #[test]
+    fn a_proof_that_could_not_be_made_is_not_a_proof_that_failed() {
+        use crate::keycloak_purge::KcError;
+        let not_now = |p: &Proof| matches!(p, Proof::NotNow(_));
+        assert!(not_now(&token_failure(&KcError::Unavailable("timed out".to_owned()))));
+        assert!(not_now(&token_failure(&KcError::Refused { what: "the new client's token", status: 503 })));
+        assert_eq!(
+            token_failure(&KcError::Refused { what: "the new client's token", status: 401 }),
+            Proof::Wrong(vec!["no client_credentials token: Keycloak refused the new client's token: HTTP 401".to_owned()])
+        );
+        assert!(not_now(&bearer_failure(KEYS_UNAVAILABLE)));
+        assert_eq!(
+            bearer_failure("api-gw's token verification refuses it (401)"),
+            Proof::Wrong(vec!["its token: api-gw's token verification refuses it (401)".to_owned()])
+        );
+        // The sentence is the one the verification answers for keys it
+        // could not obtain, and for nothing else.
+        let auth = include_str!("../middleware/auth.rs");
+        assert_eq!(auth.matches(KEYS_UNAVAILABLE).count(), 1);
+        assert!(auth.contains(&format!("BearerRefusal::KeysUnavailable => \"{KEYS_UNAVAILABLE}\"")));
+    }
+
+    /// The database's error is logged, never answered; and neither answer
+    /// of a proof not made says the client is not the tenant's: both say to
+    /// ask again.
+    #[test]
+    fn a_proof_not_made_answers_no_database_error_and_says_to_ask_again() {
+        let secret_text = "connection to 10.0.0.5:5432 refused for role occam_api_gw";
+        let Proof::NotNow(why) = listing_failure(&sqlx::Error::Protocol(secret_text.to_owned())) else {
+            panic!("an unread listing is no verdict");
+        };
+        assert_eq!(why, "the tenant listing for its token could not be read");
+        let created = created_not_proved_now("occam-acme", &why, "it was deleted again");
+        let rotated = rotated_not_proved_now("occam-acme", &why);
+        for answer in [&created, &rotated] {
+            assert!(!answer.contains("is not a customer client"), "{answer}");
+            assert!(!answer.contains("5432") && !answer.contains("occam_api_gw"), "{answer}");
+            assert!(answer.contains(&why), "{answer}");
+        }
+        assert!(created.contains("it was deleted again") && created.ends_with("create the API access again"));
+        assert!(rotated.contains("the previous one no longer works") && rotated.ends_with("regenerate the secret again"));
+        // `prove` gives the database's error to `listing_failure` alone.
+        let source = include_str!("api_clients.rs");
+        let production = source.split("#[cfg(test)]").next().unwrap_or_default();
+        assert!(production.contains("Err(e) => return listing_failure(&e),"));
+        assert!(!production.contains("could not be read: {e}"));
+    }
 
     #[tokio::test]
     async fn a_tenant_refuses_each_route_403() {

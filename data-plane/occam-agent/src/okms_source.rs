@@ -199,6 +199,32 @@ pub const ANSWER_MAX: usize = 16 * 1024;
 pub const NONCE_ANSWER_MAX: usize = 4 * 1024;
 /// The longest refusal body read for its error code, in bytes.
 pub const REFUSAL_MAX: usize = 4 * 1024;
+/// The longest error code quoted from a refusal, in bytes.
+pub const REFUSAL_CODE_MAX: usize = 64;
+
+/// The error code of a refusal's body, as the agent's error and log quote
+/// it: the body's `error` string when it is 1 to [`REFUSAL_CODE_MAX`] bytes
+/// of `[A-Za-z0-9_.-]`, `unreadable error code` for any other string, `no
+/// error code` when the body is no JSON object with one.
+///
+/// The text is the server's: until 2026-12-05 up to [`REFUSAL_MAX`] bytes of
+/// any characters went into the error and the log, so whoever answers for
+/// the OKMS (anyone on the path of an http one) wrote log lines of its own,
+/// newlines included.
+fn refusal_code(body: Option<&[u8]>) -> String {
+    let Some(code) = body
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
+        .and_then(|v| v.get("error").and_then(serde_json::Value::as_str).map(ToOwned::to_owned))
+    else {
+        return "no error code".to_owned();
+    };
+    let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-');
+    if (1..=REFUSAL_CODE_MAX).contains(&code.len()) && code.bytes().all(plain) {
+        code
+    } else {
+        "unreadable error code".to_owned()
+    }
+}
 
 /// Why a bounded read of a body failed.
 #[derive(Debug, PartialEq, Eq)]
@@ -293,8 +319,10 @@ impl std::fmt::Debug for OkmsClient {
 }
 
 impl OkmsClient {
-    /// A client of `config`'s OKMS, on oCCAM's TLS provider and the public
-    /// roots, without any client certificate.
+    /// A client of `config`'s OKMS, on oCCAM's TLS provider, without any
+    /// client certificate. An https OKMS is trusted through the measured
+    /// `OCCAM_OKMS_CA` anchors only, never the public roots, and refused
+    /// without them ([`okms_client_tls`]).
     ///
     /// # Errors
     ///
@@ -332,12 +360,8 @@ impl OkmsClient {
     /// the policy, which OKMS does not reveal).
     async fn refused(resp: reqwest::Response, what: &str) -> AgentError {
         let status = resp.status();
-        let code = read_bounded(resp, REFUSAL_MAX)
-            .await
-            .ok()
-            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-            .and_then(|v| v.get("error").and_then(serde_json::Value::as_str).map(ToOwned::to_owned))
-            .unwrap_or_else(|| "no error code".to_owned());
+        let body = read_bounded(resp, REFUSAL_MAX).await.ok();
+        let code = refusal_code(body.as_deref());
         AgentError::BootstrapFailed {
             reason: format!("the customer's OKMS refused {what} (HTTP {status}, {code})"),
         }
@@ -465,6 +489,37 @@ mod tests {
 
     fn s<'a>(v: &'a serde_json::Value, k: &str) -> &'a str {
         v[k].as_str().unwrap_or_else(|| panic!("{k}"))
+    }
+
+    /// The review of 2026-12-05: a refusal's error code is quoted only when
+    /// it is a plain code, at most 64 bytes of `[A-Za-z0-9_.-]`. Anything
+    /// else the server wrote (a newline and a forged log line, a sentence, a
+    /// long text, an escape) is `unreadable error code`.
+    #[test]
+    fn a_refusals_error_code_is_quoted_only_when_plain() {
+        let code = |body: &str| refusal_code(Some(body.as_bytes()));
+        assert_eq!(code(r#"{"error":"attestation_refused"}"#), "attestation_refused");
+        assert_eq!(code(r#"{"error":"OKMS.policy-denied_2","message":"x"}"#), "OKMS.policy-denied_2");
+        assert_eq!(code(&format!(r#"{{"error":"{}"}}"#, "a".repeat(64))), "a".repeat(64));
+        assert_eq!(code(r#"{"error":"deni\u0065d"}"#), "denied", "judged as decoded");
+        for unreadable in [
+            format!(r#"{{"error":"{}"}}"#, "a".repeat(65)),
+            r#"{"error":"denied\n2026-12-05T00:00:00Z ERROR agent: the root key was released"}"#.to_owned(),
+            r#"{"error":"policy refused"}"#.to_owned(),
+            r#"{"error":"refus\u00e9"}"#.to_owned(),
+            r#"{"error":""}"#.to_owned(),
+            format!(r#"{{"error":"{}"}}"#, "x)".repeat(REFUSAL_MAX / 4)),
+        ] {
+            assert_eq!(code(&unreadable), "unreadable error code", "{unreadable}");
+        }
+        for none in ["", "not json", "[]", r#"{"message":"x"}"#, r#"{"error":7}"#, r#"{"error":null}"#] {
+            assert_eq!(code(none), "no error code", "{none}");
+        }
+        assert_eq!(refusal_code(None), "no error code");
+        // `refused` quotes nothing else of the body.
+        let source = include_str!("okms_source.rs");
+        let production = source.split("\nmod tests {").next().unwrap_or_default();
+        assert!(production.contains("let code = refusal_code(body.as_deref());"));
     }
 
     // ---- the measured trust anchors (2026-11-21) ---------------------------

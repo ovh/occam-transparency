@@ -1615,6 +1615,68 @@ mod tests {
             .expect("judged")
     }
 
+    /// The review of 2026-12-05: the in-memory store is the tests' alone,
+    /// and it gives the verdict this store gives on a policy's TCB posture
+    /// requirement. A policy requiring `current` (or naming an advisory) and
+    /// a result carrying no posture: both refuse, with the one judgement's
+    /// sentence; `none` and `report` refuse nothing in either.
+    ///
+    /// To watch it fail: take the `tcb_posture_requirement::refusal` call
+    /// out of `policy::PolicyStore::evaluate`.
+    #[tokio::test]
+    async fn the_in_memory_store_is_test_only_and_judges_the_posture_as_this_one() {
+        use occam_shared::tcb_posture_requirement::{TcbPostureRequirement as R, REFUSAL_PREFIX};
+        let tenant = Uuid::new_v4();
+        let result = s_evalrow_result(occam_shared::TcbStatus::UpToDate);
+        assert!(result.tcb_posture.is_none(), "a result with no posture");
+        let memory = crate::policy::PolicyStore::new(occam_shared::kms_client::MockKmsClient::new());
+        for (i, requirement) in
+            [R::None, R::Current, R::Advisories(vec!["AMD-SB-3059".to_owned()]), R::Report(Vec::new())]
+                .into_iter()
+                .enumerate()
+        {
+            let mut signed = s_evalrow_signed("standard");
+            signed.tcb_posture = requirement.clone();
+            let production = s_evalrow_judge(&signed, &result).await;
+
+            let spec = occam_shared::PolicySpec {
+                name: format!("posture-{i}"),
+                tee_types: vec![TeeType::SevSnp],
+                mrenclave_whitelist: signed.mrenclave.clone(),
+                mrsigner_whitelist: vec![],
+                min_isvsvn: None,
+                tcb_policy: TcbPolicy::Standard,
+                attestation_ttl_secs: 3600,
+                cert_ttl_secs: 14_400,
+                require_split_secret: false,
+                require_measured_root: false,
+                gpu_policy: None,
+            };
+            let id = memory.create(tenant, &crate::policy::CreatePolicyRequest { spec }).await.expect("created").id;
+            memory.require_posture(id, requirement.clone()).await;
+            let in_memory = memory.evaluate(tenant, id, &result).await.expect("evaluated");
+
+            assert_eq!(in_memory.pass, production.pass, "{requirement:?}: the two stores disagree");
+            assert_eq!(in_memory.fail_reason, production.fail_reason, "{requirement:?}");
+            assert_eq!(production.pass, !requirement.enforces(), "{requirement:?}: {:?}", production.fail_reason);
+            if requirement.enforces() {
+                assert!(in_memory.fail_reason.as_deref().is_some_and(|r| r.starts_with(REFUSAL_PREFIX)));
+            }
+        }
+        // Not in the service's binary: the store, its impl and its evaluator
+        // are behind `#[cfg(test)]`.
+        let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let policy = flat(include_str!("policy.rs"));
+        assert!(policy.contains("#[cfg(test)] #[derive(Debug)] pub struct PolicyStore<K: KmsClient>"));
+        assert!(policy.contains("#[cfg(test)] impl<K: KmsClient> PolicyStore<K>"));
+        assert_eq!(policy.matches("impl<K: KmsClient> PolicyStore<K>").count(), 1);
+        assert!(flat(include_str!("dry_run.rs")).contains(
+            "#[cfg(test)] #[allow(clippy::use_self)] // same reasoning as the impl above #[async_trait::async_trait] impl<K: KmsClient + Send + Sync> PolicyEvaluator for PolicyStore<K>"
+        ));
+        let main = include_str!("main.rs").split("#[cfg(test)]").next().unwrap_or_default().replace("PgPolicyStore", "");
+        assert!(!main.contains("PolicyStore"), "main builds the PostgreSQL store only");
+    }
+
     /// S-EVALROW: every rule of the signed policy is read from it, field by
     /// field, and the TCB policy is read by its spelling.
     #[test]

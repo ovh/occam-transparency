@@ -89,14 +89,20 @@ fn expand(seed: &[u8; 32]) -> Result<Expanded, UnwrapError> {
     let mut xof = shake::Shake256::default();
     xof.update(seed);
     let mut reader = xof.finalize_xof();
-    let mut pq = Zeroizing::new([0u8; 64]);
-    let mut t = Zeroizing::new([0u8; 48]);
-    reader.read(pq.as_mut());
-    reader.read(t.as_mut());
-    let dk_pq = ml_kem::DecapsulationKey1024::from_seed((*pq).into());
+    // Both halves are read straight into the types the two libraries take,
+    // each inside `Zeroizing`: no plain array of the ML-KEM seed or of the
+    // P-384 scalar is made on the way (until 2026-12-05 each was copied out
+    // of its `Zeroizing` buffer into a temporary nothing wiped).
+    let mut pq = Zeroizing::new(ml_kem::Seed::default());
+    let mut t = Zeroizing::new(p384::FieldBytes::default());
+    reader.read(pq.as_mut_slice());
+    reader.read(t.as_mut_slice());
+    // `from_seed` takes its seed by value: the one copy left is the
+    // library's own argument.
+    let dk_pq = ml_kem::DecapsulationKey1024::from_seed(*pq);
     // `from_bytes` refuses zero and a value not below the order: the one
     // candidate of draft-irtf-cfrg-hybrid-kems's RandomScalar for P-384.
-    let dk_t = p384::SecretKey::from_bytes(&(*t).into()).map_err(|_| UnwrapError::DecryptionFailed)?;
+    let dk_t = p384::SecretKey::from_bytes(&t).map_err(|_| UnwrapError::DecryptionFailed)?;
     Ok(Expanded { dk_pq, dk_t })
 }
 
@@ -132,8 +138,10 @@ fn decapsulate(seed: &[u8; 32], enc: &[u8]) -> Result<Zeroizing<[u8; 32]>, Unwra
     Digest::update(&mut combiner, ct_t);
     Digest::update(&mut combiner, ek_t.as_bytes());
     Digest::update(&mut combiner, KEM_LABEL);
+    // Written into the wiped buffer itself: `finalize()` would leave the
+    // hybrid shared secret in a plain array of its own.
     let mut out = Zeroizing::new([0u8; 32]);
-    out.copy_from_slice(&combiner.finalize());
+    Digest::finalize_into(combiner, (&mut *out).into());
     Ok(out)
 }
 
@@ -230,6 +238,26 @@ mod tests {
     use super::*;
 
     const FIXTURE: &str = include_str!("../../../control-plane/shared/tests/fixtures/secret_wrap_v3.json");
+
+    /// The review of 2026-12-05: the ML-KEM seed, the P-384 scalar and the
+    /// hybrid shared secret never leave a `Zeroizing` buffer for a plain
+    /// temporary. Memory hygiene only: the fixture's bytes, read by the
+    /// tests below, are what they were.
+    #[test]
+    fn no_secret_temporary_escapes_its_wiped_buffer() {
+        let source = include_str!("secret_v3.rs");
+        let production = source.split("#[cfg(test)]").next().unwrap_or_default();
+        for escaped in ["(*pq).into()", "(*t).into()", "combiner.finalize()"] {
+            assert!(!production.contains(escaped), "{escaped} copies a secret out of its Zeroizing buffer");
+        }
+        for kept in [
+            "Zeroizing::new(ml_kem::Seed::default())",
+            "Zeroizing::new(p384::FieldBytes::default())",
+            "Digest::finalize_into(combiner, (&mut *out).into())",
+        ] {
+            assert!(production.contains(kept), "{kept}");
+        }
+    }
 
     fn fixture() -> serde_json::Value {
         serde_json::from_str(FIXTURE).expect("the fixture is JSON")

@@ -387,7 +387,7 @@ impl SecretClient {
                 ),
             });
         }
-        let parsed: ReleaserNonce = resp.json().await.map_err(|e| AgentError::BootstrapFailed {
+        let parsed: ReleaserNonce = crate::http_limits::json_capped(resp, crate::http_limits::NONCE_MAX).await.map_err(|e| AgentError::BootstrapFailed {
             reason: format!("the share releaser's nonce was not usable: {e}"),
         })?;
         checked_releaser_nonce(parsed).map(Some)
@@ -629,7 +629,7 @@ impl SecretClient {
             });
         }
 
-        resp.json().await.map_err(|e| AgentError::BootstrapFailed {
+        crate::http_limits::json_capped(resp, crate::http_limits::RELEASE_MAX).await.map_err(|e| AgentError::BootstrapFailed {
             reason: format!("the release of {name} was not usable: {e}"),
         })
     }
@@ -692,7 +692,7 @@ impl SecretClient {
             });
         }
 
-        let parsed: ShareResponse = resp.json().await.map_err(|e| AgentError::BootstrapFailed {
+        let parsed: ShareResponse = crate::http_limits::json_capped(resp, crate::http_limits::RELEASE_MAX).await.map_err(|e| AgentError::BootstrapFailed {
             reason: format!("the releaser's answer was not usable: {e}"),
         })?;
 

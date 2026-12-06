@@ -420,8 +420,10 @@ fn normalise_filters(params: &ListParams) -> ListFilters {
 }
 
 /// The listing's `total`: the rows its filters select, before the page is
-/// cut. 0 when the count fails, as before 2026-11-28 (the page itself
-/// answers the read's failure).
+/// cut. A count that fails is the error, and the listing answers it 503
+/// (`read_unavailable`, F-EMPTYLIST): until 2026-12-05 it was read as 0, so a
+/// page whose rows were read and whose count was not answered `total: 0`
+/// with a 200.
 ///
 /// Out of `list_enclaves` for clippy's 100-line limit, which the `key_mode`
 /// filter pushed it past. The last attestation's join since that day: the
@@ -434,7 +436,7 @@ async fn count_enclaves(
     status: Option<&str>,
     key_mode: Option<&'static str>,
     posture: Option<&'static str>,
-) -> (i64,) {
+) -> Result<(i64,), sqlx::Error> {
     let count_sql = format!(
         "SELECT COUNT(*) FROM enclaves e \
          LEFT JOIN attestation_records ar ON ar.id = e.last_attestation_id \
@@ -456,7 +458,6 @@ async fn count_enclaves(
         .bind(posture)
         .fetch_one(&state.db)
         .await
-        .unwrap_or((0,))
 }
 
 async fn list_enclaves(
@@ -494,11 +495,7 @@ async fn list_enclaves(
     // unchanged. A control that looks like it worked is worse than one that is
     // visibly missing.
     //
-    let ListFilters {
-        search,
-        tee_type,
-        status,
-    } = normalise_filters(&params);
+    let ListFilters { search, tee_type, status } = normalise_filters(&params);
     let (key_mode, posture) = match key_mode_filter(params.key_mode.as_deref())
         .and_then(|m| posture_filter(params.tcb_posture.as_deref()).map(|p| (m, p)))
     {
@@ -509,8 +506,12 @@ async fn list_enclaves(
     };
 
     let total =
-        count_enclaves(&state, scope, search.as_deref(), tee_type.as_deref(), status.as_deref(), key_mode, posture)
-            .await;
+        match count_enclaves(&state, scope, search.as_deref(), tee_type.as_deref(), status.as_deref(), key_mode, posture)
+            .await
+        {
+            Ok(total) => total,
+            Err(e) => return super::read_unavailable("enclaves", &e),
+        };
 
     // SECURITY: an ORDER BY cannot be a bound parameter, so the column is
     // chosen from a fixed set and never interpolated from the request. An
@@ -1741,6 +1742,24 @@ mod failed_read_tests {
         let answer = delete_enclave(State(state.clone()), ctx, None, Path(Uuid::from_u128(1))).await.into_response();
         assert_eq!(status_and_code(answer).await, (StatusCode::SERVICE_UNAVAILABLE, "OCCAM_ERR_012".to_owned()));
         let answer = policy_not_attached(&state, Some(Uuid::from_u128(2)), Some(Uuid::from_u128(7))).await;
+        assert_eq!(status_and_code(answer).await, (StatusCode::SERVICE_UNAVAILABLE, "OCCAM_ERR_012".to_owned()));
+    }
+
+    /// The review of 2026-12-05: a count that cannot be read is the
+    /// listing's 503, never `total: 0`. The count is the listing's first
+    /// read, so with no database the answer is its `read_unavailable`.
+    ///
+    /// To watch it fail: give `count_enclaves` its `.unwrap_or((0,))` back
+    /// (the listing then goes on to the page's read and answers its 500).
+    #[tokio::test]
+    async fn a_count_unread_is_a_503_not_a_total_of_zero() {
+        let state = with_audit(occam_shared::audit_client::AuditClient::accept_all());
+        let failed = count_enclaves(&state, None, None, None, None, None, None).await;
+        assert!(failed.is_err(), "a failed count is an error, not 0");
+        let mut request = axum::extract::Request::new(axum::body::Body::empty());
+        request.extensions_mut().insert(TenantCtx { tenant_id: Uuid::from_u128(7) });
+        let params: ListParams = serde_json::from_value(serde_json::json!({})).expect("no filter");
+        let answer = list_enclaves(State(state), Query(params), request).await.into_response();
         assert_eq!(status_and_code(answer).await, (StatusCode::SERVICE_UNAVAILABLE, "OCCAM_ERR_012".to_owned()));
     }
 }

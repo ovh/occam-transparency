@@ -410,7 +410,10 @@ async fn get_ca_cert(
 }
 
 /// `GET /pki/certs` and `GET /pki/certificates` - the issued agent
-/// certificates, newest first, at most [`CERT_LIST_LIMIT`].
+/// certificates, newest first, one page: `limit` rows ([`CERT_LIST_LIMIT`]
+/// when absent, at most [`CERT_LIST_MAX`]) after `offset` (API-4, review of
+/// 2026-12-05). Still a bare array: a caller pages until a page is shorter
+/// than its `limit`.
 ///
 /// # What changed on 2026-09-28
 ///
@@ -432,7 +435,7 @@ async fn list_certs(
     State(state): State<AppState>,
     tenant_ctx: axum::Extension<TenantCtx>,
     identity: axum::Extension<AuthIdentity>,
-    Query(params): Query<crate::rest::scope::TenantFilter>,
+    Query(params): Query<crate::rest::scope::PageFilter>,
 ) -> impl IntoResponse {
     // `None` means every tenant. The certificate issued to the enclave
     // that enrolled on 2026-09-15 was invisible here for exactly this
@@ -440,10 +443,12 @@ async fn list_certs(
     let scope =
         crate::rest::scope::listing_scope(Some(&identity), tenant_ctx.tenant_id, params.tenant_id);
     let now = Utc::now();
+    let (limit, offset) = params.bounds(CERT_LIST_LIMIT, CERT_LIST_MAX);
 
     let result: Result<Vec<CertRow>, _> = sqlx::query_as(CERT_LIST)
         .bind(scope)
-        .bind(CERT_LIST_LIMIT)
+        .bind(limit)
+        .bind(offset)
         .fetch_all(&state.db)
         .await;
 
@@ -466,9 +471,13 @@ async fn list_certs(
     }
 }
 
-/// Rows the listing returns. Every enrolment and every renewal issues one, so
-/// this is a window onto the newest, not the whole history.
-const CERT_LIST_LIMIT: i64 = 100;
+/// Rows a page of the listing returns when the caller names no `limit`.
+/// Every enrolment and every renewal issues one, so the history is long: it
+/// is read page by page (`offset`).
+pub const CERT_LIST_LIMIT: i64 = 100;
+
+/// The most rows one page returns, whatever `limit` asks.
+pub const CERT_LIST_MAX: i64 = 500;
 
 /// The listing: each certificate with the CA recorded as having issued it
 /// (2026-10-06), whose subject and epoch the answer names. `occam` holds
@@ -479,8 +488,8 @@ const CERT_LIST: &str = "SELECT c.id, c.serial, c.enclave_id, c.tenant_id, c.sub
      FROM agent_certificates c \
      LEFT JOIN pki_certificates p ON p.id = c.issuer_ca_id \
      WHERE ($1::uuid IS NULL OR c.tenant_id = $1) \
-     ORDER BY c.issued_at DESC \
-     LIMIT $2";
+     ORDER BY c.issued_at DESC, c.id \
+     LIMIT $2 OFFSET $3";
 
 /// `DELETE /pki/certs/:cert_id` - revoke an **enclave**, by enclave id.
 ///
@@ -1041,6 +1050,15 @@ mod tests {
     fn the_certificate_route_revokes_as_an_administrator() {
         assert_eq!(CERT_ROUTE_REVOCATION_REASON, RevocationReason::AdminRevoked);
         assert_eq!(CERT_ROUTE_REVOCATION_REASON.to_string(), "admin_revoked");
+    }
+
+    /// The listing reads one page, in an order two rows issued at the same
+    /// instant cannot change between two pages (a row would be read twice
+    /// and another never). To watch it fail: drop `OFFSET $3` or `, c.id`.
+    #[test]
+    fn the_certificate_listing_reads_one_page_in_a_stable_order() {
+        assert!(CERT_LIST.ends_with("ORDER BY c.issued_at DESC, c.id LIMIT $2 OFFSET $3"), "{CERT_LIST}");
+        const { assert!(CERT_LIST_LIMIT <= CERT_LIST_MAX) };
     }
 
     fn at(secs: i64) -> DateTime<Utc> {
