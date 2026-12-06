@@ -60,7 +60,17 @@
 //! again a minute later, up to [`MAX_ATTEMPTS`] times, then the job is
 //! `failed`; `POST /purge` again resumes it. The Keycloak step needs the
 //! purge credential, which only the api-gw pods hold: a replica without it
-//! leaves the job for one that has it ([`StepError::Wait`]).
+//! never claims a job that stands at that step ([`steps_not_here`], the
+//! same for the rows' deletion), so a pod claims it at its next poll.
+//!
+//! Until 2026-12-06 every replica claimed every job, and one without the
+//! credential left the step for a minute ([`StepError::Wait`], which stays
+//! for a credential gone between the claim and the step). The first purge
+//! run against the deployed service, that day, stood at the Keycloak step
+//! for as long as it was watched: a guest that left the job polls every
+//! five seconds counted from the moment it left it, so one of its polls
+//! falls just after the minute's lease ends, ahead of the one pod that
+//! could run the step.
 //!
 //! # Refused
 //!
@@ -996,11 +1006,28 @@ fn purge_pool() -> Option<&'static sqlx::PgPool> {
     .as_ref()
 }
 
-/// Claims the oldest running job whose lease passed.
+/// The steps a replica cannot run, by what it holds: the Keycloak step
+/// without the Keycloak purge credential, the rows' deletion without the
+/// purge database credential. A decision-plane guest holds neither.
+#[must_use]
+pub fn steps_not_here(keycloak_credential: bool, purge_db_credential: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    if !keycloak_credential {
+        out.push(Step::DeleteIdentities.as_str().to_owned());
+    }
+    if !purge_db_credential {
+        out.push(Step::DeleteRows.as_str().to_owned());
+    }
+    out
+}
+
+/// Claims the oldest running job whose lease passed and whose step this
+/// replica can run (`$2`: [`steps_not_here`]).
 pub const CLAIM_SQL: &str = "UPDATE tenant_purge_jobs SET lease_until = NOW() + make_interval(secs => $1), \
      updated_at = NOW() \
      WHERE id = (SELECT id FROM tenant_purge_jobs WHERE state = 'running' \
                  AND (lease_until IS NULL OR lease_until < NOW()) \
+                 AND NOT (step = ANY($2)) \
                  ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED) \
      RETURNING id, tenant_id, mode, state, step, steps, last_error, attempts, requested_by, \
                created_at, updated_at, finished_at";
@@ -1023,6 +1050,7 @@ pub async fn run_forever(state: AppState) {
 async fn claim(state: &AppState) -> Result<Option<JobRow>, sqlx::Error> {
     sqlx::query_as(CLAIM_SQL)
         .bind(LEASE_SECS)
+        .bind(steps_not_here(crate::keycloak_purge::config().is_some(), purge_pool().is_some()))
         .fetch_optional(&state.db)
         .await
 }
@@ -1522,6 +1550,26 @@ pub const FINISH_SQL: &str = "UPDATE tenants SET purge_mode = $2, purged_at = CO
                      ELSE metadata END, \
      name = CASE WHEN $2 = 'delete' THEN '__purged__' || id::text ELSE name END \
      WHERE id = $1 AND status = 'deleted'";
+
+#[cfg(test)]
+mod claim_tests {
+    use super::*;
+
+    #[test]
+    fn a_replica_claims_only_the_steps_it_can_run() {
+        assert!(steps_not_here(true, true).is_empty(), "a pod claims every step");
+        assert_eq!(steps_not_here(false, false), ["delete_identities", "delete_rows"], "a guest");
+        assert_eq!(steps_not_here(false, true), ["delete_identities"]);
+        assert_eq!(steps_not_here(true, false), ["delete_rows"]);
+        // The two steps that wait for a credential are the two the claim
+        // leaves out: a third step that waits needs its line in
+        // `steps_not_here`.
+        let source = include_str!("tenant_purge.rs");
+        let body = source.split("\nmod claim_tests").next().unwrap_or_default();
+        assert_eq!(body.matches("return Err(StepError::Wait(").count(), 2, "the steps that wait");
+        assert!(CLAIM_SQL.contains("AND NOT (step = ANY($2))"));
+    }
+}
 
 #[cfg(test)]
 mod tests {

@@ -1376,8 +1376,18 @@ mod db_role_tests {
             .execute(&pool)
             .await
             .expect("a credential revoked through the column grant");
+        // A replica that cannot run the job's step does not claim it (the
+        // job stands at `start`); one that can does.
+        let left = sqlx::query(crate::rest::tenant_purge::CLAIM_SQL)
+            .bind(120_i64)
+            .bind(vec!["start".to_owned()])
+            .fetch_optional(&pool)
+            .await
+            .expect("the purge worker's claim as occam_api_gw, a step left out");
+        assert!(left.is_none(), "a job claimed at a step this replica cannot run");
         let claimed = sqlx::query(crate::rest::tenant_purge::CLAIM_SQL)
             .bind(120_i64)
+            .bind(Vec::<String>::new())
             .fetch_optional(&pool)
             .await
             .expect("the purge worker's claim as occam_api_gw");
