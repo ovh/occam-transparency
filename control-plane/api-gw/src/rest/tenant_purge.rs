@@ -1463,7 +1463,10 @@ async fn destroy_keys(state: &AppState, job: &JobRow, actor: &AuditActor) -> Res
             )
             .await?;
             match state.kms.delete_key(&key).await {
-                Ok(()) | Err(occam_shared::errors::KmsError::KeyNotFound { .. }) => destroyed.push(name.clone()),
+                Ok(()) => destroyed.push(name.clone()),
+                // Gone between the question and the deletion: not destroyed
+                // by this step, so not counted (CJ-3, 2026-12-07).
+                Err(occam_shared::errors::KmsError::KeyNotFound { .. }) => {}
                 Err(e) => return Err(StepError::Failed(format!("OKMS did not destroy {name}: {e}"))),
             }
         }

@@ -1174,7 +1174,17 @@ impl KmsClient for OvhKmsClient {
         Ok(constant_time_eq(stored_digest.as_bytes(), &expected_digest))
     }
 
+    /// Asks OKMS every time: the name's cached id is dropped first.
+    ///
+    /// The cache is per replica and only the replica that destroys a key
+    /// forgets it, so a cached id says nothing of the key now. Observed on
+    /// 2026-12-07 (CJ-3): the delete-mode purge of a tenant whose keys the
+    /// archive had destroyed on another replica found all four "present",
+    /// wrote four `key.deleted` entries and counted four destructions, OKMS
+    /// answering 404 to each. The restore's check of a tenant's keys asks
+    /// the same question.
     async fn key_exists(&self, key_ref: &KeyRef) -> Result<bool, KmsError> {
+        self.key_id_cache.write().await.remove(key_ref.as_str());
         match self.resolve_key_id(key_ref).await {
             Ok(_) => Ok(true),
             Err(KmsError::KeyNotFound { .. }) => Ok(false),
@@ -2001,6 +2011,18 @@ mod okms_429_tests {
         let second = okms.get_public_key(&key()).await.expect("reused");
         assert_eq!(second, first);
         assert_eq!(hits.load(Ordering::SeqCst), 2, "the second call reached OKMS");
+    }
+
+    /// `key_exists` asks OKMS again rather than trusting a cached id: a key
+    /// another replica destroyed is absent here too (CJ-3, 2026-12-07: a
+    /// purge counted four destructions of keys already gone).
+    #[tokio::test]
+    async fn key_exists_does_not_trust_a_cached_id() {
+        let (endpoint, hits) = stub(vec![listing(), ok(r#"{"objects_list":[]}"#)]).await;
+        let okms = client(&endpoint);
+        assert!(okms.key_exists(&key()).await.expect("listed"), "the first listing holds the key");
+        assert!(!okms.key_exists(&key()).await.expect("listed"), "destroyed since, by another replica");
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "each question reached OKMS");
     }
 
     /// A public key OKMS will not hand over for load is unavailable, not
