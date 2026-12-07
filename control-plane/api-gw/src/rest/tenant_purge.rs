@@ -115,8 +115,17 @@ pub const MAX_ATTEMPTS: i32 = 20;
 /// How long a worker holds a job between two of its steps.
 const LEASE_SECS: i64 = 120;
 
-/// How long a job waits after a failed step, or for a pod.
+/// How long a job waits after a failed step.
 const RETRY_SECS: i64 = 60;
+
+/// How long a replica keeps a job it reached a step of that it cannot run:
+/// not at all. It claimed the job at an earlier step and ran up to this one;
+/// it will not claim it here again ([`steps_not_here`]), so the lease ends
+/// at once and a replica that can run the step claims it at its next poll.
+/// With the minute this was until 2026-12-06, the second purge run against
+/// the deployed service waited 65 s at the Keycloak step, a guest having
+/// run the nine steps before it.
+const HANDOVER_SECS: i64 = 0;
 
 /// How many items of a kind the inventory names (all are counted).
 pub const INVENTORY_ITEMS: i64 = 50;
@@ -1125,7 +1134,7 @@ async fn record_wait(state: &AppState, job: &JobRow, why: &str) -> Result<Option
     )
     .bind(job.id)
     .bind(why)
-    .bind(RETRY_SECS)
+    .bind(HANDOVER_SECS)
     .execute(&state.db)
     .await?;
     Ok(None)
@@ -1568,6 +1577,11 @@ mod claim_tests {
         let body = source.split("\nmod claim_tests").next().unwrap_or_default();
         assert_eq!(body.matches("return Err(StepError::Wait(").count(), 2, "the steps that wait");
         assert!(CLAIM_SQL.contains("AND NOT (step = ANY($2))"));
+        // A step left for another replica is left at once: the replica that
+        // leaves it never claims it again, so no minute is owed.
+        let wait = body.split("async fn record_wait").nth(1).unwrap_or_default();
+        let wait = wait.split("async fn record_failure").next().unwrap_or_default();
+        assert!(wait.contains(".bind(HANDOVER_SECS)") && !wait.contains("RETRY_SECS"), "record_wait's lease");
     }
 }
 
