@@ -36,8 +36,8 @@ what the build reads.
 
 | | |
 |---|---|
-| oCCAM commit | `19ec5df30a6fdc78832abb58eca8ae3a4d09a9bf` |
-| Commit time | 2026-12-07 12:10:51 UTC |
+| oCCAM commit | `a6bd4c945bf66c617cd47ba7df5712dfb8d67e8c` |
+| Commit time | 2026-12-07 15:11:29 UTC |
 | Decision-plane measurement | `bed7e26fb5ca51cb0468f504ac9f8936cd9c3cd8c9ac19e3d2f8b71260ffee0179bce315a0bde3896c962792a9d3ca31` |
 | Tag | `dp-bed7e26fb5ca` |
 | Rust toolchain | 1.100.0 |
@@ -148,6 +148,7 @@ Each region also shows the record in service at `https://<the service>/transpare
 | `data-plane/*`, `clients/occam-verify` | the agent and the other workspace members, which cargo reads to resolve the workspace |
 | `tools/`, `deployment/snp/dp-archive.py` | the build procedure, the agent package's assembler and verifier, the archive reader |
 | `deployment/snp/build-amdsev-ovmf.sh`, `tools/ovmf-hash-table.py` | the build of the AmdSev OVMF firmware the guests boot, and the check that it reserves the kernel hashes table |
+| `crosscheck/` | which open-source tool recomputes each kind of launch measurement, at which pin, and the last comparison of oCCAM's TDX arithmetic with virtee's `tdx-measure` |
 | `MANIFEST.json` | the oCCAM commit, the measurement and every file's SHA-256 |
 
 Only what those builds read: never the tests, the dashboard, the deployment scripts or their

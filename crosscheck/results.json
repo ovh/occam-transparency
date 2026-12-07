@@ -1,0 +1,137 @@
+{
+  "tool": "https://github.com/virtee/tdx-measure",
+  "rev": "49655cd3e8187338c74d53f389fa78875d540a60",
+  "pin": "49655cd3e8187338c74d53f389fa78875d540a60",
+  "date": "2026-12-07",
+  "machine": "WSL",
+  "runs": [
+    {
+      "kind": "vector",
+      "name": "td-6542y, OVMF 2025.02-8ubuntu3",
+      "qemu": "1:10.1.0+ds-5ubuntu2.6",
+      "ovmf_version": "2025.02-8ubuntu3",
+      "registers": [
+        {
+          "register": "mrtd",
+          "virtee": "eea8b6a814569a52bd1e12f6b869bb2d9c0c8a7a43e658ffc3b42c199f116157ea7f04d359c7fdfd8ac483152cc13542",
+          "occam": "eea8b6a814569a52bd1e12f6b869bb2d9c0c8a7a43e658ffc3b42c199f116157ea7f04d359c7fdfd8ac483152cc13542",
+          "td": "eea8b6a814569a52bd1e12f6b869bb2d9c0c8a7a43e658ffc3b42c199f116157ea7f04d359c7fdfd8ac483152cc13542",
+          "status": "PASS",
+          "detail": "= the real TD"
+        },
+        {
+          "register": "rtmr0",
+          "virtee": "8900cc788af7b59dd01c4e4321ec8293248f24f9fc3b6461e912d608f6b0c3f37c4b046a7d15d2371a5dd3ce768db676",
+          "occam": "8900cc788af7b59dd01c4e4321ec8293248f24f9fc3b6461e912d608f6b0c3f37c4b046a7d15d2371a5dd3ce768db676",
+          "td": null,
+          "status": "PASS",
+          "detail": "synthetic ACPI blobs, empty variable store"
+        },
+        {
+          "register": "rtmr1",
+          "virtee": "861958e9209f9198d7cfed7dda80e173836890777c79a8016cdbb3ec283891e1f2ed9b2ec78db7fc2e7dbe1a280e8748",
+          "occam": "861958e9209f9198d7cfed7dda80e173836890777c79a8016cdbb3ec283891e1f2ed9b2ec78db7fc2e7dbe1a280e8748",
+          "td": "861958e9209f9198d7cfed7dda80e173836890777c79a8016cdbb3ec283891e1f2ed9b2ec78db7fc2e7dbe1a280e8748",
+          "status": "PASS",
+          "detail": "= the real TD"
+        },
+        {
+          "register": "rtmr2",
+          "virtee": "f92f6814c2c6a92d575e145c009cfb7cf6d5bc00c65961fca6ff5ec276b8bdf952dc0d7e2340356c24d2ae30459f1ad2",
+          "occam": "f92f6814c2c6a92d575e145c009cfb7cf6d5bc00c65961fca6ff5ec276b8bdf952dc0d7e2340356c24d2ae30459f1ad2",
+          "td": null,
+          "status": "PASS",
+          "detail": "synthetic initrd, the TD's command line"
+        }
+      ]
+    },
+    {
+      "kind": "vector",
+      "name": "td-6542y, OVMF 2025.02-8ubuntu3.2",
+      "qemu": "1:10.1.0+ds-5ubuntu2.6",
+      "ovmf_version": "2025.02-8ubuntu3.2",
+      "registers": [
+        {
+          "register": "mrtd",
+          "virtee": "778278b6c74b90bd025b78dbdb68346b1f23e83ac10793a828ab37a744a96300b79445c5a7f1fe24008b9b0ac7a5f945",
+          "occam": "778278b6c74b90bd025b78dbdb68346b1f23e83ac10793a828ab37a744a96300b79445c5a7f1fe24008b9b0ac7a5f945",
+          "td": null,
+          "status": "PASS",
+          "detail": "tdx-measure = oCCAM"
+        },
+        {
+          "register": "rtmr0",
+          "virtee": "8900cc788af7b59dd01c4e4321ec8293248f24f9fc3b6461e912d608f6b0c3f37c4b046a7d15d2371a5dd3ce768db676",
+          "occam": "8900cc788af7b59dd01c4e4321ec8293248f24f9fc3b6461e912d608f6b0c3f37c4b046a7d15d2371a5dd3ce768db676",
+          "td": null,
+          "status": "PASS",
+          "detail": "synthetic ACPI blobs, empty variable store"
+        },
+        {
+          "register": "rtmr1",
+          "virtee": "861958e9209f9198d7cfed7dda80e173836890777c79a8016cdbb3ec283891e1f2ed9b2ec78db7fc2e7dbe1a280e8748",
+          "occam": "861958e9209f9198d7cfed7dda80e173836890777c79a8016cdbb3ec283891e1f2ed9b2ec78db7fc2e7dbe1a280e8748",
+          "td": "861958e9209f9198d7cfed7dda80e173836890777c79a8016cdbb3ec283891e1f2ed9b2ec78db7fc2e7dbe1a280e8748",
+          "status": "PASS",
+          "detail": "= the real TD"
+        },
+        {
+          "register": "rtmr2",
+          "virtee": "f92f6814c2c6a92d575e145c009cfb7cf6d5bc00c65961fca6ff5ec276b8bdf952dc0d7e2340356c24d2ae30459f1ad2",
+          "occam": "f92f6814c2c6a92d575e145c009cfb7cf6d5bc00c65961fca6ff5ec276b8bdf952dc0d7e2340356c24d2ae30459f1ad2",
+          "td": null,
+          "status": "PASS",
+          "detail": "synthetic initrd, the TD's command line"
+        }
+      ]
+    },
+    {
+      "kind": "profile",
+      "name": "tdx-u2510-4c-8g",
+      "qemu": "1:10.1.0+ds-5ubuntu2.6",
+      "ovmf_version": "2025.02-8ubuntu3.2",
+      "registers": [
+        {
+          "register": "mrtd",
+          "virtee": "778278b6c74b90bd025b78dbdb68346b1f23e83ac10793a828ab37a744a96300b79445c5a7f1fe24008b9b0ac7a5f945",
+          "occam": "778278b6c74b90bd025b78dbdb68346b1f23e83ac10793a828ab37a744a96300b79445c5a7f1fe24008b9b0ac7a5f945",
+          "td": null,
+          "status": "PASS",
+          "detail": "tdx-measure = oCCAM"
+        },
+        {
+          "register": "rtmr0",
+          "virtee": "1c73bffc898f2b51f9227590457a1cc1b1994b3cbcb6f5abeab9c52eeb717df6ec7674fa7f7553305f1f1ab54f97b3aa",
+          "occam": "1c73bffc898f2b51f9227590457a1cc1b1994b3cbcb6f5abeab9c52eeb717df6ec7674fa7f7553305f1f1ab54f97b3aa",
+          "td": null,
+          "status": "PASS",
+          "detail": "the profile's published blobs"
+        }
+      ]
+    },
+    {
+      "kind": "profile",
+      "name": "tdx-u2604-b300x8-16c-64g",
+      "qemu": "1:10.2.1+ds-1ubuntu3.2",
+      "ovmf_version": "2025.02-8ubuntu3",
+      "registers": [
+        {
+          "register": "mrtd",
+          "virtee": "eea8b6a814569a52bd1e12f6b869bb2d9c0c8a7a43e658ffc3b42c199f116157ea7f04d359c7fdfd8ac483152cc13542",
+          "occam": "eea8b6a814569a52bd1e12f6b869bb2d9c0c8a7a43e658ffc3b42c199f116157ea7f04d359c7fdfd8ac483152cc13542",
+          "td": null,
+          "status": "PASS",
+          "detail": "tdx-measure = oCCAM"
+        },
+        {
+          "register": "rtmr0",
+          "virtee": null,
+          "occam": "382d3c30ad679c25c015b2e1ae0f95a52b98f8a5502c2dbc10522ed3da72017231f8b9dcfe624100c450d6769aa13ec5",
+          "td": null,
+          "status": "SKIP",
+          "detail": "profile tdx-u2604-b300x8-16c-64g is published without its ACPI blobs"
+        }
+      ]
+    }
+  ]
+}
