@@ -680,9 +680,12 @@ async fn region_still_provisioning(
 
 /// Every root row of a region: its key, and whether the root is the live one
 /// or a retired one still trusted (its overlap not ended by
-/// `POST /api/v1/pki/root/retire`).
-const ROOT_KEYS_OF_REGION: &str =
-    "SELECT key_ref, (superseded_at IS NULL OR trusted_until > NOW()) FROM pki_certificates WHERE region = $1 AND kind = 'root'";
+/// `POST /api/v1/pki/root/retire`). A root retired before S-ROOTROT has no
+/// `trusted_until` (NULL): not trusted, and `false`, never NULL, which the
+/// `bool` it is read into cannot hold (every deletion then failed on the
+/// read; found writing its database test on 2026-12-08).
+const ROOT_KEYS_OF_REGION: &str = "SELECT key_ref, (superseded_at IS NULL OR COALESCE(trusted_until > NOW(), false)) \
+     FROM pki_certificates WHERE region = $1 AND kind = 'root'";
 
 /// Whether `key_name` is a root key the region still needs.
 ///
@@ -742,7 +745,7 @@ mod root_key_guard_tests {
     #[test]
     fn the_guard_reads_the_root_rows() {
         assert!(ROOT_KEYS_OF_REGION.contains("kind = 'root'"));
-        assert!(ROOT_KEYS_OF_REGION.contains("superseded_at IS NULL OR trusted_until > NOW()"));
+        assert!(ROOT_KEYS_OF_REGION.contains("superseded_at IS NULL OR COALESCE(trusted_until > NOW(), false)"));
         let src = include_str!("kms.rs").replace("\r\n", "\n");
         let body = &src[src
             .find("async fn region_still_provisioning")
@@ -750,6 +753,80 @@ mod root_key_guard_tests {
         let body = &body[..body.find("\n}\n").expect("its end")];
         assert!(body.contains("query_as(ROOT_KEYS_OF_REGION)"), "the root rows not read");
         assert!(body.contains("root_key_is_protected(&roots,"), "the rows not asked");
+    }
+
+    /// The guard's rows read from a real database, as `occam_api_gw` (its
+    /// grant on `pki_certificates`): a root rotation's overlap protects both
+    /// keys, the old root retired protects only the live one, a root retired
+    /// before S-ROOTROT (no `trusted_until`) is read as not trusted, and
+    /// another region's root is not this region's.
+    ///
+    /// To watch it fail: drop the `COALESCE` of `ROOT_KEYS_OF_REGION` (the
+    /// NULL row is then not decoded), or its `superseded_at IS NULL OR`.
+    #[tokio::test]
+    #[ignore = "pg_integration: needs OCCAM_TEST_DATABASE_URL (a superuser)"]
+    async fn pg_integration_the_root_rows_protect_the_live_key_only() {
+        use occam_shared::service_identity::Service;
+        use occam_shared::service_roles_fixture::{test_url, ScratchDb};
+        const PRE: &str = "REGION_eu-west-gra_ROOT_PKI_PRE_ROOTROT";
+        const OTHER: &str = "REGION_eu-west-sbg_ROOT_PKI";
+        let Some(url) = test_url() else { return };
+        let db = ScratchDb::new(&url).await;
+        // (region, key, superseded, trusted_until), in seconds from now, NULL
+        // where absent: the live root, the one it superseded (its overlap
+        // open), one retired before S-ROOTROT, and another region's live root.
+        let day = 86_400.0_f64;
+        let rows: [(&str, &str, Option<f64>, Option<f64>); 4] = [
+            ("eu-west-gra", NEW, None, None),
+            ("eu-west-gra", OLD, Some(-day), Some(7.0 * day)),
+            ("eu-west-gra", PRE, Some(-70.0 * day), None),
+            ("eu-west-sbg", OTHER, None, None),
+        ];
+        for (region, key, superseded, trusted) in rows {
+            sqlx::query(
+                "INSERT INTO pki_certificates (kind, region, key_ref, subject_dn, key_id, cert_der, not_before, not_after, \
+                 superseded_at, trusted_until) VALUES ('root', $1, $2, 'CN=test', '\\x01', '\\x02', NOW(), \
+                 NOW() + INTERVAL '10 years', NOW() + make_interval(secs => $3::float8), \
+                 NOW() + make_interval(secs => $4::float8))",
+            )
+            .bind(region)
+            .bind(key)
+            .bind(superseded)
+            .bind(trusted)
+            .execute(&db.admin)
+            .await
+            .expect("a root row");
+        }
+        let pool = db.pool_as(Service::ApiGw).await;
+        let read = |region: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_as::<_, (String, bool)>(ROOT_KEYS_OF_REGION)
+                    .bind(region)
+                    .fetch_all(&pool)
+                    .await
+                    .expect("the root rows read as occam_api_gw")
+            }
+        };
+        let rows = read("eu-west-gra").await;
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert!(root_key_is_protected(&rows, None, NEW), "the live root's key unprotected: {rows:?}");
+        assert!(root_key_is_protected(&rows, None, OLD), "the overlap's old key unprotected: {rows:?}");
+        assert!(!root_key_is_protected(&rows, None, PRE), "a root retired before S-ROOTROT still protected");
+        assert!(!root_key_is_protected(&rows, None, OTHER), "another region's root protected here");
+        // The old root retired (`POST /pki/root/retire` ends its trust).
+        sqlx::query("UPDATE pki_certificates SET trusted_until = NOW() - INTERVAL '1 second' WHERE key_ref = $1")
+            .bind(OLD)
+            .execute(&db.admin)
+            .await
+            .expect("the retirement");
+        let rows = read("eu-west-gra").await;
+        assert!(root_key_is_protected(&rows, Some(OLD), NEW), "the live root's key unprotected after the retirement");
+        assert!(!root_key_is_protected(&rows, Some(OLD), OLD), "the retired root's key still refused");
+        let sbg = read("eu-west-sbg").await;
+        assert!(root_key_is_protected(&sbg, None, OTHER));
+        assert!(!root_key_is_protected(&sbg, None, NEW));
+        db.drop().await;
     }
 }
 

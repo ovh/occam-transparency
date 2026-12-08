@@ -687,7 +687,10 @@ mod tests {
         assert_eq!(loaded_next.for_generation("Genoa").and_then(|c| c.snp), Some(31));
         assert_eq!(loaded_next.amd.iter().find(|e| e.id == "AMD-SB-3059").map(|e| e.summary.as_str()),
             Some("a malicious hypervisor attacking SEV-SNP guests"), "the summary in service kept");
-        assert_eq!(loaded_next.intel_advisories_of_interest, ["INTEL-SA-01580"]);
+        // Appended to the revision in service's own (three since revision 4).
+        let mut interest = current().intel_advisories_of_interest.clone();
+        interest.push("INTEL-SA-01580".to_owned());
+        assert_eq!(loaded_next.intel_advisories_of_interest, interest);
         let (from, to) = (current().revision, current().revision + 1);
         assert!(
             next.diff.contains(&format!("-  \"revision\": {from},")) && next.diff.contains(&format!("+  \"revision\": {to},")),
