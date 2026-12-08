@@ -950,13 +950,12 @@ impl KmsClient for OvhKmsClient {
             "message": base64_encode(data),
             "alg": "ES256",
         });
-        let response = self
-            .client
-            .post(&url)
-            .json(&body)
-            .send()
+        let response = send_retrying_429("sign", || self.client.post(&url).json(&body))
             .await
             .map_err(|e| unavailable(&e))?;
+        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Err(KmsError::Unavailable);
+        }
 
         if response.status().is_success() {
             let resp: serde_json::Value =
@@ -1211,7 +1210,7 @@ impl KmsClient for OvhKmsClient {
         // api-gw's startup already treats an Err here as "warn and retry on
         // use", which is the correct outcome.
         let list_url = format!("{}/v1/servicekey?size=200", self.endpoint);
-        let resp = self.client.get(&list_url).send().await.map_err(|e| {
+        let resp = send_retrying_429("key list", || self.client.get(&list_url)).await.map_err(|e| {
             tracing::error!(
                 key_ref = %key_ref,
                 error = %e,
@@ -1272,7 +1271,7 @@ impl KmsClient for OvhKmsClient {
                 "KMS key is not active - deleting before recreating"
             );
             let del_url = format!("{}/v1/servicekey/{}", self.endpoint, id);
-            match self.client.delete(&del_url).send().await {
+            match send_retrying_429("delete an inactive key", || self.client.delete(&del_url)).await {
                 Ok(del_resp) if del_resp.status().is_success() => {
                     tracing::info!(key_ref = %key_ref, "Deleted inactive key from KMS");
                     let mut cache = self.key_id_cache.write().await;
@@ -1327,12 +1326,13 @@ impl KmsClient for OvhKmsClient {
             }
         }
 
+        // A 429 is sent again like every other OKMS call (S-KMS429): on
+        // 2026-12-08 (CJ-3) a tenant's creation got 429 on two of its four
+        // keys and answered `keys_complete: false`, the tenant then unusable
+        // until `provision-keys`. A 429 is OKMS not processing the request,
+        // so sending the same creation again makes no second key.
         let url = format!("{}/v1/servicekey", self.endpoint);
-        let response = self
-            .client
-            .post(&url)
-            .json(&body)
-            .send()
+        let response = send_retrying_429("create a key", || self.client.post(&url).json(&body))
             .await
             .map_err(|e| {
                 tracing::error!(key_ref = %key_ref, error = %e, "Failed to create key in KMS");
@@ -1351,6 +1351,9 @@ impl KmsClient for OvhKmsClient {
             }
             tracing::info!(key_ref = %key_ref, key_type = %key_type, "Key created in KMS");
             Ok(true)
+        } else if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            tracing::error!(key_ref = %key_ref, "OKMS still answers 429 to the key's creation");
+            Err(KmsError::Unavailable)
         } else {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
@@ -1435,10 +1438,7 @@ impl KmsClient for OvhKmsClient {
         self.forget_public_key(key_ref).await;
         let key_id = self.resolve_key_id(key_ref).await?;
         let url = format!("{}/v1/servicekey/{}/rotate", self.endpoint, key_id);
-        let resp = self
-            .client
-            .post(&url)
-            .send()
+        let resp = send_retrying_429("rotate", || self.client.post(&url))
             .await
             .map_err(|e| unavailable(&e))?;
 
@@ -1469,13 +1469,13 @@ impl KmsClient for OvhKmsClient {
         // step is logged with its status, so the first real deletion says
         // what OKMS actually requires instead of leaving it to be guessed
         // again.
-        let first = self
-            .client
-            .delete(&del_url)
-            .send()
+        let first = send_retrying_429("delete", || self.client.delete(&del_url))
             .await
             .map_err(|e| unavailable(&e))?;
         let first_status = first.status();
+        if first_status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Err(KmsError::Unavailable);
+        }
 
         if first_status.is_success() {
             self.key_id_cache.write().await.remove(key_ref.as_str());
@@ -1534,13 +1534,8 @@ impl KmsClient for OvhKmsClient {
         // reponse listera celles qu'elle accepte - le meme mecanisme que
         // ci-dessus, journalise de la meme facon.
         let deact_url = format!("{}/v1/servicekey/{}/deactivate", self.endpoint, key_id);
-        match self
-            .client
-            .post(&deact_url)
-            .json(&serde_json::json!({ "reason": "unspecified" }))
-            .send()
-            .await
-        {
+        let deact_body = serde_json::json!({ "reason": "unspecified" });
+        match send_retrying_429("deactivate", || self.client.post(&deact_url).json(&deact_body)).await {
             Ok(r) => {
                 let st = r.status();
                 let body = r.text().await.unwrap_or_default();
@@ -1552,10 +1547,7 @@ impl KmsClient for OvhKmsClient {
             }
         }
 
-        let second = self
-            .client
-            .delete(&del_url)
-            .send()
+        let second = send_retrying_429("delete", || self.client.delete(&del_url))
             .await
             .map_err(|e| unavailable(&e))?;
         let second_status = second.status();
@@ -1890,7 +1882,7 @@ mod okms_timeout_tests {
 mod okms_429_tests {
     use super::{next_429_wait, retry_after, KmsClient as _, OvhKmsClient, OKMS_429_RETRIES};
     use crate::errors::KmsError;
-    use crate::types::KeyRef;
+    use crate::types::{KeyRef, KeyType};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
@@ -1996,6 +1988,48 @@ mod okms_429_tests {
         let err = client(&endpoint).decrypt(&key(), b"eyJ.a.b.c.d").await.unwrap_err();
         assert!(matches!(err, KmsError::Unavailable), "an exhausted 429 is not a DecryptionFailed: {err:?}");
         assert_eq!(hits.load(Ordering::SeqCst), 1 + sends);
+    }
+
+    /// A key's creation sent again on 429, its listing and its POST alike
+    /// (S-KMS429, 2026-12-08: two of a tenant's four keys refused 429 and
+    /// never created), and an exhausted 429 there is unavailable.
+    #[tokio::test]
+    async fn a_429_on_a_key_creation_is_sent_again() {
+        let (endpoint, hits) = stub(vec![
+            TOO_MANY.to_owned(),
+            ok(r#"{"objects_list":[]}"#),
+            TOO_MANY.to_owned(),
+            ok(r#"{"id":"k-2"}"#),
+        ])
+        .await;
+        let okms = client(&endpoint);
+        assert!(okms.create_key(&key(), KeyType::Aes256).await.expect("created"));
+        assert_eq!(hits.load(Ordering::SeqCst), 4);
+        assert_eq!(okms.get_key_id(&key()).await.expect("cached"), Some("k-2".to_owned()));
+
+        let (endpoint, _hits) = stub(vec![ok(r#"{"objects_list":[]}"#), TOO_MANY.to_owned()]).await;
+        let err = client(&endpoint).create_key(&key(), KeyType::Aes256).await.unwrap_err();
+        assert!(matches!(err, KmsError::Unavailable), "{err:?}");
+    }
+
+    /// A signature, a rotation and a deletion are sent again on 429 too.
+    #[tokio::test]
+    async fn a_429_on_sign_rotate_and_delete_is_sent_again() {
+        let (endpoint, hits) = stub(vec![listing(), TOO_MANY.to_owned(), ok(r#"{"signature":"AAEC"}"#)]).await;
+        assert_eq!(client(&endpoint).sign(&key(), b"m").await.expect("signed"), vec![0, 1, 2]);
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+
+        let (endpoint, hits) = stub(vec![listing(), TOO_MANY.to_owned(), ok("{}")]).await;
+        client(&endpoint).rotate_key(&key()).await.expect("rotated");
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+
+        let (endpoint, hits) = stub(vec![listing(), TOO_MANY.to_owned(), ok("{}")]).await;
+        client(&endpoint).delete_key(&key()).await.expect("deleted");
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+
+        let (endpoint, _hits) = stub(vec![listing(), TOO_MANY.to_owned()]).await;
+        let err = client(&endpoint).sign(&key(), b"m").await.unwrap_err();
+        assert!(matches!(err, KmsError::Unavailable), "an exhausted 429 is no signing verdict: {err:?}");
     }
 
     /// A public key is asked of OKMS once and reused: the second call sends
