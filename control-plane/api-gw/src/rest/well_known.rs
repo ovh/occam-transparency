@@ -412,7 +412,7 @@ pub fn tcb_baseline_document() -> serde_json::Value {
         "right_firmware": b.right_firmware(),
         "right_tdx": b.right_tdx(),
         "decides": "nothing by itself: a result's tcb_posture is a warning unless the deciding policy requires it (tcb_posture_required current or advisories refuses it with fail_code tcb_posture_behind; report judges and records it, never refusing); snp_tcb_floor refuses a report below it",
-        "note": "oCCAM's curated baseline, not AMD's or Intel's word: AMD publishes no TCB status, and Intel's tcbStatus in its standard TCB info lags the evaluation it publishes early (update=early), from which the Intel entries are read. A generation or FMSPC an entry gives no value for is judged unknown, never current"
+        "note": "oCCAM's curated baseline, not AMD's or Intel's word: AMD publishes no TCB status, and Intel's tcbStatus in its standard TCB info lags the evaluation it publishes early (update=early), from which the Intel entries are read. A generation or FMSPC an entry gives no value for is judged unknown, never current; a generation an AMD entry lists in not_affected (the bulletin leaves it out, AMD believing it not affected) meets it"
     })
 }
 
@@ -426,7 +426,7 @@ pub fn tcb_posture_description() -> serde_json::Value {
         "baseline": "{revision, digest}: the bulletin baseline it was judged against, the SHA-256 of its bytes; the discovery document's tcb_baseline publishes the one in service; null when none loaded",
         "generation": "SEV_SNP only: Milan, Genoa or Turin, from the report's CPUID; absent when unknown",
         "level": "lowest_of_committed_launch_signing (SEV_SNP: the component-wise minimum of snp_tcb.committed, launch and signing; lowest_of_committed_launch without signing) or pck_and_tee_tcb_svn (TDX: intel_tcb's PCK SGX components and PCESVN and the TD report's TEE_TCB_SVN); intel_tcb_level only in a TDX record of an earlier service (Intel's matched level and verdict)",
-        "verdict": "current: every bulletin gives a value for this generation (TDX: this FMSPC) and each is met; behind: at least one is not; unknown: no bulletin, one without a value, an unknown generation, an FMSPC the baseline does not cover or no baseline, never current for lack of data. TDX is judged against the baseline's Intel entries, not Intel's tcbStatus",
+        "verdict": "current: every bulletin gives a value for this generation (TDX: this FMSPC) or lists it not_affected, and each is met; behind: at least one is not; unknown: no bulletin, one without a value, an unknown generation, an FMSPC the baseline does not cover or no baseline, never current for lack of data. TDX is judged against the baseline's Intel entries, not Intel's tcbStatus",
         "advisories": "one per bulletin of the baseline in its order, SEV_SNP the AMD entries and TDX the Intel ones, {id, status met|behind|no_value, missing: what is required and not met, with the value required}: SEV_SNP components fmc, bl, tee, snp, ucode; TDX parts sgx (16 SVNs), pcesvn, tdx (16 SVNs, bytes 0 and 1 judged by tdx_module when the module has a major version) and tdx_module ({TDX_<version>: svn}). TDX: an FMSPC the baseline covers and an advisory does not name is met (Intel lists it on no level of that FMSPC)",
         "meaning": "compliance with oCCAM's baseline, never AMD's or Intel's word on the platform"
     })

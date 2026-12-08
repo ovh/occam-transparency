@@ -50,6 +50,7 @@ use uuid::Uuid;
 use x509_cert::der::Encode as _;
 use x509_cert::Certificate;
 
+use occam_shared::tcb_refusal::TcbRefusalCause;
 use occam_shared::types::TcbStatus;
 use occam_shared::AttestationError;
 
@@ -80,6 +81,33 @@ const CRL_TTL: Duration = Duration::from_secs(6 * 3600);
 #[must_use]
 pub const fn intel_tcb_status_is_refused(status: TcbStatus) -> bool {
     !matches!(status, TcbStatus::UpToDate | TcbStatus::SwHardeningNeeded)
+}
+
+/// Intel's verdict on one quote, what it rests on, and what a refusal of it
+/// would be said to rest on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntelAppraisal {
+    /// The verdict, the worst of the QE's and the platform's.
+    pub status: TcbStatus,
+    /// The matched level, module and QE verdict (`cpu_claims.intel_tcb`);
+    /// `None` when the verdict rests on no published level.
+    pub detail: Option<occam_shared::types::IntelTcbClaims>,
+    /// What a refusal of `status` rests on, for `tcb_refusal` (2026-12-08).
+    pub cause: TcbRefusalCause,
+}
+
+/// What a refused Intel verdict rests on: no TCB info for this platform, or
+/// no QE identity, is the collateral (the service's side); a TCB info and no
+/// level matched is a platform below every level Intel publishes; a matched
+/// level is Intel's verdict on it.
+const fn refusal_cause(had_document: bool, qe: TcbStatus, matched: bool) -> TcbRefusalCause {
+    if !had_document || matches!(qe, TcbStatus::Unknown) {
+        TcbRefusalCause::IntelCollateralUnavailable
+    } else if matched {
+        TcbRefusalCause::IntelVerdict
+    } else {
+        TcbRefusalCause::IntelBelowEveryLevel
+    }
 }
 
 /// A verified value and when it was fetched.
@@ -127,7 +155,7 @@ impl IntelCollateral {
         td: Option<&TdTcb>,
         now: DateTime<Utc>,
     ) -> Result<TcbStatus, AttestationError> {
-        Ok(self.appraise_with_detail(tee, section, pck, td, now).await?.0)
+        Ok(self.appraise_with_detail(tee, section, pck, td, now).await?.status)
     }
 
     /// [`Self::appraise`], and what the verdict rests on (2026-10-02): the
@@ -136,6 +164,9 @@ impl IntelCollateral {
     /// `cpu_claims.intel_tcb`. The detail is `None` when the verdict rests on
     /// no published level - revoked, unfetchable, unverifiable or unmatched -
     /// and is read from the same document and the same match as the verdict.
+    ///
+    /// The appraisal also says what a refusal of its status would rest on
+    /// (2026-12-08, [`IntelAppraisal::cause`]), for the customer.
     ///
     /// # Errors
     ///
@@ -147,23 +178,30 @@ impl IntelCollateral {
         pck: &PckExtensions,
         td: Option<&TdTcb>,
         now: DateTime<Utc>,
-    ) -> Result<(TcbStatus, Option<occam_shared::types::IntelTcbClaims>), AttestationError> {
+    ) -> Result<IntelAppraisal, AttestationError> {
         if self.revoked(section, pck, now).await {
-            return Ok((TcbStatus::Revoked, None));
+            return Ok(IntelAppraisal {
+                status: TcbStatus::Revoked,
+                detail: None,
+                cause: TcbRefusalCause::IntelRevoked,
+            });
         }
         let qe = self.qe_status(tee, section, now).await?;
         let (platform, info) = self.platform_status(tee, pck, td, now).await?;
         let status = intel_tcb::converge(qe, platform);
+        let had_document = info.is_some();
         let detail = info.and_then(|info| intel_tcb::tcb_detail(&info, &pck.tcb, td, qe));
+        let cause = refusal_cause(had_document, qe, detail.is_some());
         tracing::info!(
             tee = tee.path(),
             fmspc = %pck.fmspc_hex(),
             qe_status = %qe,
             platform_status = %platform,
             tcb_status = %status,
+            cause = ?cause,
             "Intel collateral appraised"
         );
-        Ok((status, detail))
+        Ok(IntelAppraisal { status, detail, cause })
     }
 
     /// The QE identity's verdict on the QE report.

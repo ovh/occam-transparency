@@ -87,14 +87,20 @@ fn entry_text(e: &AmdEntry) -> String {
         .filter_map(|g| e.fixed.get(*g).map(|f| format!("        {}: {}", js(g), fix_text(f))))
         .collect();
     let fixed = if fixed.is_empty() { "{}".to_owned() } else { format!("{{\n{}\n      }}", fixed.join(",\n")) };
+    let not_affected = if e.not_affected.is_empty() {
+        String::new()
+    } else {
+        format!(",\n      \"not_affected\": {}", list(&e.not_affected))
+    };
     format!(
-        "    {{\n      \"id\": {},\n      \"cves\": {},\n      \"published\": {},\n      \"summary\": {},\n      \"source\": {},\n      \"fixed\": {}\n    }}",
+        "    {{\n      \"id\": {},\n      \"cves\": {},\n      \"published\": {},\n      \"summary\": {},\n      \"source\": {},\n      \"fixed\": {}{}\n    }}",
         js(&e.id),
         list(&e.cves),
         opt(e.published.as_ref()),
         js(&e.summary),
         js(&e.source),
-        fixed
+        fixed,
+        not_affected
     )
 }
 
@@ -224,6 +230,9 @@ pub struct LoweredFloor {
 
 /// An entry in service, revised by a record: every value the record states
 /// replaces the entry's, its CVEs joined; the summary and the source kept.
+/// `not_affected` is the record's when its table was read
+/// ([`bulletins::table_read`]), else the entry's, and never names a
+/// generation the revised entry fixes.
 /// A `min` is revised component by component: a component the record does
 /// not state keeps the value in service (a record never removes a
 /// requirement by its silence), and one it states lower is replaced and
@@ -276,6 +285,8 @@ pub fn revise(entry: &AmdEntry, r: &BulletinRecord) -> (AmdEntry, Vec<LoweredFlo
             held.min = Some(merged);
         }
     }
+    let unaffected = if bulletins::table_read(r) { stated.not_affected } else { out.not_affected.clone() };
+    out.not_affected = unaffected.into_iter().filter(|g| !out.fixed.contains_key(g)).collect();
     (out, lowered)
 }
 
@@ -770,6 +781,64 @@ mod tests {
         let next = view_of(&loaded, Some(current()), "2026-12-06").next.expect("a revision");
         assert_eq!(next.lowered.len(), 1);
         assert_eq!((next.lowered[0].from, next.lowered[0].to), (snp, snp - 1));
+    }
+
+    /// AMD-SB-3058 as the watch reads it: its table names Turin alone, and
+    /// AMD's note under it says the products left out are believed not
+    /// affected. Revision 4 holds the entry without saying so, so every Milan
+    /// and Genoa platform was unknown (the user's decision of 2026-12-08).
+    fn amd_3058(held: &AmdEntry) -> BulletinRecord {
+        let turin = held.fixed.get("Turin").expect("Turin in service");
+        let mut v = amd_3059();
+        v["id"] = serde_json::json!("AMD-SB-3058");
+        v["cves"] = serde_json::json!(held.cves.iter().map(|c| serde_json::json!({"id": c, "cvss": null})).collect::<Vec<_>>());
+        v["published"] = serde_json::json!(held.published);
+        v["generations"] = serde_json::json!(["Turin"]);
+        v["fixed"] = serde_json::json!({"Turin": {
+            "firmware": turin.firmware, "firmware_release": null, "released": null,
+            "sev_firmware": turin.sev_firmware, "min": {"snp": turin.min.and_then(|m| m.snp).expect("snp")}}});
+        record(&v)
+    }
+
+    /// The generations a bulletin's table leaves out are written
+    /// `not_affected`: the omission alone is a difference to approve, the
+    /// revision writes the key, the reader loads it, and a Milan platform
+    /// becomes current. A record whose page was not captured says nothing
+    /// of them and leaves the entry as it is.
+    #[test]
+    fn a_table_that_leaves_generations_out_writes_them_not_affected() {
+        let held = current().amd.iter().find(|e| e.id == "AMD-SB-3058").expect("3058 in service");
+        let r = amd_3058(held);
+        assert_eq!(bulletins::not_affected_of(&r), ["Genoa", "Milan"]);
+        assert_eq!(bulletins::baseline_holds(current(), &r), (true, held.not_affected.is_empty()));
+        let (revised, lowered) = revise(held, &r);
+        assert_eq!(revised.not_affected, ["Genoa", "Milan"]);
+        assert_eq!((revised.fixed, lowered), (held.fixed.clone(), Vec::new()), "only the omission moves");
+        let loaded = Loaded {
+            records: vec![stored(r.clone())],
+            statuses: std::iter::once(approved("AMD-SB-3058")).collect(),
+            live: Vec::new(),
+        };
+        let next = view_of(&loaded, Some(current()), "2026-12-08").next.expect("a revision");
+        assert_eq!(next.refusal, None, "the reader loads it");
+        let b = tcb_baseline::load(&next.file).expect("loads");
+        assert_eq!(render(&b), next.file, "render and load agree");
+        assert!(next.diff.contains("+      \"not_affected\": [\"Genoa\", \"Milan\"]"), "{}", next.diff);
+        let milan = tcb_baseline::snp_posture(Some(&b), Some("Milan"), &levels(31));
+        assert_eq!(milan.verdict, PostureVerdict::Current, "{milan:?}");
+        // AMD-SB-3054 still names no Genoa value until its own record is approved.
+        let genoa = tcb_baseline::snp_posture(Some(&b), Some("Genoa"), &levels(30));
+        assert_eq!(genoa.verdict, PostureVerdict::Unknown, "{genoa:?}");
+        // Not captured: nothing said of the others.
+        let mut unread = r;
+        unread.captures.clear();
+        assert_eq!(bulletins::not_affected_of(&unread), Vec::<String>::new());
+        assert_eq!(revise(held, &unread).0.not_affected, held.not_affected);
+        assert_eq!(bulletins::baseline_holds(current(), &unread), (true, false));
+        // A generation the entry fixes is never written not affected.
+        let mut fixes_milan = held.clone();
+        fixes_milan.fixed.insert("Milan".into(), held.fixed["Turin"].clone());
+        assert_eq!(revise(&fixes_milan, &amd_3058(held)).0.not_affected, ["Genoa"]);
     }
 
     /// TCB-POSTURE Q9d: a record the reader would refuse is said, never

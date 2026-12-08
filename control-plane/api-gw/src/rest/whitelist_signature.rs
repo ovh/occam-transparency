@@ -401,7 +401,8 @@ fn authorise_rotation(
             OccamErrorCode::ValidationFailed,
             "This tenant already has a whitelist key, so the new one must be authorised by the \
              outgoing key: pass rotation_signature. Without it oCCAM could replace the key and \
-             sign any whitelist, which is the whole point of gate 2.",
+             sign any whitelist, which is the whole point of gate 2. Nobody can replace a lost \
+             key, the operator included: the recovery is a new tenant.",
         )));
     };
 
@@ -452,7 +453,9 @@ async fn persist_key(
             return Err(Box::new(error_response(
                 StatusCode::BAD_REQUEST,
                 OccamErrorCode::ValidationFailed,
-                "rotation_signature is required to replace a key",
+                "rotation_signature is required to replace a key: sign the rotation with the \
+                 outgoing key. Nobody can replace a lost key, the operator included: the \
+                 recovery is a new tenant.",
             )))
         }
     };

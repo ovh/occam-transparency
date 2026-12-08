@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-Eg3dus++5rXB+ZC7o7zROCxUDPNLCTxQB2parvS+954=' 'sha256-p4wJLPIcwPTFrd+UlxNryhU2YV/tVqz7sxtpBNjnl00='; style-src 'sha256-hl95LW+4fcGXBP8Tiwhqs40YJ3tkIdZ8ReNd0DZxPP8=' 'sha256-NlqvCMWRKIzgmJBXvBOoAbqcuim0zSGnCSS9GWvPF3o='; img-src data:; font-src data:; connect-src 'self' https://occam-storage-eu-west-gra.s3.gra.io.cloud.ovh.net; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-yI4Q1qZ7qPOtIdKu/gjNunlJWDUwUIMRBNYkqE0QMVI=' 'sha256-SpOaUkR8HkaNZSSHl9Cz4EUYoAI/ICmlOCRFepbbjNI='; style-src 'sha256-hl95LW+4fcGXBP8Tiwhqs40YJ3tkIdZ8ReNd0DZxPP8=' 'sha256-NlqvCMWRKIzgmJBXvBOoAbqcuim0zSGnCSS9GWvPF3o='; img-src data:; font-src data:; connect-src 'self' https://occam-storage-eu-west-gra.s3.gra.io.cloud.ovh.net; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <title>oCCAM · transparency</title>
 <style>
@@ -927,14 +927,26 @@ result = verify(token, jwks, VerifyOptions(issuer=ISSUER, audience=AUDIENCE, exp
       published: e.published === null ? { kind: "none" } : blDate(e.published) ? { kind: "value", value: e.published } : { kind: "na" },
       summary: blText(e.summary, BL_MAX.summary),
       source: { href: vendorLink(src), text: blText(src, BL_MAX.source) },
-      fixed: fixed
+      fixed: fixed,
+      notAffected: blNotAffected(e)
     };
+  }
+  // The generations AMD's table leaves out, believed not affected (baseline not_affected): absent is none;
+  // anything but known generations the entry does not fix is not shown (null, then na).
+  function blNotAffected(e) {
+    if (!blHas(e, "not_affected")) return [];
+    if (!Array.isArray(e.not_affected) || !e.not_affected.length) return null;
+    var ok = e.not_affected.every(function (g) {
+      return BL_GENERATIONS.indexOf(g) >= 0 && !(isObject(e.fixed) && blHas(e.fixed, g));
+    });
+    return ok ? BL_GENERATIONS.filter(function (g) { return e.not_affected.indexOf(g) >= 0; }) : null;
   }
   function firmwareRow(r) {
     if (!isObject(r) || BL_GENERATIONS.indexOf(r.generation) < 0) return null;
     return { generation: r.generation, min: blComponents(blHas(r, "min") ? r.min : undefined),
       firmware: blNames(r.firmware), sevFirmware: blNames(r.sev_firmware),
-      bulletins: blIds(r.bulletins, BULLETIN_ID, BL_MAX.ids), withoutValue: blIds(r.bulletins_without_value, BULLETIN_ID, BL_MAX.ids) };
+      bulletins: blIds(r.bulletins, BULLETIN_ID, BL_MAX.ids), withoutValue: blIds(r.bulletins_without_value, BULLETIN_ID, BL_MAX.ids),
+      notAffected: blHas(r, "bulletins_not_affected") ? blIds(r.bulletins_not_affected, BULLETIN_ID, BL_MAX.ids) : [] };
   }
   // ── Intel TDX (TDX-POSTURE, baseline revision 3): the same strictness as the AMD part ──
   // An FMSPC as Intel's TCB info writes it (12 lowercase hex), a TDX module identity (TDX_01, TDX_03).
@@ -2085,12 +2097,16 @@ result = verify(token, jwks, VerifyOptions(issuer=ISSUER, audience=AUDIENCE, exp
       kv(d, "source", "source", src);
       sec.appendChild(d);
       if (!e.fixed) sec.appendChild(na());
-      else if (!e.fixed.length) { var p = el("p", "muted"); p.appendChild(bi("Ce bulletin ne nomme aucune génération.", "This bulletin names no generation.")); sec.appendChild(p); }
+      else if (!e.fixed.length && !(e.notAffected && e.notAffected.length)) { var p = el("p", "muted"); p.appendChild(bi("Ce bulletin ne nomme aucune génération.", "This bulletin names no generation.")); sec.appendChild(p); }
       else sec.appendChild(blTable([["Génération", "Generation"], ["Micrologiciel PI", "PI firmware"], ["Micrologiciel SEV", "SEV firmware"], ["TCB minimum", "TCB minimum"]],
         e.fixed.map(function (f) {
           return [f.generation, kindOf(f.firmware, "non indiqué", "not stated"), kindOf(f.sevFirmware, "non indiqué", "not stated"),
             kindOf(f.min, "aucune valeur donnée", "no value given")];
-        })));
+        }).concat((e.notAffected || []).map(function (g) {
+          var s = el("span", "muted"); s.appendChild(bi("non concernée : AMD l'exclut du bulletin", "not affected: AMD leaves it out of the bulletin"));
+          return [g, s, "-", "-"];
+        }))));
+      if (e.notAffected === null) sec.appendChild(na());
       box.appendChild(sec);
     });
     if (bl.dropped) { var dp = el("p", "muted"); dp.appendChild(bi(bl.dropped + " bulletin(s) non affiché(s) : illisible(s) ou répété(s).", bl.dropped + " bulletin(s) not shown: unreadable or repeated.")); box.appendChild(dp); }
@@ -2098,14 +2114,15 @@ result = verify(token, jwks, VerifyOptions(issuer=ISSUER, audience=AUDIENCE, exp
     if (!bl.rightFirmware) box.appendChild(na());
     else {
       box.appendChild(blTable([["Génération", "Generation"], ["Micrologiciel PI", "PI firmware"], ["Micrologiciel SEV", "SEV firmware"], ["TCB minimum", "TCB minimum"],
-        ["Bulletins", "Bulletins"], ["Sans valeur pour elle", "Without a value for it"]],
+        ["Bulletins", "Bulletins"], ["Sans valeur pour elle", "Without a value for it"], ["Non concernée par", "Not affected by"]],
         bl.rightFirmware.map(function (r) {
           return [r.generation, listOf(r.firmware, "aucun nommé", "none named"), listOf(r.sevFirmware, "aucun nommé", "none named"),
-            kindOf(r.min, "aucune valeur", "no value"), listOf(r.bulletins, "aucun", "none"), listOf(r.withoutValue, "aucun", "none")];
+            kindOf(r.min, "aucune valeur", "no value"), listOf(r.bulletins, "aucun", "none"), listOf(r.withoutValue, "aucun", "none"),
+            listOf(r.notAffected, "aucun", "none")];
         })));
       var rn = el("p", "muted");
-      rn.appendChild(bi("oCCAM n'ordonne pas les versions PI : la plus récente, c'est à AMD de la dire. Une génération sans valeur dans un bulletin est jugée inconnue, jamais à jour.",
-        "oCCAM does not order PI versions: the newest is AMD's to say. A generation a bulletin gives no value for is judged unknown, never current."));
+      rn.appendChild(bi("oCCAM n'ordonne pas les versions PI : la plus récente, c'est à AMD de la dire. Une génération sans valeur dans un bulletin est jugée inconnue, jamais à jour ; une génération que le bulletin exclut, AMD la jugeant non concernée, le satisfait.",
+        "oCCAM does not order PI versions: the newest is AMD's to say. A generation a bulletin gives no value for is judged unknown, never current; a generation the bulletin leaves out, AMD believing it not affected, meets it."));
       box.appendChild(rn);
       if (bl.rowsDropped) { var rd = el("p", "muted"); rd.appendChild(bi(bl.rowsDropped + " ligne(s) non affichée(s) : illisible(s) ou répétée(s).", bl.rowsDropped + " row(s) not shown: unreadable or repeated.")); box.appendChild(rd); }
     }

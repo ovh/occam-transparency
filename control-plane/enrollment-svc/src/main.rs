@@ -992,6 +992,17 @@ impl IntoResponse for EnrollmentErrorResponse {
             {
                 reason.clone()
             }
+            // A TCB refusal that says why (2026-12-08): the status, its
+            // cause, Intel's level or the SEV-SNP floor, and that no policy
+            // admits it. The manufacturer's verdict on the caller's own
+            // platform; nothing of this service but the floor.
+            EnrollmentError::SelfAttestationFailed { reason }
+                if crate::verifier_client::tcb_sentence_of(reason).is_some() =>
+            {
+                crate::verifier_client::tcb_sentence_of(reason)
+                    .unwrap_or_default()
+                    .to_owned()
+            }
             // A configuration the operator fixes (2026-10-05); the sentence
             // names neither tenant.
             EnrollmentError::CredentialTenantMismatch => self.0.to_string(),
@@ -1892,6 +1903,37 @@ mod tests {
         assert!(!answer.to_string().contains("Verification failed"), "{answer}");
     }
 
+    /// 2026-12-08: a TCB refusal whose `tcb_refusal` says why is answered
+    /// with its sentence (the status, the part behind, that no policy admits
+    /// it), still 400 `OCCAM_ERR_008` and nothing else of verifier-svc's
+    /// body; the case of that day, an Intel `OutOfDate`.
+    #[tokio::test]
+    async fn a_tcb_refusal_that_says_why_is_answered_with_its_sentence() {
+        use occam_shared::tcb_refusal::{TcbRefusal, TcbRefusalCause};
+        let refusal = TcbRefusal::new(occam_shared::TcbStatus::OutOfDate, TcbRefusalCause::IntelVerdict);
+        let mut body: serde_json::Value = serde_json::from_str(&crate::testutil::verifier_error_body(
+            "Verification failed",
+            "OCCAM_ERR_008",
+        ))
+        .expect("json");
+        body["tcb_refusal"] = serde_json::to_value(&refusal).expect("json");
+        let (status, answer) = enrol_against_verifier(Some((400, body.to_string()))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+        assert_eq!(answer["error_code"], "OCCAM_ERR_008", "{answer}");
+        assert_eq!(answer["message"], refusal.sentence().as_str(), "{answer}");
+        let message = answer["message"].as_str().expect("a message");
+        assert!(message.contains("OutOfDate"), "{message}");
+        assert!(message.contains("permissive included"), "{message}");
+        assert!(!answer.to_string().contains("Verification failed"), "{answer}");
+
+        // A body naming a refusal under any other code keeps that code's
+        // answer: the sentence is a TCB refusal's only.
+        body["error_code"] = serde_json::json!("OCCAM_ERR_001");
+        let (_, answer) = enrol_against_verifier(Some((400, body.to_string()))).await;
+        assert_eq!(answer["error_code"], "OCCAM_ERR_001", "{answer}");
+        assert_eq!(answer["message"], "Quote verification failed", "{answer}");
+    }
+
     /// ISS-3: verifier-svc unable to decide is the service's fault, answered
     /// 503 (the agent retries; `--claim-once` exits 75), never a bad quote;
     /// a quote it refused stays 400 `OCCAM_ERR_001`.
@@ -1939,9 +1981,11 @@ mod tests {
         }
     }
 
-    /// ISS-3: the TCB sentence names both platforms and the operator's
-    /// floor, and is the one the customer documentation quotes, word for
-    /// word: a change to either fails here.
+    /// ISS-3: the generic TCB sentence (a verifier-svc that sends no
+    /// `tcb_refusal`) names both platforms and the operator's floor. Since
+    /// 2026-12-08 the customer documentation quotes the end every precise
+    /// sentence carries, `NO_POLICY_ADMITS`, word for word, and points to
+    /// the reference's table of them: a change to either fails here.
     #[test]
     fn the_tcb_sentence_names_both_platforms_and_is_the_one_the_docs_quote() {
         for word in ["Intel TDX", "AMD SEV-SNP", "OCCAM_SNP_MIN_TCB", "UpToDate"] {
@@ -1965,7 +2009,14 @@ mod tests {
             ),
         ];
         for (name, text) in docs {
-            assert!(text.contains(TCB_REFUSED_MESSAGE), "{name} does not quote the TCB sentence");
+            assert!(
+                text.contains(occam_shared::tcb_refusal::NO_POLICY_ADMITS),
+                "{name} does not quote the end of the TCB sentence"
+            );
+            assert!(
+                text.contains("when-the-platforms-tcb-is-refused"),
+                "{name} does not point to the table of TCB sentences"
+            );
         }
     }
 

@@ -596,18 +596,28 @@ impl TdxVerifier {
         }
 
         let pck = crate::pck_ext::from_leaf(&section.pck.leaf)?;
-        let (tcb_status, intel_tcb) = self
+        let appraisal = self
             .intel
             .appraise_with_detail(IntelTee::Tdx, &section, &pck, Some(&parsed.td_tcb), now)
             .await?;
+        let tcb_status = appraisal.status;
         if intel_tcb_status_is_refused(tcb_status) {
+            let refusal = occam_shared::tcb_refusal::TcbRefusal {
+                intel: appraisal.detail,
+                ..occam_shared::tcb_refusal::TcbRefusal::new(tcb_status, appraisal.cause)
+            };
             tracing::warn!(
                 request_id = %ctx.request_id,
                 tcb_status = %tcb_status,
+                cause = ?refusal.cause,
+                level = refusal.intel.as_ref().map(|i| i.level.status.as_str()),
+                tdx_module = refusal.intel.as_ref().and_then(|i| i.tdx_module.as_ref()).map(|m| m.status.as_str()),
+                qe = refusal.intel.as_ref().map(|i| i.qe_status.to_string()),
                 "TDX attestation refused on Intel's TCB verdict"
             );
-            return Err(AttestationError::UnacceptableTcbStatus { status: tcb_status });
+            return Err(AttestationError::tcb_refused(refusal));
         }
+        let intel_tcb = appraisal.detail;
 
         // The whole launched TD, not its firmware alone (2026-10-02): MRTD
         // covers the TDVF only, RTMR0-2 the configuration, kernel, initrd
@@ -781,8 +791,10 @@ mod tests {
             matches!(
                 result,
                 Err(AttestationError::UnacceptableTcbStatus {
-                    status: TcbStatus::Unknown
-                })
+                    status: TcbStatus::Unknown,
+                    ref refusal,
+                }) if refusal.cause == occam_shared::tcb_refusal::TcbRefusalCause::IntelBelowEveryLevel
+                    && refusal.intel.is_none()
             ),
             "got {result:?}"
         );
@@ -798,8 +810,9 @@ mod tests {
             matches!(
                 result,
                 Err(AttestationError::UnacceptableTcbStatus {
-                    status: TcbStatus::Unknown
-                })
+                    status: TcbStatus::Unknown,
+                    ref refusal,
+                }) if refusal.cause == occam_shared::tcb_refusal::TcbRefusalCause::IntelCollateralUnavailable
             ),
             "got {result:?}"
         );

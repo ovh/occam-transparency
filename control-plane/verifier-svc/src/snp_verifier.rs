@@ -451,9 +451,10 @@ impl From<VcekRefusal> for AttestationError {
     fn from(refusal: VcekRefusal) -> Self {
         match refusal {
             VcekRefusal::Path(e) | VcekRefusal::Misnamed(e) | VcekRefusal::Signature(e) => e,
-            VcekRefusal::Revoked => Self::UnacceptableTcbStatus {
-                status: TcbStatus::Revoked,
-            },
+            VcekRefusal::Revoked => Self::tcb_refused_for(
+                TcbStatus::Revoked,
+                occam_shared::tcb_refusal::TcbRefusalCause::SnpVcekRevoked,
+            ),
         }
     }
 }
@@ -1683,9 +1684,11 @@ fn check_report_tcb(
                 ?floor,
                 "SNP committed TCB is below the configured floor"
             );
-            return Err(AttestationError::UnacceptableTcbStatus {
-                status: TcbStatus::OutOfDate,
-            });
+            return Err(below_floor(
+                occam_shared::tcb_refusal::TcbRefusalCause::SnpCommittedBelowFloor,
+                committed,
+                floor,
+            ));
         }
         // 4. And against `launch` (audit of 2026-10-28, M-1): the level the
         // guest was started under, its launch measurement taken and its
@@ -1701,9 +1704,11 @@ fn check_report_tcb(
                 ?floor,
                 "SNP launch TCB is below the configured floor"
             );
-            return Err(AttestationError::UnacceptableTcbStatus {
-                status: TcbStatus::OutOfDate,
-            });
+            return Err(below_floor(
+                occam_shared::tcb_refusal::TcbRefusalCause::SnpLaunchBelowFloor,
+                launch,
+                floor,
+            ));
         }
     }
     Ok((reported, current, committed, launch))
@@ -1848,6 +1853,22 @@ fn first_refusal(refusals: Vec<AttestationError>) -> AttestationError {
         .unwrap_or(AttestationError::PckCacheUnavailable)
 }
 
+/// A refusal by the operator's floor (`OCCAM_SNP_MIN_TCB`): `OutOfDate`,
+/// with the level compared and the floor, for the customer (2026-12-08).
+fn below_floor(
+    cause: occam_shared::tcb_refusal::TcbRefusalCause,
+    platform: TcbVersion,
+    floor: TcbVersion,
+) -> AttestationError {
+    AttestationError::tcb_refused(occam_shared::tcb_refusal::TcbRefusal {
+        snp: Some(occam_shared::tcb_refusal::SnpFloorShortfall {
+            platform: platform.into(),
+            floor: floor.into(),
+        }),
+        ..occam_shared::tcb_refusal::TcbRefusal::new(TcbStatus::OutOfDate, cause)
+    })
+}
+
 /// The operator's floor, against the TCB level of the VCEK that signed.
 ///
 /// `check_report_tcb` holds the floor to `COMMITTED_TCB`, a field the signer
@@ -1867,9 +1888,11 @@ fn check_signing_tcb(
                 ?floor,
                 "the VCEK that signed this SNP report is of a TCB below the configured floor"
             );
-            Err(AttestationError::UnacceptableTcbStatus {
-                status: TcbStatus::OutOfDate,
-            })
+            Err(below_floor(
+                occam_shared::tcb_refusal::TcbRefusalCause::SnpSigningBelowFloor,
+                signing,
+                floor,
+            ))
         }
         _ => Ok(()),
     }
@@ -1927,7 +1950,10 @@ impl<K: KmsClient> SnpVerifier<K> {
         // failure. The verifier is policy-agnostic, so it fails closed; the
         // policy-engine may relax this per-tenant later.
         if tcb_status_is_refused(tcb_status) {
-            return Err(AttestationError::UnacceptableTcbStatus { status: tcb_status });
+            return Err(AttestationError::tcb_refused_for(
+                tcb_status,
+                occam_shared::tcb_refusal::TcbRefusalCause::Other,
+            ));
         }
 
         // `NotPublished` is what the AMD path yields, since AMD publishes no
@@ -2474,7 +2500,12 @@ mod tests {
 
         assert!(matches!(
             check_signing_tcb(old_key, Some(floor)),
-            Err(AttestationError::UnacceptableTcbStatus { status: TcbStatus::OutOfDate })
+            Err(AttestationError::UnacceptableTcbStatus { status: TcbStatus::OutOfDate, ref refusal })
+                if refusal.cause == occam_shared::tcb_refusal::TcbRefusalCause::SnpSigningBelowFloor
+                    && refusal.snp.is_some_and(|s| {
+                        s.platform == occam_shared::types::SnpTcbVersion::from(old_key)
+                            && s.floor == occam_shared::types::SnpTcbVersion::from(floor)
+                    })
         ));
         assert!(check_signing_tcb(current_key, Some(floor)).is_ok());
         assert!(check_signing_tcb(old_key, None).is_ok(), "no floor, nothing to hold");
@@ -3186,7 +3217,7 @@ mod tests {
         assert!(
             matches!(
                 refused,
-                AttestationError::UnacceptableTcbStatus { status: TcbStatus::OutOfDate }
+                AttestationError::UnacceptableTcbStatus { status: TcbStatus::OutOfDate, .. }
             ),
             "refused by the floor, not {refused:?}"
         );
@@ -3436,7 +3467,11 @@ mod tests {
         let refused = check_report_tcb(&report_with(level(10)), Some(floor))
             .expect_err("a guest launched below the floor");
         assert!(
-            matches!(refused, AttestationError::UnacceptableTcbStatus { status: TcbStatus::OutOfDate }),
+            matches!(
+                refused,
+                AttestationError::UnacceptableTcbStatus { status: TcbStatus::OutOfDate, ref refusal }
+                    if refusal.cause == occam_shared::tcb_refusal::TcbRefusalCause::SnpLaunchBelowFloor
+            ),
             "refused by the floor, not {refused:?}"
         );
         check_report_tcb(&report_with(level(50)), Some(floor)).expect("launched at the floor");
@@ -3844,7 +3879,11 @@ mod tests {
             .await
             .expect_err("the ASK that issued the VCEK is revoked");
         assert!(
-            matches!(refused, AttestationError::UnacceptableTcbStatus { status: TcbStatus::Revoked }),
+            matches!(
+                refused,
+                AttestationError::UnacceptableTcbStatus { status: TcbStatus::Revoked, ref refusal }
+                    if refusal.cause == occam_shared::tcb_refusal::TcbRefusalCause::SnpVcekRevoked
+            ),
             "refused as revoked, not {refused:?}"
         );
         verify(test_pki::CRL_EMPTY).await.expect("nothing revoked");

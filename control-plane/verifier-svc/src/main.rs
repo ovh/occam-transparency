@@ -456,6 +456,14 @@ struct ErrorBody {
     /// selects, `nras` or, since B300-22, `local`.
     #[serde(skip_serializing_if = "Option::is_none")]
     gpu_verdict_source: Option<occam_shared::gpu_appraisal::GpuVerdictSource>,
+    /// Why the platform's TCB was refused, beside `OCCAM_ERR_008` and
+    /// nothing else (2026-12-08): the status, its cause and Intel's level
+    /// (`occam_shared::tcb_refusal`). Its callers hand it to the customer:
+    /// enrollment-svc as the answer's sentence, api-gw as the record's
+    /// reason. It is the manufacturer's verdict on the caller's own
+    /// platform, never a value of this service but the SEV-SNP floor.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tcb_refusal: Option<occam_shared::tcb_refusal::TcbRefusal>,
 }
 
 // =============================================================================
@@ -842,6 +850,7 @@ async fn answer_failed(
         error_code: e.error_code().to_string(),
         gpu_refusal: gpu_refusal_of(e),
         gpu_verdict_source: gpu_verdict_source_of(e, source),
+        tcb_refusal: e.tcb_refusal().cloned(),
     };
     (
         StatusCode::BAD_REQUEST,
@@ -919,6 +928,7 @@ fn nras_unavailable_response(request_id: Uuid) -> axum::response::Response {
         error_code: OccamErrorCode::KmsUnavailable.to_string(),
         gpu_refusal: None,
         gpu_verdict_source: None,
+        tcb_refusal: None,
     };
     (
         StatusCode::SERVICE_UNAVAILABLE,
@@ -936,6 +946,7 @@ fn audit_unavailable_response(request_id: Uuid) -> axum::response::Response {
         error_code: OccamErrorCode::AuditUnavailable.to_string(),
         gpu_refusal: None,
         gpu_verdict_source: None,
+        tcb_refusal: None,
     };
     (
         StatusCode::SERVICE_UNAVAILABLE,
@@ -1607,6 +1618,7 @@ async fn snp_collateral_handler<K: KmsClient + 'static>(
                 error_code,
                 gpu_refusal: None,
                 gpu_verdict_source: None,
+                tcb_refusal: None,
             }),
         )
             .into_response()
@@ -2202,6 +2214,7 @@ mod tests {
             error_code: occam_shared::OccamErrorCode::TcbNonCompliant.to_string(),
             gpu_refusal: None,
         gpu_verdict_source: None,
+        tcb_refusal: None,
         };
         let json = serde_json::to_string(&body).unwrap();
         // SECURITY: error body must never contain measurement details
@@ -2221,6 +2234,7 @@ mod tests {
             error_code: occam_shared::OccamErrorCode::TcbNonCompliant.to_string(),
             gpu_refusal: None,
         gpu_verdict_source: None,
+        tcb_refusal: None,
         };
         let json: serde_json::Value =
             serde_json::from_str(&serde_json::to_string(&body).unwrap()).unwrap();
@@ -3198,6 +3212,28 @@ mod composite_tests {
         assert_eq!(body_of(audit).await["error_code"], "OCCAM_ERR_016");
         assert!(!nras::is_nras_unavailable(&audit_unavailable()));
         assert!(!is_audit_unavailable(&nras::nras_unavailable()));
+    }
+
+    /// 2026-12-08: a TCB refusal carries its `tcb_refusal` beside
+    /// `OCCAM_ERR_008`, so the customer reads the status and its cause; no
+    /// other refusal carries one.
+    #[tokio::test]
+    async fn a_tcb_refusal_reaches_the_error_body_with_its_cause() {
+        use occam_shared::tcb_refusal::{TcbRefusal, TcbRefusalCause};
+        let refusal = TcbRefusal::new(occam_shared::TcbStatus::OutOfDate, TcbRefusalCause::IntelVerdict);
+        let e = AttestationError::tcb_refused(refusal.clone());
+        let response = answer_failed(Uuid::nil(), &e, GpuVerdictSource::Nras).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = body_of(response).await;
+        assert_eq!(body["error_code"], "OCCAM_ERR_008", "{body}");
+        assert_eq!(body["error"], "Verification failed", "{body}");
+        let carried: TcbRefusal = serde_json::from_value(body["tcb_refusal"].clone()).expect("tcb_refusal");
+        assert_eq!(carried, refusal);
+        assert_eq!(body["tcb_refusal"]["cause"], "intel_verdict", "{body}");
+
+        let other = AttestationError::QuoteVerificationFailed { enclave_id: Uuid::nil(), reason: "x".to_owned() };
+        let body = body_of(answer_failed(Uuid::nil(), &other, GpuVerdictSource::Nras).await).await;
+        assert!(body.get("tcb_refusal").is_none(), "{body}");
     }
 
     /// B300-13: a composite whose GPUs NRAS refuses is refused with

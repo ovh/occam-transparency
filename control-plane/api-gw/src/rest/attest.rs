@@ -1730,7 +1730,7 @@ fn recorded_refusal(
         (false, None) if verifier_passed => {
             Some(occam_shared::fail_code::POLICY_NOT_EVALUATED.to_owned())
         }
-        (false, None) => gpu_refusal(verify_json).or_else(|| {
+        (false, None) => gpu_refusal(verify_json).or_else(|| tcb_refusal_reason(verify_json)).or_else(|| {
             occam_shared::fail_code::verifier_reason(
                 verify_json.get("error_code").and_then(serde_json::Value::as_str),
                 verify_json.get("error").and_then(serde_json::Value::as_str),
@@ -1751,6 +1751,19 @@ fn gpu_refusal(verify_json: &serde_json::Value) -> Option<String> {
         .and_then(serde_json::Value::as_str)
         .filter(|s| occam_shared::fail_code::classify(s).is_gpu_verdict())
         .map(str::to_owned)
+}
+
+/// The reason of a TCB refusal that says why (2026-12-08): verifier-svc's
+/// `tcb_refusal` beside `OCCAM_ERR_008`, recorded with its sentence
+/// (`TcbRefusal::recorded_reason`, still `platform_tcb_rejected`); `None`
+/// for any other answer, which keeps the generic reason.
+fn tcb_refusal_reason(verify_json: &serde_json::Value) -> Option<String> {
+    if verify_json.get("error_code").and_then(serde_json::Value::as_str) != Some("OCCAM_ERR_008") {
+        return None;
+    }
+    let refusal: occam_shared::tcb_refusal::TcbRefusal =
+        serde_json::from_value(verify_json.get("tcb_refusal")?.clone()).ok()?;
+    Some(refusal.recorded_reason())
 }
 
 /// The refusal of a request whose encryption key is not the enclave's own.
@@ -3365,6 +3378,22 @@ mod refusal_code_tests {
         let (reason, code) = recorded_refusal(false, false, None, &verifier_refused("OCCAM_ERR_008"));
         assert_eq!(reason.as_deref(), Some("Verification failed (OCCAM_ERR_008)"));
         assert_eq!(code, Some(FailCode::PlatformTcbRejected));
+
+        // 2026-12-08: a TCB refusal that says why is recorded with its
+        // sentence, under the same code.
+        let tcb = occam_shared::tcb_refusal::TcbRefusal::new(
+            TcbStatus::OutOfDate,
+            occam_shared::tcb_refusal::TcbRefusalCause::IntelVerdict,
+        );
+        let mut said = verifier_refused("OCCAM_ERR_008");
+        said["tcb_refusal"] = serde_json::to_value(&tcb).expect("json");
+        let (reason, code) = recorded_refusal(false, false, None, &said);
+        assert_eq!(reason, Some(tcb.recorded_reason()));
+        assert_eq!(code, Some(FailCode::PlatformTcbRejected));
+        // Under any other code the field is not read.
+        said["error_code"] = serde_json::json!("OCCAM_ERR_001");
+        let (reason, _) = recorded_refusal(false, false, None, &said);
+        assert_eq!(reason.as_deref(), Some("Verification failed (OCCAM_ERR_001)"));
 
         // A verdict that refuses without a reason is still a refusal.
         let silent = verdict(false, None);

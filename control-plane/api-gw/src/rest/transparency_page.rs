@@ -118,8 +118,8 @@ pub const PATH: &str = "/transparency";
 /// order they appear.
 pub const CSP: &str = concat!(
     "default-src 'none'; ",
-    "script-src 'sha256-Eg3dus++5rXB+ZC7o7zROCxUDPNLCTxQB2parvS+954=' ",
-    "'sha256-p4wJLPIcwPTFrd+UlxNryhU2YV/tVqz7sxtpBNjnl00='; ",
+    "script-src 'sha256-yI4Q1qZ7qPOtIdKu/gjNunlJWDUwUIMRBNYkqE0QMVI=' ",
+    "'sha256-SpOaUkR8HkaNZSSHl9Cz4EUYoAI/ICmlOCRFepbbjNI='; ",
     "style-src 'sha256-hl95LW+4fcGXBP8Tiwhqs40YJ3tkIdZ8ReNd0DZxPP8=' ",
     "'sha256-NlqvCMWRKIzgmJBXvBOoAbqcuim0zSGnCSS9GWvPF3o='; ",
     "img-src data:; ",

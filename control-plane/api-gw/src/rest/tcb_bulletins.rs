@@ -454,9 +454,36 @@ pub fn amd_source_url(id: &str) -> String {
     format!("https://www.amd.com/en/resources/product-security/bulletin/{id}.html")
 }
 
+/// Whether the record's generations come from the bulletin's own table: the
+/// page was captured and its table gave a PI for at least one generation.
+/// A record that fell back on the baseline's generations (a page never read,
+/// or a table this parser did not read) states nothing of the others.
+#[must_use]
+pub fn table_read(r: &BulletinRecord) -> bool {
+    r.captures.iter().any(|c| c.source == "amd-bulletin")
+        && r.generations.iter().any(|g| r.fixed.get(g).is_some_and(|f| f.firmware.is_some()))
+}
+
+/// The generations an AMD record leaves out of its table, which AMD's note
+/// under every bulletin table declares not affected ("Products believed to
+/// not be affected by the listed CVEs are not included"); none when the
+/// table was not read ([`table_read`]). In the file's order.
+#[must_use]
+pub fn not_affected_of(r: &BulletinRecord) -> Vec<String> {
+    if !table_read(r) {
+        return Vec::new();
+    }
+    ["Turin", "Genoa", "Milan"]
+        .iter()
+        .filter(|g| !r.generations.iter().any(|n| n.as_str() == **g))
+        .map(|g| (*g).to_owned())
+        .collect()
+}
+
 /// The baseline entry an AMD record states: its CVEs, dates, title as the
-/// summary, and per generation the values it read (a generation stating
-/// nothing left out: absent and `null` mean the same, no value).
+/// summary, per generation the values it read (a generation stating
+/// nothing left out: absent and `null` mean the same, no value), and the
+/// generations its table leaves out as not affected ([`not_affected_of`]).
 #[must_use]
 pub fn amd_entry_of(r: &BulletinRecord) -> AmdEntry {
     AmdEntry {
@@ -480,6 +507,7 @@ pub fn amd_entry_of(r: &BulletinRecord) -> AmdEntry {
                 )
             })
             .collect(),
+        not_affected: not_affected_of(r),
     }
 }
 
@@ -796,6 +824,12 @@ pub fn baseline_holds(b: &Baseline, r: &BulletinRecord) -> (bool, bool) {
     let Some(entry) = b.amd.iter().find(|e| e.id == r.id) else { return (false, false) };
     let mut differs = r.cves.iter().any(|c| !entry.cves.contains(&c.id))
         || r.published.as_ref().is_some_and(|p| entry.published.as_ref() != Some(p));
+    if table_read(r) {
+        // What a revision would write (`tcb_baseline_next::revise`): the
+        // table's omissions, but never a generation the entry fixes.
+        let stated: Vec<String> = not_affected_of(r).into_iter().filter(|g| !entry.fixed.contains_key(g)).collect();
+        differs |= stated != entry.not_affected;
+    }
     for (g, f) in &r.fixed {
         let held = entry.fixed.get(g);
         let firmware = held.and_then(|h| h.firmware.as_ref());

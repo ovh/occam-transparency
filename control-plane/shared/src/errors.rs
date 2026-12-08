@@ -25,11 +25,14 @@ pub enum AttestationError {
     #[error("PCK certificate chain invalid: {0}")]
     InvalidPckChain(String),
 
-    /// Statut TCB inacceptable selon la policy.
+    /// Statut TCB inacceptable: refused by the verifier before any policy.
     #[error("TCB status unacceptable: {status}")]
     UnacceptableTcbStatus {
         /// Statut TCB observe.
         status: TcbStatus,
+        /// Why, for the customer (2026-12-08): its cause and Intel's level,
+        /// sent beside `OCCAM_ERR_008` as `tcb_refusal`.
+        refusal: Box<crate::tcb_refusal::TcbRefusal>,
     },
 
     /// Violation de policy.
@@ -378,6 +381,30 @@ pub enum KmsError {
 // =============================================================================
 
 impl AttestationError {
+    /// A refusal of the platform's TCB, its status the refusal's own.
+    #[must_use]
+    pub fn tcb_refused(refusal: crate::tcb_refusal::TcbRefusal) -> Self {
+        Self::UnacceptableTcbStatus {
+            status: refusal.status,
+            refusal: Box::new(refusal),
+        }
+    }
+
+    /// A refusal of the platform's TCB with no detail beyond its cause.
+    #[must_use]
+    pub fn tcb_refused_for(status: TcbStatus, cause: crate::tcb_refusal::TcbRefusalCause) -> Self {
+        Self::tcb_refused(crate::tcb_refusal::TcbRefusal::new(status, cause))
+    }
+
+    /// The refusal of the platform's TCB this error carries, if it is one.
+    #[must_use]
+    pub fn tcb_refusal(&self) -> Option<&crate::tcb_refusal::TcbRefusal> {
+        match self {
+            Self::UnacceptableTcbStatus { refusal, .. } => Some(refusal),
+            _ => None,
+        }
+    }
+
     /// Convertit en code d'erreur API.
     #[must_use]
     pub const fn error_code(&self) -> OccamErrorCode {

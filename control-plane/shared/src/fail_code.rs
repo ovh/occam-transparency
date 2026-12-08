@@ -840,7 +840,7 @@ mod tests {
         let errors = [
             AttestationError::QuoteVerificationFailed { enclave_id: uuid::Uuid::nil(), reason: "x".to_owned() },
             AttestationError::InvalidPckChain("x".to_owned()),
-            AttestationError::UnacceptableTcbStatus { status: crate::TcbStatus::OutOfDate },
+            AttestationError::tcb_refused_for(crate::TcbStatus::OutOfDate, crate::tcb_refusal::TcbRefusalCause::IntelVerdict),
             AttestationError::PolicyViolation { enclave_id: uuid::Uuid::nil(), policy_id: uuid::Uuid::nil() },
             AttestationError::KmsFailure { key_ref: "k".to_owned(), source: "x".into() },
             AttestationError::InvalidCoAttestationBinding,

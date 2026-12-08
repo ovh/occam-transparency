@@ -109,10 +109,20 @@ impl QuoteVerifier for VerifierClient {
                 status = %status,
                 error_code = ?error_code_of(&body),
                 refusal = ?refusal,
+                body = %body,
                 "Verifier-svc rejected quote"
             );
+            // A TCB refusal that says why is answered with its sentence
+            // (2026-12-08); verifier-svc's raw body stays in the line above.
+            // Its request id stays in the operator's log line, behind
+            // [`VERIFIER_BODY_SEPARATOR`], and never reaches the agent.
+            let raw = format!("verifier-svc returned {status}: {body}");
+            let detail = match (refusal, tcb_refusal_of(&body)) {
+                (Refusal::Tcb, Some(tcb)) => format!("{}{VERIFIER_BODY_SEPARATOR}{raw}", tcb.sentence()),
+                _ => raw,
+            };
             return Err(EnrollmentError::SelfAttestationFailed {
-                reason: reason_of(refusal, &format!("verifier-svc returned {status}: {body}")),
+                reason: reason_of(refusal, &detail),
             });
         }
 
@@ -186,14 +196,44 @@ pub enum Refusal {
     Unavailable(OccamErrorCode),
 }
 
-/// The one field of verifier-svc's error body this client reads
-/// (`ErrorBody` in verifier-svc's `main.rs`). A body that is not JSON, or
-/// whose code this build does not know, has none.
+/// The fields of verifier-svc's error body this client reads (`ErrorBody`
+/// in verifier-svc's `main.rs`). A body that is not JSON, or whose code this
+/// build does not know, has none.
 #[derive(Debug, serde::Deserialize)]
 struct VerifierErrorBody {
     #[serde(default)]
     error_code: Option<OccamErrorCode>,
+    /// Why the platform's TCB was refused (2026-12-08), beside
+    /// `OCCAM_ERR_008`; absent from a verifier-svc older than that day.
+    #[serde(default)]
+    tcb_refusal: Option<occam_shared::tcb_refusal::TcbRefusal>,
 }
+
+/// The TCB refusal of a verifier-svc error body, if it carries one this
+/// build reads.
+fn tcb_refusal_of(body: &str) -> Option<occam_shared::tcb_refusal::TcbRefusal> {
+    serde_json::from_str::<VerifierErrorBody>(body)
+        .ok()
+        .and_then(|b| b.tcb_refusal)
+}
+
+/// The customer's sentence of a TCB refusal's reason (2026-12-08): what
+/// follows [`TCB_REFUSED_REASON`] when it is
+/// [`occam_shared::tcb_refusal::TcbRefusal::sentence`], `None` for a reason
+/// that carries verifier-svc's raw body instead (an older verifier-svc),
+/// whose answer stays the generic sentence. Read by `main`'s error answer.
+#[must_use]
+pub fn tcb_sentence_of(reason: &str) -> Option<&str> {
+    let rest = reason.strip_prefix(TCB_REFUSED_REASON)?;
+    let sentence = rest.split_once(VERIFIER_BODY_SEPARATOR).map_or(rest, |(s, _)| s);
+    sentence
+        .ends_with(occam_shared::tcb_refusal::NO_POLICY_ADMITS)
+        .then_some(sentence)
+}
+
+/// What separates a TCB refusal's sentence from verifier-svc's raw answer in
+/// the reason the operator's log carries (its request id among it).
+const VERIFIER_BODY_SEPARATOR: &str = " | ";
 
 /// The `error_code` of a verifier-svc error body, if it carries one this
 /// build knows.
@@ -293,13 +333,33 @@ fn decode_digest(field: &str, encoded: &str) -> Result<Measurement, EnrollmentEr
 #[cfg(test)]
 mod tests {
     use super::{
-        classify, decode_digest, response_code_of, Refusal, VerifierClient, TCB_REFUSED_REASON,
+        classify, decode_digest, response_code_of, tcb_sentence_of, Refusal, VerifierClient, TCB_REFUSED_REASON,
         VERIFIER_AUDIT_UNAVAILABLE_REASON, VERIFIER_UNAVAILABLE_REASON,
     };
     use crate::enrollment::QuoteVerifier as _;
     use crate::testutil::{stub_verifier, verifier_error_body as verifier_body};
     use occam_shared::errors::EnrollmentError;
     use occam_shared::types::{OccamErrorCode, TeeType};
+
+    /// 2026-12-08: the sentence is read back from the reason whole, the
+    /// verifier-svc answer behind it (its request id) left to the log; a
+    /// reason carrying the raw answer alone, or another class, has none.
+    #[test]
+    fn the_tcb_sentence_is_read_back_without_the_verifiers_answer() {
+        use occam_shared::tcb_refusal::{TcbRefusal, TcbRefusalCause};
+        let sentence =
+            TcbRefusal::new(occam_shared::TcbStatus::OutOfDate, TcbRefusalCause::IntelVerdict).sentence();
+        let reason = format!(
+            "{TCB_REFUSED_REASON}{sentence} | verifier-svc returned 400 Bad Request: {{\"request_id\":\"7b7d\"}}"
+        );
+        assert_eq!(tcb_sentence_of(&reason), Some(sentence.as_str()));
+        assert_eq!(tcb_sentence_of(&format!("{TCB_REFUSED_REASON}{sentence}")), Some(sentence.as_str()));
+        assert_eq!(
+            tcb_sentence_of(&format!("{TCB_REFUSED_REASON}verifier-svc returned 400 Bad Request: {{}}")),
+            None
+        );
+        assert_eq!(tcb_sentence_of(&sentence), None, "no prefix, not a TCB refusal");
+    }
 
     /// ISS-3 (GitHub issue #3): verifier-svc's answer is read by its status
     /// and its code. A TCB refusal is not a bad quote, and a fault of the

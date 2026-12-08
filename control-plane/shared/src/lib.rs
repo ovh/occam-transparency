@@ -137,6 +137,11 @@ pub mod nras_refusal;
 // at build, a level's posture against it, the platform id, and the one
 // parser of OCCAM_SNP_MIN_TCB. Warn only: refuses nothing.
 pub mod tcb_baseline;
+// Why the platform's TCB was refused, OCCAM_ERR_008 (2026-12-08): the status,
+// its cause and Intel's level, written by verifier-svc, answered to the agent
+// by enrollment-svc and recorded by api-gw, with the one sentence the
+// customer reads.
+pub mod tcb_refusal;
 // A policy's TCB posture requirement (TCB-POSTURE P8, the spec's section
 // 4.2): the one reading of its two columns and the one refusal, signed as
 // the trailer `0xFE 0x07` of `policy_set`.

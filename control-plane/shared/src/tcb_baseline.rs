@@ -36,9 +36,19 @@
 //! # What a verdict means
 //!
 //! `current`: every bulletin the baseline lists gives a value for this
-//! generation and the judged level meets each. `behind`: at least one is not
-//! met. `unknown`: no bulletin, an unknown generation, a bulletin that gives
-//! no value for this generation (absent or `null`), or no baseline loaded.
+//! generation and the judged level meets each, or names the generation
+//! `not_affected`. `behind`: at least one is not met. `unknown`: no
+//! bulletin, an unknown generation, a bulletin that gives no value for this
+//! generation (absent from both `fixed` and `not_affected`, or `null`), or
+//! no baseline loaded.
+//!
+//! An entry's `not_affected` (since 2026-12-08, the user's decision after
+//! revision 4 left every Milan and Genoa platform `unknown`): the
+//! generations AMD's table leaves out, its note reading "Products believed
+//! to not be affected by the listed CVEs are not included". Such a
+//! generation's status is `met`, so a claim's vocabulary does not move and
+//! every reader of a claim reads it as it did; a baseline holding the key is
+//! refused by a reader older than it (`keys`), which fails closed.
 //! Never `current` for lack of data. It states compliance with oCCAM's
 //! baseline, never AMD's word: AMD publishes no TCB status.
 //!
@@ -161,6 +171,13 @@ pub struct AmdEntry {
     pub source: String,
     /// Per generation, what it states.
     pub fixed: BTreeMap<String, GenerationFix>,
+    /// The generations the bulletin does not affect, in [`GENERATIONS`]'
+    /// order: AMD's table leaves out the products it believes not affected,
+    /// and an entry says so here rather than by leaving a generation out of
+    /// `fixed`, which reads as no value. Never one of `fixed`'s. Absent from
+    /// the file when empty, so every revision before the key loads as it was.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_affected: Vec<String>,
 }
 
 /// Some parts of an Intel TDX TCB level, as Intel's TCB info writes them.
@@ -310,6 +327,9 @@ pub enum Refusal {
     /// A TDX module id off `TDX_<two upper-case hex digits>`, listed twice,
     /// or not among its platform's.
     TdxModule,
+    /// `not_affected` not a non-empty list of generations, one named twice,
+    /// or one the bulletin also gives a fix for.
+    NotAffected,
 }
 
 impl Refusal {
@@ -342,6 +362,7 @@ impl Refusal {
             Self::TcbEvaluation => "tcb_evaluation",
             Self::TcbDate => "tcb_date",
             Self::TdxModule => "tdx_module",
+            Self::NotAffected => "not_affected",
         }
     }
 }
@@ -407,8 +428,32 @@ fn min_of(v: &Value, generation: &str) -> Result<Option<Components>, Refusal> {
     Ok(Some(Components::from_slots(slots)))
 }
 
+/// The keys an AMD entry holds; `not_affected` may be absent.
+const AMD_KEYS: [&str; 7] = ["id", "cves", "published", "summary", "source", "fixed", "not_affected"];
+
+fn not_affected_of(v: Option<&Value>, fixed: &BTreeMap<String, GenerationFix>) -> Result<Vec<String>, Refusal> {
+    let Some(v) = v else { return Ok(Vec::new()) };
+    let list = v.as_array().filter(|a| !a.is_empty()).ok_or(Refusal::NotAffected)?;
+    let mut out: Vec<String> = Vec::new();
+    for g in list {
+        let g = g.as_str().ok_or(Refusal::NotAffected)?;
+        if !GENERATIONS.contains(&g) {
+            return Err(Refusal::Generation);
+        }
+        if out.iter().any(|o| o.as_str() == g) || fixed.contains_key(g) {
+            return Err(Refusal::NotAffected);
+        }
+        out.push(g.to_owned());
+    }
+    Ok(out)
+}
+
 fn entry_of(v: &Value) -> Result<AmdEntry, Refusal> {
-    let e = object(v, &["id", "cves", "published", "summary", "source", "fixed"])?;
+    let map = v.as_object().ok_or(Refusal::Keys)?;
+    if map.keys().any(|k| !AMD_KEYS.contains(&k.as_str())) {
+        return Err(Refusal::Keys);
+    }
+    let e = if map.contains_key("not_affected") { object(v, &AMD_KEYS)? } else { object(v, &AMD_KEYS[..6])? };
     let id = nonempty_str(&e["id"]).ok_or(Refusal::EntryId)?;
     let cves = e["cves"]
         .as_array()
@@ -440,7 +485,8 @@ fn entry_of(v: &Value) -> Result<AmdEntry, Refusal> {
         let min = min_of(&f["min"], generation)?;
         fixed.insert(generation.clone(), GenerationFix { firmware, sev_firmware, min });
     }
-    Ok(AmdEntry { id, cves, published, summary, source, fixed })
+    let not_affected = not_affected_of(e.get("not_affected"), &fixed)?;
+    Ok(AmdEntry { id, cves, published, summary, source, fixed, not_affected })
 }
 
 /// Load a baseline file's text, every rule checked; see the module.
@@ -685,6 +731,10 @@ pub struct RightFirmware {
     pub bulletins: Vec<String>,
     /// Among them, those that give no TCB value for it.
     pub bulletins_without_value: Vec<String>,
+    /// The entries that do not affect it (`not_affected`), not among
+    /// `bulletins`; absent when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bulletins_not_affected: Vec<String>,
 }
 
 /// One row of the Intel "right TCB" view: what a covered FMSPC must run to
@@ -812,8 +862,13 @@ impl Baseline {
                     sev_firmware: Vec::new(),
                     bulletins: Vec::new(),
                     bulletins_without_value: Vec::new(),
+                    bulletins_not_affected: Vec::new(),
                 };
                 for e in &self.amd {
+                    if e.not_affected.iter().any(|n| n.as_str() == *g) {
+                        row.bulletins_not_affected.push(e.id.clone());
+                        continue;
+                    }
                     let Some(fix) = e.fixed.get(*g) else { continue };
                     row.bulletins.push(e.id.clone());
                     if fix.min.is_none() {
@@ -986,6 +1041,17 @@ pub fn snp_posture(baseline: Option<&Baseline>, generation: Option<&str>, levels
     };
     let Some(baseline) = baseline else { return posture };
     for e in &baseline.amd {
+        // A generation the bulletin does not affect meets it, as a covered
+        // FMSPC Intel lists on no level does; an unknown generation never.
+        if generation.is_some_and(|g| e.not_affected.iter().any(|n| n.as_str() == g)) {
+            posture.advisories.push(AdvisoryPosture {
+                id: e.id.clone(),
+                status: AdvisoryStatus::Met,
+                missing: None,
+                of_interest: false,
+            });
+            continue;
+        }
         let min = generation.and_then(|g| e.fixed.get(g)).and_then(|f| f.min);
         let Some(min) = min else {
             posture.advisories.push(AdvisoryPosture {
