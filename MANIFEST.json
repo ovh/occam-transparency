@@ -56,7 +56,7 @@
   },
   "README.md": {
    "mode": "644",
-   "sha256": "c14d77078d0141332b60b86a7b1d992a324d31bb007b59563fd031d058b5ec5f",
+   "sha256": "c90fbf114b1b175d26d61d6a15d1bb7012c49c8959c456d4f78754948e5d8fb8",
    "size": 8946
   },
   "SECURITY.md": {
@@ -1537,9 +1537,9 @@
  },
  "format": "occam-transparency/v1",
  "names_in_sources_accepted": false,
- "occam_commit": "dca88ae4b531eba2153da53106f013ee2001fa7d",
- "occam_tree": "7e25db590c9cd02186c375170b96142592a1c514",
- "source_date_epoch": 1796762588,
+ "occam_commit": "2ae4ab6f3526d1dbd6f1635ead41f47bd26000e5",
+ "occam_tree": "5d1fd3de682a583832aa71764abf4e242539df64",
+ "source_date_epoch": 1796806081,
  "source_paths": [
   "Cargo.toml",
   "Cargo.lock",
