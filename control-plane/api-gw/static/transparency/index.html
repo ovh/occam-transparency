@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-yI4Q1qZ7qPOtIdKu/gjNunlJWDUwUIMRBNYkqE0QMVI=' 'sha256-SpOaUkR8HkaNZSSHl9Cz4EUYoAI/ICmlOCRFepbbjNI='; style-src 'sha256-hl95LW+4fcGXBP8Tiwhqs40YJ3tkIdZ8ReNd0DZxPP8=' 'sha256-NlqvCMWRKIzgmJBXvBOoAbqcuim0zSGnCSS9GWvPF3o='; img-src data:; font-src data:; connect-src 'self' https://occam-storage-eu-west-gra.s3.gra.io.cloud.ovh.net; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-qGC+N63/X8RDWbrY+QJOiiJ1D9Q1rK1917t4OGWFYy4=' 'sha256-SpOaUkR8HkaNZSSHl9Cz4EUYoAI/ICmlOCRFepbbjNI='; style-src 'sha256-hl95LW+4fcGXBP8Tiwhqs40YJ3tkIdZ8ReNd0DZxPP8=' 'sha256-NlqvCMWRKIzgmJBXvBOoAbqcuim0zSGnCSS9GWvPF3o='; img-src data:; font-src data:; connect-src 'self' https://occam-storage-eu-west-gra.s3.gra.io.cloud.ovh.net; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <title>oCCAM · transparency</title>
 <style>
@@ -500,14 +500,12 @@ table.bl tbody th { font-weight: 600; }
   <div id="tp-build"></div>
 
   <h2 id="diy"><span class="en">5. Check it on your own machine</span><span class="fr">5. Le vérifier sur votre propre machine</span></h2>
-  <p class="muted"><span class="en">With the Python SDK (Python 3.10 or newer). The SDK is not on PyPI yet: the commands install it from its public repository, <code>github.com/ovh/occam-sdk</code>, never a package of the same name from an index. The commands carry the values read above, or placeholders. None of them depends on this page.</span><span class="fr">Avec le SDK Python (Python 3.10 ou plus récent). Le SDK n'est pas encore sur PyPI : les commandes l'installent depuis son dépôt public, <code>github.com/ovh/occam-sdk</code>, jamais un paquet du même nom pris sur un index. Les commandes portent les valeurs lues ci-dessus, ou des emplacements. Aucune ne dépend de cette page.</span></p>
+  <p class="muted"><span class="en">With the Python SDK (Python 3.10 or newer). The SDK is on PyPI as <code>ovhcloud-occam</code>; its sources are in its public repository, <code>github.com/ovh/occam-sdk</code>. The commands carry the values read above, or placeholders. None of them depends on this page.</span><span class="fr">Avec le SDK Python (Python 3.10 ou plus récent). Le SDK est sur PyPI sous le nom <code>ovhcloud-occam</code> ; ses sources sont dans son dépôt public, <code>github.com/ovh/occam-sdk</code>. Les commandes portent les valeurs lues ci-dessus, ou des emplacements. Aucune ne dépend de cette page.</span></p>
   <div class="cmds">
   <div class="cmd-item">
   <h3><span class="en">The launch bundle and its measurement</span><span class="fr">Le lot de lancement et sa mesure</span></h3>
   <p><span class="en"><code>fetch</code> holds the bucket's manifest to the control plane's record, each file to the manifest's size and SHA-256, then recomputes the measurement with virtee's <code>sev-snp-measure</code>, not oCCAM's code, and requires your value.</span><span class="fr"><code>fetch</code> confronte le manifeste du seau à l'enregistrement du plan de contrôle, chaque fichier à la taille et au SHA-256 du manifeste, puis recalcule la mesure avec <code>sev-snp-measure</code> de virtee, pas le code d'oCCAM, et exige votre valeur.</span></p>
-  <pre class="cmd"><button class="copy" type="button">copy</button><span id="cmd-fetch"># occam-sdk is not on PyPI yet: install it from its public repository, github.com/ovh/occam-sdk
-git clone --branch occam-sdk-v1.1.0 https://github.com/ovh/occam-sdk
-python -m pip install './occam-sdk[image]'
+  <pre class="cmd"><button class="copy" type="button">copy</button><span id="cmd-fetch">python -m pip install 'ovhcloud-occam[image]'
 occam-dp-bundle fetch --cp https://&lt;domain&gt; --measurement &lt;measurement&gt; --out dp-bundle</span></pre>
   <p><span class="en">On a directory you already have, then the <code>sev-snp-measure</code> command alone:</span><span class="fr">Sur un répertoire que vous avez déjà, puis la commande <code>sev-snp-measure</code> seule :</span></p>
   <pre class="cmd"><button class="copy" type="button">copy</button><span id="cmd-verify">occam-dp-bundle verify dp-bundle/&lt;measurement&gt; --measurement &lt;measurement&gt;
@@ -525,9 +523,7 @@ for line in dp_bundle.verify(d, M):
   <div class="cmd-item">
   <h3><span class="en">The release log</span><span class="fr">Le journal des publications</span></h3>
   <p><span class="en">Fetch the key, compare its id with the one you obtained outside oCCAM, then fetch and verify the whole log under it (<code>occam-release-log</code>):</span><span class="fr">Récupérez la clé, comparez son identifiant à celui obtenu hors d'oCCAM, puis récupérez et vérifiez le journal entier sous cette clé (<code>occam-release-log</code>) :</span></p>
-  <pre class="cmd"><button class="copy" type="button">copy</button><span id="cmd-rl-fetch"># occam-sdk is not on PyPI yet: install it from its public repository, github.com/ovh/occam-sdk
-git clone --branch occam-sdk-v1.1.0 https://github.com/ovh/occam-sdk
-python -m pip install ./occam-sdk</span></pre>
+  <pre class="cmd"><button class="copy" type="button">copy</button><span id="cmd-rl-fetch">python -m pip install ovhcloud-occam</span></pre>
   <p><span class="en">Your releasers then accept a measurement only from a logged statement at least 7 days old (<code>--min-statement-age</code>, state in <code>--release-log-state</code>):</span><span class="fr">Vos releasers n'acceptent alors une mesure que d'une déclaration journalisée âgée d'au moins 7 jours (<code>--min-statement-age</code>, état dans <code>--release-log-state</code>) :</span></p>
   <pre class="cmd"><button class="copy" type="button">copy</button><span id="cmd-rl-releaser">occam-share-releaser ... --release-key release-key.pub.pem --release-log &lt;release_log&gt; \
     --min-statement-age 7 --release-log-state /var/lib/occam/release-log-state.json
@@ -1193,12 +1189,10 @@ result = verify(token, jwks, VerifyOptions(issuer=ISSUER, audience=AUDIENCE, exp
   }
   // The commands of section 5, for this origin and the measurement the visitor holds (or the one in
   // service, or a placeholder), the issuer the discovery document names.
-  // occam-sdk is on no public package index (a name on PyPI resolves to nobody's package, or to a
-  // squatter's): the install line takes its public repository, github.com/ovh/occam-sdk, never the index.
-  var SDK_INSTALL = "# occam-sdk is not on PyPI yet: install it from its public repository, github.com/ovh/occam-sdk\n"
-    + "git clone --branch occam-sdk-v1.1.0 https://github.com/ovh/occam-sdk\npython -m pip install ./occam-sdk";
-  var SDK_INSTALL_IMAGE = "# occam-sdk is not on PyPI yet: install it from its public repository, github.com/ovh/occam-sdk\n"
-    + "git clone --branch occam-sdk-v1.1.0 https://github.com/ovh/occam-sdk\npython -m pip install './occam-sdk[image]'";
+  // The SDK is on PyPI as ovhcloud-occam; the old name occam-sdk is nobody's package there, so no
+  // install line names it.
+  var SDK_INSTALL = "python -m pip install ovhcloud-occam";
+  var SDK_INSTALL_IMAGE = "python -m pip install 'ovhcloud-occam[image]'";
   // The sources of each deployed decision plane: github.com/ovh/occam-transparency, one tag per
   // deployed version, dp- and the measurement's first 12 hex (tools/export-transparency.py).
   var TRANSPARENCY_REPO = "https://github.com/ovh/occam-transparency";

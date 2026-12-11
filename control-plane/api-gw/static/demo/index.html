@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-q7A1KlPatffHObRGZaLSbgCY1B3PaKHeZJJy9uGBcHk=' 'sha256-aw3unqSyczmuP3bUjFoeb12p1uVMTJ8wp1i0FnZIDMc='; style-src 'sha256-6ka2Kg2x6ztT/cFi9LeKsw4ZM4ZcXEdanGD2a5dXuAo=' 'sha256-F4N+0fD8AXO5fJF5ZDkQLBJC7ooiFrZP8unKnZyfQzk='; img-src data:; font-src data:; connect-src 'self' https://occam-eu-west-gra.occam-lab.ovh; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-q7A1KlPatffHObRGZaLSbgCY1B3PaKHeZJJy9uGBcHk=' 'sha256-JFcGs0gVLwpFGPdzf2cblJZ4GH9g93UXYMaV7Fm7XKs='; style-src 'sha256-6ka2Kg2x6ztT/cFi9LeKsw4ZM4ZcXEdanGD2a5dXuAo=' 'sha256-F4N+0fD8AXO5fJF5ZDkQLBJC7ooiFrZP8unKnZyfQzk='; img-src data:; font-src data:; connect-src 'self' https://occam-eu-west-gra.occam-lab.ovh; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <title>oCCAM · démo publique · public demo</title>
 <style>
@@ -1881,9 +1881,7 @@ button.primary:hover:not(:disabled)::after { transform: translateX(3px); }
   <pre class="cmd"><button class="copy" type="button">copy</button>curl -s <span class="dom">https://&lt;domain&gt;</span>/.well-known/signer-evidence | jq .
 curl -s <span class="dom">https://&lt;domain&gt;</span>/.well-known/jwks.json | jq .
 curl -s <span class="dom">https://&lt;domain&gt;</span>/demo | sha256sum</pre>
-  <pre class="cmd"><button class="copy" type="button">copy</button># occam-sdk is not on PyPI yet: install it from its public repository, github.com/ovh/occam-sdk
-git clone --branch occam-sdk-v1.1.0 https://github.com/ovh/occam-sdk
-python -m pip install ./occam-sdk
+  <pre class="cmd"><button class="copy" type="button">copy</button>python -m pip install ovhcloud-occam
 python - &lt;&lt;'EOF'
 from occam.signer_evidence import fetch_signer_evidence, verify_signer_evidence
 ev = fetch_signer_evidence("<span class="dom">https://&lt;domain&gt;</span>/api")
@@ -1900,9 +1898,7 @@ EOF</pre>
   <p class="dpb-note"><b><span class="fr">Vert :</span><span class="en">Green:</span></b> <span class="fr">la mesure du lot est égale à la valeur de référence que vous tenez (le lien <code>#measurement=</code> ou une valeur saisie). Sans référence, ambre ; différente, rouge.</span><span class="en">the bundle's measurement equals the reference value you hold (the <code>#measurement=</code> link or a value you typed). Without a reference, amber; different, red.</span></p>
   <p class="dpb-note"><b><span class="fr">Ce que cela prouve :</span><span class="en">What this proves:</span></b> <span class="fr">quels octets ont été mesurés. Chacun peut télécharger ces trois fichiers et recalculer la mesure SEV-SNP avec la commande ci-dessous, hors de cette page : si elle est égale à votre valeur de référence, ce sont ces octets qui tournent dans les invités du vérificateur oCCAM. Votre navigateur ne recalcule pas la mesure : il lit l'enregistrement, qui n'est pas signé, et compare.</span><span class="en">which bytes were measured. Anyone can download these three files and recompute the SEV-SNP measurement with the command below, outside this page: if it equals your reference value, these are the bytes running in the oCCAM verifier's guests. Your browser does not recompute the measurement: it reads the record, which is not signed, and compares.</span></p>
   <p class="dpb-note"><b><span class="fr">Ce que cela ne prouve pas :</span><span class="en">What this does not prove:</span></b> <span class="fr">d'où viennent ces octets. Qu'ils soient construits à partir des sources du commit nommé relève de la reproductibilité de l'archive, une vérification à part : les sources de chaque version déployée sont publiques dans <code>github.com/ovh/occam-transparency</code>, étiquetées <code>dp-</code> et les 12 premiers caractères hexadécimaux de la mesure, avec la procédure qui reconstruit ses binaires.</span><span class="en">where these bytes come from. That they are built from the sources of the commit named is the archive's reproducibility, a separate check: the sources of each deployed version are public in <code>github.com/ovh/occam-transparency</code>, tagged <code>dp-</code> and the measurement's first 12 hex characters, with the procedure that rebuilds its binaries.</span></p>
-  <pre class="cmd"><button class="copy" type="button">copy</button><span id="dpb-cmd"># occam-sdk is not on PyPI yet: install it from its public repository, github.com/ovh/occam-sdk
-git clone --branch occam-sdk-v1.1.0 https://github.com/ovh/occam-sdk
-python -m pip install './occam-sdk[image]'
+  <pre class="cmd"><button class="copy" type="button">copy</button><span id="dpb-cmd">python -m pip install 'ovhcloud-occam[image]'
 occam-dp-bundle fetch --cp https://&lt;domain&gt; --measurement &lt;measurement&gt; --out dp-bundle</span></pre>
   <p class="dpb-note"><span class="fr">Tout ce que le service publie pour que l'on vérifie le vérificateur oCCAM sans faire confiance à l'opérateur, avec les commandes : </span><span class="en">Everything the service publishes so that the oCCAM verifier can be checked without trusting the operator, with the commands: </span><a href="/transparency">/transparency</a></p>
   </section>
@@ -1910,12 +1906,10 @@ occam-dp-bundle fetch --cp https://&lt;domain&gt; --measurement &lt;measurement&
   <div class="m-detail" id="sdk">
   <h2><span class="fr">Vérifier vous-même : le SDK Python</span><span class="en">Check it yourself: the Python SDK</span></h2>
   <div class="pieces mt12">
-    <div class="piece"><small>SDK</small><b>occam-sdk</b><span><span class="fr">la même vérification en Python</span><span class="en">the same check in Python</span></span></div>
+    <div class="piece"><small>SDK</small><b>ovhcloud-occam</b><span><span class="fr">la même vérification en Python</span><span class="en">the same check in Python</span></span></div>
   </div>
   <!--k8s--><p class="sdk-why"><span class="fr">Le SDK Python oCCAM fait dans votre code ce que cette page fait dans votre navigateur : vérifier une preuve d'attestation avant de faire confiance à une machine ou à un pod. Il sert aussi à préparer vos charges confidentielles : construire et enregistrer une image, signer vos règles, libérer vos secrets et gérer un cluster cK8S.</span><span class="en">The oCCAM Python SDK does in your code what this page does in your browser: verify an attestation proof before trusting a machine or a pod. It also prepares your confidential workloads: build and register an image, sign your rules, release your secrets and run a cK8S cluster.</span></p><!--/k8s-->
-  <pre class="cmd sdk-code"><button class="copy" type="button">copy</button># occam-sdk is not on PyPI yet: install it from its public repository, github.com/ovh/occam-sdk
-git clone --branch occam-sdk-v1.1.0 https://github.com/ovh/occam-sdk
-python -m pip install ./occam-sdk
+  <pre class="cmd sdk-code"><button class="copy" type="button">copy</button>python -m pip install ovhcloud-occam
 python - &lt;&lt;'EOF'
 import base64, json
 from occam.signer_evidence import fetch_signer_evidence, verify_signer_evidence
@@ -5570,11 +5564,11 @@ EOF</pre>
   function dpbSize(n) { return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, " "); }
   function renderBundle() {
     var ref = referenceOf(), m = ref && ref.value ? ref.value : "<measurement>";
-    if (!dpbAnswer) { $("dpb-cmd").textContent = "# occam-sdk is not on PyPI yet: install it from its public repository, github.com/ovh/occam-sdk\ngit clone --branch occam-sdk-v1.1.0 https://github.com/ovh/occam-sdk\npython -m pip install './occam-sdk[image]'\n" + OccamVerify.bundleCommand(base, m); return; }
+    if (!dpbAnswer) { $("dpb-cmd").textContent = "python -m pip install 'ovhcloud-occam[image]'\n" + OccamVerify.bundleCommand(base, m); return; }
     var v = OccamVerify.judgeBundle(dpbAnswer.status, dpbAnswer.json, ref), b = v.bundle;
     $("dpb").setAttribute("data-state", v.state === "ok" ? "ok" : v.state === "bad" ? "bad" : v.state === "await" ? "await" : "amber");
     $("dpb-st").innerHTML = bi(esc(v.fr), esc(v.en));
-    $("dpb-cmd").textContent = "# occam-sdk is not on PyPI yet: install it from its public repository, github.com/ovh/occam-sdk\ngit clone --branch occam-sdk-v1.1.0 https://github.com/ovh/occam-sdk\npython -m pip install './occam-sdk[image]'\n" + OccamVerify.bundleCommand(base, ref && ref.value ? ref.value : b ? b.measurement : m);
+    $("dpb-cmd").textContent = "python -m pip install 'ovhcloud-occam[image]'\n" + OccamVerify.bundleCommand(base, ref && ref.value ? ref.value : b ? b.measurement : m);
     if (!b) { $("dpb-body").innerHTML = ""; return; }
     var rows = [
       [bi("mesure du lot", "the bundle's measurement"), esc(b.measurement)],

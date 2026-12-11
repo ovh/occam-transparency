@@ -2861,7 +2861,6 @@ mod audit_purge_role_pg {
         let base = url.rsplit_once('/').map_or(url.as_str(), |(b, _)| b).to_owned();
         let db_url = format!("{base}/{name}");
         let pool = PgPoolOptions::new().max_connections(1).connect(&db_url).await.expect("connects");
-        occam_shared::schema_fixture::ensure_uuid_ossp(&pool).await;
         for stmt in occam_shared::schema_fixture::ddl(SCHEMA) {
             sqlx::query(sqlx::AssertSqlSafe(&*stmt)).execute(&pool).await.unwrap_or_else(|e| panic!("{e}: {stmt}"));
         }

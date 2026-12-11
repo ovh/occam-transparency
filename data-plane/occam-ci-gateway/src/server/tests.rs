@@ -28,6 +28,17 @@ async fn post_attestation(gw: &TestGateway, ct: &str, body: &str) -> (u16, serde
     (status, v, headers)
 }
 
+/// A port that refuses every connection, reserved while the socket lives: a
+/// socket bound and never listening. A listener bound then dropped freed its
+/// port, which a test running beside this one could take and answer on (met
+/// on the server on 2026-12-09: one failure in a run of the workspace).
+fn refusing_port() -> (tokio::net::TcpSocket, std::net::SocketAddr) {
+    let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+    socket.bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0))).expect("bind");
+    let addr = socket.local_addr().expect("addr");
+    (socket, addr)
+}
+
 fn nonce_body(nonce: &str) -> String {
     serde_json::json!({ "nonce": nonce }).to_string()
 }
@@ -230,10 +241,7 @@ async fn the_inner_refusals_are_sealed_with_their_codes() {
 #[tokio::test]
 async fn an_unreachable_server_is_sealed_upstream_unavailable() {
     let agent = FakeAgent::start(AgentMode::Pass);
-    let closed = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        l.local_addr().expect("addr")
-    };
+    let (_reserved, closed) = refusing_port();
     let gw = TestGateway::start(Options::new(&agent.path, closed)).await;
     let (status, _, body) = round_trip(&gw, &bhttp_request("GET", "/v1/models", &[], b"")).await;
     assert_eq!((status, code_of(&body).as_str()), (502, "upstream_unavailable"));
@@ -747,10 +755,7 @@ async fn a_stream_refused_before_its_first_chunk_is_answered_whole() {
 #[tokio::test]
 async fn a_stream_to_an_unreachable_server_is_sealed_whole() {
     let agent = FakeAgent::start(AgentMode::Pass);
-    let closed = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        l.local_addr().expect("addr")
-    };
+    let (_reserved, closed) = refusing_port();
     let gw = TestGateway::start(Options::new(&agent.path, closed)).await;
     let (status, _, body) = round_trip(&gw, &stream_request(br#"{"stream":true}"#)).await;
     assert_eq!((status, code_of(&body).as_str()), (502, "upstream_unavailable"));

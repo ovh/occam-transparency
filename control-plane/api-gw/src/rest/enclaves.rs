@@ -86,6 +86,35 @@ const fn default_limit() -> i64 {
     50
 }
 
+/// What `GET /enclaves/{id}/history` reads from its query string: the page
+/// and the period, and none of the enclave listing's filters.
+#[derive(Debug, Deserialize)]
+pub struct HistoryParams {
+    #[serde(default)]
+    pub offset: i64,
+    #[serde(default = "default_limit")]
+    pub limit: i64,
+    /// Only the records attested at or after this instant (RFC 3339,
+    /// inclusive): `attestations::period` reads it, as the listing's.
+    pub from: Option<String>,
+    /// Only the records attested before this instant (RFC 3339, exclusive).
+    pub to: Option<String>,
+}
+
+/// An enclave's history: `$1` the enclave, `$2` rows from row `$3`, `$4` the
+/// tenant scope (NULL: every tenant), `$5` and `$6` the period, `attested_at`
+/// from `$5` and before `$6`, compared to the bare column so that
+/// `(enclave_id, attested_at DESC)` serves the bounds and the order.
+const HISTORY_SQL: &str = "SELECT id, enclave_id, \
+     (result = 'pass') AS passed, \
+     tcb_status, attested_at AS created_at, latency_ms, fail_reason, tcb_posture, posture_compliance \
+     FROM attestation_records \
+     WHERE enclave_id = $1 AND ($4::uuid IS NULL OR tenant_id = $4) \
+       AND ($5::timestamptz IS NULL OR attested_at >= $5) \
+       AND ($6::timestamptz IS NULL OR attested_at < $6) \
+     ORDER BY attested_at DESC \
+     LIMIT $2 OFFSET $3";
+
 /// Paginated response envelope expected by the dashboard frontend.
 #[derive(Debug, Serialize)]
 pub struct PaginatedResponse<T> {
@@ -1321,7 +1350,7 @@ async fn enclave_history(
     tenant_ctx: axum::Extension<TenantCtx>,
     identity: Option<axum::Extension<AuthIdentity>>,
     Path(id): Path<Uuid>,
-    Query(params): Query<ListParams>,
+    Query(params): Query<HistoryParams>,
 ) -> impl IntoResponse {
     let scope = crate::rest::scope::listing_scope(
         identity.as_ref().map(|e| &e.0),
@@ -1330,22 +1359,24 @@ async fn enclave_history(
     );
     let limit = params.limit.clamp(1, 100);
     let offset = params.offset.max(0);
+    // A bound that is no instant is refused, never ignored: an ignored one
+    // would answer the newest records under a period that names others.
+    let period = match super::attestations::period(params.from.as_deref(), params.to.as_deref()) {
+        Ok(period) => period,
+        Err(why) => {
+            return error_response(StatusCode::BAD_REQUEST, OccamErrorCode::ValidationFailed, &why);
+        }
+    };
 
-    let result: Result<Vec<HistoryRow>, _> = sqlx::query_as(
-        "SELECT id, enclave_id, \
-         (result = 'pass') AS passed, \
-         tcb_status, attested_at AS created_at, latency_ms, fail_reason, tcb_posture, posture_compliance \
-         FROM attestation_records \
-         WHERE enclave_id = $1 AND ($4::uuid IS NULL OR tenant_id = $4) \
-         ORDER BY attested_at DESC \
-         LIMIT $2 OFFSET $3",
-    )
-    .bind(id)
-    .bind(limit)
-    .bind(offset)
-    .bind(scope)
-    .fetch_all(&state.db)
-    .await;
+    let result: Result<Vec<HistoryRow>, _> = sqlx::query_as(HISTORY_SQL)
+        .bind(id)
+        .bind(limit)
+        .bind(offset)
+        .bind(scope)
+        .bind(period.from)
+        .bind(period.to)
+        .fetch_all(&state.db)
+        .await;
 
     match result {
         Ok(rows) => {
@@ -2181,7 +2212,6 @@ mod polleak_tests {
             .connect(&format!("{base}/{name}"))
             .await
             .expect("connects to the new database");
-        occam_shared::schema_fixture::ensure_uuid_ossp(&pool).await;
         for stmt in occam_shared::schema_fixture::ddl(SCHEMA) {
             sqlx::query(sqlx::AssertSqlSafe(&*stmt)).execute(&pool).await.unwrap_or_else(|e| panic!("{e}: {stmt}"));
         }
@@ -2317,6 +2347,45 @@ mod posture_tests {
         let junk = row(Some(serde_json::json!({"verdict": "vulnerable"})))
             .into_response(&K8sJoins::default(), &KeyCustodies::default());
         assert!(junk.tcb_posture.is_none());
+    }
+
+    /// The history takes `?from=` and `?to=` and reads them with the
+    /// listing's one function, refusing a bad one before the query; its
+    /// statement bounds `attested_at` itself, `from` inclusive and `to`
+    /// exclusive, and binds both. Read in the handler's source, since the
+    /// handler runs only against a database.
+    ///
+    /// To watch it fail: drop `.bind(period.to)` from the handler.
+    #[test]
+    fn the_history_is_bounded_by_the_period_asked() {
+        let params: super::HistoryParams = serde_json::from_value(serde_json::json!({
+            "from": "2026-03-01T10:00:00Z", "to": "2026-03-01T12:00:00Z"
+        }))
+        .expect("the history's parameters");
+        assert_eq!((params.offset, params.limit), (0, 50));
+        assert_eq!(params.from.as_deref(), Some("2026-03-01T10:00:00Z"));
+        assert_eq!(params.to.as_deref(), Some("2026-03-01T12:00:00Z"));
+        for needed in [
+            "AND ($5::timestamptz IS NULL OR attested_at >= $5)",
+            "AND ($6::timestamptz IS NULL OR attested_at < $6)",
+            "ORDER BY attested_at DESC LIMIT $2 OFFSET $3",
+        ] {
+            let sql = super::HISTORY_SQL.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(sql.contains(needed), "{needed:?} is not in {sql}");
+        }
+        let src = include_str!("enclaves.rs");
+        let start = src.find("async fn enclave_history(").expect("the handler");
+        let body = &src[start..];
+        let body = &body[..body.find("\n}").expect("the handler's end")];
+        let compact: String = body.split_whitespace().collect();
+        for needed in [
+            "Query(params):Query<HistoryParams>",
+            "super::attestations::period(params.from.as_deref(),params.to.as_deref())",
+            "StatusCode::BAD_REQUEST,OccamErrorCode::ValidationFailed,&why",
+            "sqlx::query_as(HISTORY_SQL).bind(id).bind(limit).bind(offset).bind(scope).bind(period.from).bind(period.to).fetch_all(",
+        ] {
+            assert!(compact.contains(needed), "the history's handler lacks {needed}");
+        }
     }
 
     /// A history entry carries its record's posture, present and null on a

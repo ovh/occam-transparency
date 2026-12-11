@@ -2298,9 +2298,6 @@ mod pg_integration {
             .execute(&admin)
             .await
             .expect("creating a schema");
-        // uuid_generate_v4() comes from uuid-ossp, which the deployment
-        // installs into public; keeping public on the path resolves it.
-        occam_shared::schema_fixture::ensure_uuid_ossp(&admin).await;
         admin.close().await;
 
         let on_connect = schema.clone();

@@ -1657,7 +1657,6 @@ mod insert_refusal_tests {
         let schema = format!("occam_tenant_insert_it_{}", Uuid::new_v4().simple());
         let admin = PgPoolOptions::new().max_connections(1).connect(&url).await.expect("connects");
         sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}"))).execute(&admin).await.expect("a schema");
-        occam_shared::schema_fixture::ensure_uuid_ossp(&admin).await;
         admin.close().await;
         let pool = PgPoolOptions::new()
             .max_connections(2)

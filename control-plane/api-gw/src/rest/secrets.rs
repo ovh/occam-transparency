@@ -217,12 +217,38 @@ pub struct SecretSummary {
     pub is_share: bool,
 }
 
-/// Response of `GET /api/v1/secrets`.
+/// Response of `GET /api/v1/secrets`: one page, in the shape of every paged
+/// list of this API.
 #[derive(Debug, Serialize)]
 pub struct SecretList {
-    /// The tenant's secrets, by name.
+    /// This page of the secrets, by tenant then name.
     pub data: Vec<SecretSummary>,
+    /// Every secret the listing covers, whatever the page.
+    pub total: i64,
+    /// Rows skipped before this page.
+    pub offset: i64,
+    /// Rows this page was held to.
+    pub limit: i64,
 }
+
+/// Rows a page of `GET /secrets` returns when the caller names no `limit`:
+/// its maximum, since the listing answered every row until it paged, so a
+/// caller reading one answer loses as little as a page allows.
+pub const SECRET_LIST_LIMIT: i64 = 500;
+
+/// The most rows one page of `GET /secrets` returns, whatever `limit` asks.
+pub const SECRET_LIST_MAX: i64 = 500;
+
+/// How many secrets the listing covers.
+const SECRET_COUNT: &str = "SELECT count(*) FROM released_secrets WHERE ($1::uuid IS NULL OR tenant_id = $1)";
+
+/// One page of the listing. `(tenant_id, name)` is unique in the table
+/// (`released_secrets_unique_per_tenant`), so the order is total and a page
+/// never repeats or skips a row that was there throughout the read.
+/// `ciphertext` is deliberately not selected.
+const SECRET_PAGE: &str = "SELECT tenant_id, name, policy_id, created_at, updated_at, require_gpu_evidence, \
+     is_share FROM released_secrets WHERE ($1::uuid IS NULL OR tenant_id = $1) \
+     ORDER BY tenant_id, name LIMIT $2 OFFSET $3";
 
 /// Row behind `SecretSummary`. `ciphertext` is deliberately not selected.
 #[derive(sqlx::FromRow)]
@@ -370,11 +396,17 @@ pub struct ReleaseResponse {
 /// no way to see one - a page whose only honest state was "you tell me the
 /// name". Storing is idempotent (`ON CONFLICT DO UPDATE`), so without a list
 /// there was also no way to tell creating from silently overwriting.
+///
+/// One page: `limit` rows ([`SECRET_LIST_LIMIT`] when absent, at most
+/// [`SECRET_LIST_MAX`]) after `offset`, with `total`, as the certificates,
+/// the revocations and the enrolment credentials page (`scope::PageFilter`).
+/// It answered every row in one body until then, up to a tenant's ceiling of
+/// 10 000 and every tenant's for an administrator.
 async fn list_secrets(
     State(state): State<AppState>,
     tenant_ctx: axum::Extension<TenantCtx>,
     identity: axum::Extension<AuthIdentity>,
-    Query(params): Query<crate::rest::scope::TenantFilter>,
+    Query(params): Query<crate::rest::scope::PageFilter>,
 ) -> impl IntoResponse {
     // `None` means every tenant. Only names and the linked policy are
     // returned here - never a value - so widening this to the fleet
@@ -382,17 +414,14 @@ async fn list_secrets(
     let scope =
         crate::rest::scope::listing_scope(Some(&identity), tenant_ctx.tenant_id, params.tenant_id);
 
-    let result: Result<Vec<SecretRow>, _> = sqlx::query_as(
-        "SELECT tenant_id, name, policy_id, created_at, updated_at, require_gpu_evidence, \
-         is_share FROM released_secrets WHERE ($1::uuid IS NULL OR tenant_id = $1) \
-         ORDER BY tenant_id, name",
-    )
-    .bind(scope)
-    .fetch_all(&state.db)
-    .await;
+    let (limit, offset) = params.bounds(SECRET_LIST_LIMIT, SECRET_LIST_MAX);
 
-    match result {
-        Ok(rows) => {
+    let total: Result<i64, sqlx::Error> = sqlx::query_scalar(SECRET_COUNT).bind(scope).fetch_one(&state.db).await;
+    let page: Result<Vec<SecretRow>, sqlx::Error> =
+        sqlx::query_as(SECRET_PAGE).bind(scope).bind(limit).bind(offset).fetch_all(&state.db).await;
+
+    match page.and_then(|rows| total.map(|total| (rows, total))) {
+        Ok((rows, total)) => {
             let data: Vec<SecretSummary> = rows
                 .into_iter()
                 .map(|r| SecretSummary {
@@ -405,7 +434,7 @@ async fn list_secrets(
                     is_share: r.is_share,
                 })
                 .collect();
-            (StatusCode::OK, Json(SecretList { data })).into_response()
+            (StatusCode::OK, Json(SecretList { data, total, offset, limit })).into_response()
         }
         // A read that fails is a 503, never an empty list (F-EMPTYLIST);
         // this listing answered 500 until 2026-10-30.
@@ -2639,7 +2668,8 @@ mod frozen_audit_details_tests {
 mod gpu_requirement_tests {
     use super::{
         gpu_evidence_refusal, gpu_requirement_on_store, release_audit_details, release_audit_details_gpu,
-        release_gpu_count, stored_audit_details, stored_audit_details_gpu, GpuRequirementLowered, SecretSummary, STORE_SECRET_SQL,
+        release_gpu_count, stored_audit_details, stored_audit_details_gpu, GpuRequirementLowered, SecretSummary, SECRET_PAGE,
+        STORE_SECRET_SQL,
     };
     use occam_shared::types::{AttestationClaims, TeeType};
     use uuid::Uuid;
@@ -2923,7 +2953,8 @@ mod gpu_requirement_tests {
     fn the_listing_reads_whether_it_is_a_share() {
         let source = include_str!("secrets.rs").replace("\r\n", "\n");
         let list = body_of(&source, "async fn list_secrets(");
-        assert!(list.contains("is_share FROM released_secrets"), "the SELECT reads is_share");
+        assert!(SECRET_PAGE.contains("is_share FROM released_secrets"), "the SELECT reads is_share");
+        assert!(list.contains("query_as(SECRET_PAGE)"), "the listing reads that SELECT");
         assert!(list.contains("is_share: r.is_share,"), "the summary carries the row's");
     }
 }
@@ -3270,7 +3301,6 @@ mod pg_integration {
         let scratch = format!("occam_release_it_{}", Uuid::new_v4().simple());
         let bootstrap = PgPoolOptions::new().max_connections(1).connect(&url).await.expect("connects");
         run(&bootstrap, &format!("CREATE SCHEMA {scratch}")).await;
-        occam_shared::schema_fixture::ensure_uuid_ossp(&bootstrap).await;
         bootstrap.close().await;
 
         let admin = pool_in(&url, &scratch, None).await;
@@ -3376,7 +3406,6 @@ mod pg_integration {
         let scratch = format!("occam_keys_it_{}", Uuid::new_v4().simple());
         let bootstrap = PgPoolOptions::new().max_connections(1).connect(&url).await.expect("connects");
         run(&bootstrap, &format!("CREATE SCHEMA {scratch}")).await;
-        occam_shared::schema_fixture::ensure_uuid_ossp(&bootstrap).await;
         bootstrap.close().await;
 
         let admin = pool_in(&url, &scratch, None).await;
@@ -3482,7 +3511,6 @@ mod pg_integration {
         let scratch = format!("occam_receipt_it_{}", Uuid::new_v4().simple());
         let bootstrap = PgPoolOptions::new().max_connections(1).connect(&url).await.expect("connects");
         run(&bootstrap, &format!("CREATE SCHEMA {scratch}")).await;
-        occam_shared::schema_fixture::ensure_uuid_ossp(&bootstrap).await;
         bootstrap.close().await;
 
         let admin = pool_in(&url, &scratch, None).await;
@@ -3843,10 +3871,41 @@ mod listing_tests {
             State(with_audit(AuditClient::accept_all())),
             axum::Extension(TenantCtx { tenant_id: uuid::Uuid::from_u128(1) }),
             axum::Extension(identity),
-            Query(crate::rest::scope::TenantFilter { tenant_id: None }),
+            Query(crate::rest::scope::PageFilter { tenant_id: None, limit: None, offset: 0 }),
         )
         .await
         .into_response();
         assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// The listing answers one page in the shape of every paged list:
+    /// `data`, `total`, `offset`, `limit`, and nothing else.
+    #[test]
+    fn a_page_of_secrets_says_its_total_offset_and_limit() {
+        let page = SecretList { data: Vec::new(), total: 1203, offset: 500, limit: 500 };
+        assert_eq!(
+            serde_json::to_string(&page).expect("serialises"),
+            r#"{"data":[],"total":1203,"offset":500,"limit":500}"#
+        );
+    }
+
+    /// One page, held to the shared bounds, in an order that is total: the
+    /// table's unique `(tenant_id, name)`. To watch it fail: drop `OFFSET $3`
+    /// or order by `name` alone.
+    #[test]
+    fn the_secret_listing_reads_one_page_in_a_stable_order() {
+        assert!(SECRET_PAGE.ends_with("ORDER BY tenant_id, name LIMIT $2 OFFSET $3"), "{SECRET_PAGE}");
+        assert!(!SECRET_PAGE.contains("ciphertext"), "the listing never selects the ciphertext");
+        let source = include_str!("secrets.rs").replace("\r\n", "\n");
+        let start = source.find("async fn list_secrets(").expect("the handler");
+        let body = &source[start..start + source[start..].find("\n}\n").expect("its end")];
+        assert!(body.contains("Query(params): Query<crate::rest::scope::PageFilter>"), "the shared page filter");
+        assert!(body.contains("params.bounds(SECRET_LIST_LIMIT, SECRET_LIST_MAX)"), "the shared bounds");
+        assert!(body.contains("query_as(SECRET_PAGE).bind(scope).bind(limit).bind(offset)"), "bound in order");
+        assert!(body.contains("query_scalar(SECRET_COUNT).bind(scope)"), "the total under the same scope");
+        assert!(body.contains("crate::rest::read_unavailable(\"secrets\", &e)"), "a failed read is a 503");
+        let predicate = "WHERE ($1::uuid IS NULL OR tenant_id = $1)";
+        assert!(SECRET_COUNT.ends_with(predicate), "{SECRET_COUNT}");
+        assert!(SECRET_PAGE.contains(&format!("{predicate} ORDER BY")), "the count and the page share one predicate");
     }
 }

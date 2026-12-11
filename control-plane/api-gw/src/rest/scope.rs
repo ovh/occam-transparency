@@ -56,7 +56,8 @@ pub struct TenantFilter {
 /// number of rows (API-4, review of 2026-12-05): the certificates, the
 /// durable revocations and the enrolment credentials. Until then each was a
 /// fixed window onto its newest rows (100, 100, 500), with no way to reach
-/// an older one and nothing saying the list was cut.
+/// an older one and nothing saying the list was cut. The stored secrets page
+/// through it too: that listing answered every row in one body.
 #[derive(Debug, Deserialize)]
 pub struct PageFilter {
     /// Narrow an admin's fleet-wide listing to one tenant.

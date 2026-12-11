@@ -439,7 +439,6 @@ mod pg_integration {
         let scratch = format!("occam_wrap_it_{}", Uuid::new_v4().simple());
         let bootstrap = PgPoolOptions::new().max_connections(1).connect(&url).await.expect("connects");
         run(&bootstrap, &format!("CREATE SCHEMA {scratch}")).await;
-        occam_shared::schema_fixture::ensure_uuid_ossp(&bootstrap).await;
         bootstrap.close().await;
         let admin = pool_in(&url, &scratch, None).await;
         for statement in occam_shared::schema_fixture::ddl(SCHEMA_SQL) {

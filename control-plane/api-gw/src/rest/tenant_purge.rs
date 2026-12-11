@@ -1949,7 +1949,6 @@ mod pg_integration {
             .connect(&format!("{base}/{name}"))
             .await
             .expect("connects to the new database");
-        occam_shared::schema_fixture::ensure_uuid_ossp(&pool).await;
         for stmt in occam_shared::schema_fixture::ddl(SCHEMA) {
             sqlx::query(sqlx::AssertSqlSafe(&*stmt))
                 .execute(&pool)
@@ -2049,17 +2048,17 @@ mod pg_integration {
     async fn seed_proofs(pool: &sqlx::PgPool, tenant: Uuid) {
         for sql in [
             "INSERT INTO revocation_list (enclave_id, tenant_id, reason, revoked_by, region) \
-             VALUES (uuid_generate_v4(), $1, 'admin_revoked', 'op', 'eu-west-gra')",
-            "INSERT INTO node_revocations (enclave_id, tenant_id, node_id) VALUES (uuid_generate_v4(), $1, 'N_x_0')",
+             VALUES (gen_random_uuid(), $1, 'admin_revoked', 'op', 'eu-west-gra')",
+            "INSERT INTO node_revocations (enclave_id, tenant_id, node_id) VALUES (gen_random_uuid(), $1, 'N_x_0')",
             "INSERT INTO release_receipts (id, tenant_id, enclave_id, result_jti, kid, issued_at, receipt) \
-             VALUES (uuid_generate_v4(), $1, uuid_generate_v4(), uuid_generate_v4(), 'k', NOW(), 'r')",
+             VALUES (gen_random_uuid(), $1, gen_random_uuid(), gen_random_uuid(), 'k', NOW(), 'r')",
             "INSERT INTO whitelist_epoch_floor (tenant_id, epoch) VALUES ($1, 3)",
             "INSERT INTO policy_set_epoch_floor (tenant_id, epoch) VALUES ($1, 4)",
             "INSERT INTO agent_certificates (serial, enclave_id, tenant_id, region, subject_dn, not_before, \
-             not_after, revoked_at, revoke_reason, revoked_by) VALUES (decode(md5(random()::text), 'hex'), uuid_generate_v4(), \
+             not_after, revoked_at, revoke_reason, revoked_by) VALUES (decode(md5(random()::text), 'hex'), gen_random_uuid(), \
              $1, 'eu-west-gra', 'CN=x', NOW(), NOW(), NOW(), 'admin_revoked', 'op')",
             "INSERT INTO agent_certificates (serial, enclave_id, tenant_id, region, subject_dn, not_before, \
-             not_after) VALUES (decode(md5(random()::text), 'hex'), uuid_generate_v4(), $1, 'eu-west-gra', 'CN=y', NOW(), NOW())",
+             not_after) VALUES (decode(md5(random()::text), 'hex'), gen_random_uuid(), $1, 'eu-west-gra', 'CN=y', NOW(), NOW())",
         ] {
             exec(pool, sql, tenant).await;
         }

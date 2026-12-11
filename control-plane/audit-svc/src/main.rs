@@ -1622,7 +1622,7 @@ mod db_role_tests {
         first.set_running(running.job_id).await.expect("running");
         sqlx::query(
             "INSERT INTO audit_export_jobs (job_id, tenant_id, status, destination, created_at, completed_at) \
-             SELECT uuid_generate_v4(), $1, 'completed', '{}'::jsonb, NOW() - (g * INTERVAL '1 second'), NOW() \
+             SELECT gen_random_uuid(), $1, 'completed', '{}'::jsonb, NOW() - (g * INTERVAL '1 second'), NOW() \
              FROM generate_series(1, $2) AS g",
         )
         .bind(tenant)

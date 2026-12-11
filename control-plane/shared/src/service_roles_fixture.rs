@@ -6,8 +6,8 @@
 //! run as the superuser cannot see a grant (CLAUDE.md, 2026-09-27).
 //!
 //! Test-only (`test-mocks`). Needs `OCCAM_TEST_DATABASE_URL` naming a
-//! superuser on a throwaway PostgreSQL (16, with `uuid-ossp` and
-//! `pgcrypto`); see CLAUDE.md, *The database round-trip tests*.
+//! superuser on a throwaway PostgreSQL (16; no extension since
+//! 2026-12-11); see CLAUDE.md, *The database round-trip tests*.
 //!
 //! The replay is the file as `deployment/control-plane/06-deploy.sh` sends it to `psql`, run as
 //! one simple-query batch (`sqlx::raw_sql`) on a database created for the

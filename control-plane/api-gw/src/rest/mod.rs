@@ -2471,7 +2471,8 @@ pub mod tests {
     }
 
     /// API-4 (review of 2026-12-05): the three listings that used to be a
-    /// fixed window page now, and the document states each one's default
+    /// fixed window page now, and so does the secrets' (which answered every
+    /// row in one body); the document states each one's default
     /// and maximum as the handler applies them. To watch it fail: change
     /// one constant, or one `page_params` call of `tools/gen-openapi.py`.
     #[test]
@@ -2486,6 +2487,7 @@ pub mod tests {
                 super::enrolment_credentials::CREDENTIAL_LIST_LIMIT,
                 super::enrolment_credentials::CREDENTIAL_LIST_MAX,
             ),
+            ("/api/v1/secrets", super::secrets::SECRET_LIST_LIMIT, super::secrets::SECRET_LIST_MAX),
         ] {
             let params = s["paths"][path]["get"]["parameters"].as_array().expect("query parameters");
             let limit = &params.iter().find(|p| p["name"] == "limit").unwrap_or_else(|| panic!("{path}: no limit"))["schema"];
@@ -2493,7 +2495,7 @@ pub mod tests {
             assert_eq!(limit["maximum"].as_i64(), Some(max), "{path}");
             assert!(params.iter().any(|p| p["name"] == "offset"), "{path}: no offset");
         }
-        for schema in ["RevocationList", "EnrolmentCredentialList"] {
+        for schema in ["RevocationList", "EnrolmentCredentialList", "SecretList"] {
             let required = &s["components"]["schemas"][schema]["required"];
             for key in ["data", "total", "offset", "limit"] {
                 assert!(required.as_array().expect("required").iter().any(|k| k == key), "{schema}: {key}");
@@ -2502,6 +2504,7 @@ pub mod tests {
         // The SDK pages with 100 rows: within every maximum.
         const { assert!(super::pki::CERT_LIST_MAX >= 100 && super::revocations::REVOCATION_LIST_MAX >= 100) };
         const { assert!(super::enrolment_credentials::CREDENTIAL_LIST_MAX >= 100) };
+        const { assert!(super::secrets::SECRET_LIST_MAX >= 100) };
     }
 
     #[test]

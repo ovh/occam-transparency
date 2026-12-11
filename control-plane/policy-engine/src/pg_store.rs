@@ -2344,7 +2344,6 @@ mod pg_integration {
             .execute(&admin)
             .await
             .expect("creating a schema");
-        occam_shared::schema_fixture::ensure_uuid_ossp(&admin).await;
         admin.close().await;
 
         let on_connect = schema.clone();

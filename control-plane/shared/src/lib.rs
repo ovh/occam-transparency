@@ -227,9 +227,9 @@ pub mod tls;
 pub mod tls_provider;
 pub mod types;
 pub mod x509;
-// The reference schema as the database tests apply it, and their
-// uuid-ossp (2026-10-07): test-only, one copy for the three crates whose
-// fixtures each split the schema their own way and broke the same way.
+// The reference schema as the database tests apply it (2026-10-07):
+// test-only, one copy for the three crates whose fixtures each split the
+// schema their own way and broke the same way.
 #[cfg(any(test, feature = "test-mocks"))]
 pub mod schema_fixture;
 // A scratch database with the reference schema replayed and a pool as one

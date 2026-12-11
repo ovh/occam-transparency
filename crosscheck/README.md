@@ -7,8 +7,8 @@ publish it, at a pinned version.
 
 | Measurement | Tool | Pin | Command |
 |---|---|---|---|
-| The decision plane (AMD SEV-SNP) | virtee's `sev-snp-measure` | the `occam-sdk[image]` extra | `occam-dp-bundle verify` |
-| An SEV-SNP image | virtee's `sev-snp-measure` | the `occam-sdk[image]` extra | `occam-image verify OUT --firmware --independent` |
+| The decision plane (AMD SEV-SNP) | virtee's `sev-snp-measure` | the `ovhcloud-occam[image]` extra | `occam-dp-bundle verify` |
+| An SEV-SNP image | virtee's `sev-snp-measure` | the `ovhcloud-occam[image]` extra | `occam-image verify OUT --firmware --independent` |
 | An Intel TDX image (MRTD, RTMR0 to RTMR2, the TD measurement) | virtee's `tdx-measure` | `49655cd3e8187338c74d53f389fa78875d540a60` | `occam-image verify OUT --firmware --independent` |
 
 `tdx-measure` is a Rust program, not part of the SDK:

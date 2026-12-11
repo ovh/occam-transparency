@@ -474,8 +474,6 @@ mod pg_integration {
     async fn fixture(url: &str, scratch: &str, tenant: Uuid) -> sqlx::PgPool {
         let bootstrap = PgPoolOptions::new().max_connections(1).connect(url).await.expect("connects");
         run(&bootstrap, &format!("CREATE SCHEMA {scratch}")).await;
-        // The suite's fixtures race on it: the shared helper takes the race.
-        occam_shared::schema_fixture::ensure_uuid_ossp(&bootstrap).await;
         bootstrap.close().await;
 
         let admin = pool_in(url, scratch, None).await;

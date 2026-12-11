@@ -80,6 +80,7 @@
 //! a real SMTP server.
 
 use std::fmt::Write as _;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration as StdDuration;
 
 use axum::body::Bytes;
@@ -111,6 +112,10 @@ pub const MAX_USER: usize = 256;
 pub const TLS_MODES: [&str; 2] = ["starttls", "implicit"];
 /// The kinds of a failed send.
 pub const ERROR_KINDS: [&str; 6] = ["connect", "tls", "auth", "send", "config", "kms"];
+/// The variable that admits an SMTP relay on an internal address: `yes`,
+/// and nothing else, set by the deployment (the chart's
+/// `controlPlane.apiGateway.smtpInternalRelay`), never by the API.
+pub const INTERNAL_RELAY_VAR: &str = "OCCAM_SMTP_INTERNAL_RELAY";
 /// One SMTP conversation at most this long.
 pub const SMTP_TIMEOUT_SECS: u64 = 20;
 /// The lateness check runs this often on every replica.
@@ -400,9 +405,10 @@ impl PasswordFate {
 /// any spelling (the last label of a DNS name starts with a letter, the last
 /// part of an address never does, decimal, octal or `0x`), a single-label
 /// name, `localhost` and the cluster's service names (`.svc`,
-/// `.cluster.local`) are refused. What this does not see: a name that
+/// `.cluster.local`) are refused. This reads the name only: a name that
 /// resolves to an internal address, and a `<service>.<namespace>` pair a
-/// pod's resolver completes from its search list.
+/// pod's resolver completes from its search list, are refused when the
+/// connection is made ([`relay_address`]), on the addresses themselves.
 #[must_use]
 pub fn smtp_host_problem(host: &str) -> Option<&'static str> {
     if !hostname_ok(host) {
@@ -947,6 +953,99 @@ pub async fn open_settings(state: &AppState, s: &StoredSettings) -> Result<MailC
     Ok(MailConfig { recipients: s.recipients.clone(), from, host, port, tls, login })
 }
 
+/// Whether a value of [`INTERNAL_RELAY_VAR`] admits a relay on an internal
+/// address: `yes` exactly. Unset, empty or anything else does not.
+#[must_use]
+pub fn internal_relay_from(value: Option<&str>) -> bool {
+    value == Some("yes")
+}
+
+/// Whether an IPv4 address is one a public SMTP server never has: this
+/// host, a private or shared network, the link, or a range no route leads
+/// to (unspecified, `0.0.0.0/8`, carrier-grade NAT `100.64.0.0/10`,
+/// `192.0.0.0/24`, documentation, multicast, `240.0.0.0/4`, broadcast).
+#[must_use]
+pub const fn internal_v4(a: Ipv4Addr) -> bool {
+    let o = a.octets();
+    a.is_loopback()
+        || a.is_private()
+        || a.is_link_local()
+        || a.is_unspecified()
+        || a.is_broadcast()
+        || a.is_documentation()
+        || a.is_multicast()
+        || o[0] == 0
+        || (o[0] == 100 && o[1] & 0xC0 == 64)
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+        || o[0] >= 240
+}
+
+/// The same for an IPv6 address: loopback, unspecified, multicast, unique
+/// local (`fc00::/7`), link-local (`fe80::/10`), the old site-local
+/// (`fec0::/10`), and an IPv4 address carried in one (mapped
+/// `::ffff:a.b.c.d`, compatible `::a.b.c.d`, NAT64 `64:ff9b::/96`) judged
+/// as that IPv4 address.
+#[must_use]
+pub const fn internal_v6(a: Ipv6Addr) -> bool {
+    let s = a.segments();
+    let o = a.octets();
+    if a.is_loopback() || a.is_unspecified() || a.is_multicast() {
+        return true;
+    }
+    if s[0] & 0xFE00 == 0xFC00 || s[0] & 0xFFC0 == 0xFE80 || s[0] & 0xFFC0 == 0xFEC0 {
+        return true;
+    }
+    let carried = Ipv4Addr::new(o[12], o[13], o[14], o[15]);
+    let low_only = s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0;
+    let mapped_or_compatible = low_only && (s[5] == 0xFFFF || s[5] == 0);
+    let nat64 = s[0] == 0x64 && s[1] == 0xFF9B && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0;
+    (mapped_or_compatible || nat64) && internal_v4(carried)
+}
+
+/// Whether an address is internal ([`internal_v4`], [`internal_v6`]).
+#[must_use]
+pub const fn internal_address(a: IpAddr) -> bool {
+    match a {
+        IpAddr::V4(v4) => internal_v4(v4),
+        IpAddr::V6(v6) => internal_v6(v6),
+    }
+}
+
+/// The address the mail's connection is made to, out of the addresses the
+/// SMTP server's name resolved to: refused when the name resolved to none,
+/// or when ANY of them is internal ([`internal_address`]) and the
+/// deployment did not admit an internal relay ([`INTERNAL_RELAY_VAR`]). One
+/// internal address among public ones is refused too: which one a
+/// connection takes is not the caller's choice. The first IPv4 address, else
+/// the first: the caller connects to that address and resolves nothing
+/// again, so the address checked is the address reached.
+///
+/// # Errors
+/// Why the name is refused, a sentence for the log.
+pub fn relay_address(resolved: &[IpAddr], internal_relay: bool) -> Result<IpAddr, String> {
+    if let Some(bad) = resolved.iter().find(|a| !internal_relay && internal_address(**a)) {
+        return Err(format!(
+            "the SMTP server's name resolves to an internal address ({bad}): refused ({INTERNAL_RELAY_VAR}=yes admits an internal relay)"
+        ));
+    }
+    resolved
+        .iter()
+        .find(|a| a.is_ipv4())
+        .or_else(|| resolved.first())
+        .copied()
+        .ok_or_else(|| "the SMTP server's name resolves to no address".to_owned())
+}
+
+/// The SMTP server's name resolved once and checked ([`relay_address`]).
+async fn resolved_relay(host: &str, port: u16, internal_relay: bool, timeout: StdDuration) -> Result<IpAddr, MailError> {
+    let resolved: Vec<IpAddr> = match tokio::time::timeout(timeout, tokio::net::lookup_host((host, port))).await {
+        Ok(Ok(found)) => found.map(|a| a.ip()).collect(),
+        Ok(Err(e)) => return Err(MailError::new("connect", format!("the SMTP server's name did not resolve: {e}"))),
+        Err(_) => return Err(MailError::new("connect", "the SMTP server's name did not resolve in time")),
+    };
+    relay_address(&resolved, internal_relay).map_err(|why| MailError::new("connect", why))
+}
+
 /// lettre's TLS parameters: the host's name verified against Mozilla's
 /// roots (webpki-roots, never the host's store; and `extra`, a test's own
 /// root), on the process's provider.
@@ -993,12 +1092,16 @@ fn kind_of(e: &lettre::transport::smtp::Error) -> &'static str {
 }
 
 /// One message, sent over STARTTLS (required) or implicit TLS, the
-/// server's certificate and name verified.
+/// server's certificate and name verified. The server's name is resolved
+/// once, here; a name with an internal address among its own is refused
+/// (`connect`) unless the deployment set [`INTERNAL_RELAY_VAR`], and the
+/// connection goes to the address checked ([`relay_address`]).
 ///
 /// # Errors
 /// [`MailError`], its kind one of [`ERROR_KINDS`].
 pub async fn send_mail(cfg: &MailConfig, hello: &str, subject: &str, body: String) -> Result<(), MailError> {
-    send_mail_with(cfg, hello, subject, body, &[], StdDuration::from_secs(SMTP_TIMEOUT_SECS)).await
+    let internal_relay = internal_relay_from(std::env::var(INTERNAL_RELAY_VAR).ok().as_deref());
+    send_mail_with(cfg, hello, subject, body, &[], StdDuration::from_secs(SMTP_TIMEOUT_SECS), internal_relay).await
 }
 
 async fn send_mail_with(
@@ -1008,6 +1111,7 @@ async fn send_mail_with(
     body: String,
     extra_roots: &[rustls::pki_types::CertificateDer<'static>],
     timeout: StdDuration,
+    internal_relay: bool,
 ) -> Result<(), MailError> {
     use lettre::message::header::ContentType;
     use lettre::message::Mailbox;
@@ -1030,9 +1134,13 @@ async fn send_mail_with(
         message = message.to(mailbox(to)?);
     }
     let message = message.body(body).map_err(|e| MailError::new("config", e))?;
+    // The TLS session verifies the NAME (`params`); the TCP connection goes
+    // to the one address resolved and checked here, so lettre resolves
+    // nothing and a second answer of the resolver cannot differ.
+    let address = resolved_relay(&cfg.host, cfg.port, internal_relay, timeout).await?;
     let params = tls_parameters(&cfg.host, extra_roots)?;
     let tls = if cfg.tls == "implicit" { Tls::Wrapper(params) } else { Tls::Required(params) };
-    let mut builder = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(cfg.host.clone())
+    let mut builder = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(address.to_string())
         .port(cfg.port)
         .tls(tls)
         .timeout(Some(timeout))
@@ -2034,7 +2142,7 @@ mod tests {
     async fn a_mail_goes_over_starttls_only_after_the_handshake() {
         let (root, server) = localhost_cert();
         let (port, task) = fake_smtp("starttls", server).await;
-        let out = send_mail_with(&config(port, "starttls"), "occam.example.com", "subject Q9c", "body\n".into(), &[root], StdDuration::from_secs(10)).await;
+        let out = send_mail_with(&config(port, "starttls"), "occam.example.com", "subject Q9c", "body\n".into(), &[root], StdDuration::from_secs(10), true).await;
         let seen = task.await.expect("the server");
         assert_eq!(out, Ok(()), "{seen:?}");
         let auth = auth_line(&seen).expect("a login");
@@ -2053,7 +2161,7 @@ mod tests {
     async fn a_mail_goes_over_implicit_tls() {
         let (root, server) = localhost_cert();
         let (port, task) = fake_smtp("implicit", server).await;
-        let out = send_mail_with(&config(port, "implicit"), "occam.example.com", "s", "b\n".into(), &[root], StdDuration::from_secs(10)).await;
+        let out = send_mail_with(&config(port, "implicit"), "occam.example.com", "s", "b\n".into(), &[root], StdDuration::from_secs(10), true).await;
         let seen = task.await.expect("the server");
         assert_eq!(out, Ok(()), "{seen:?}");
         assert!(seen.lines.iter().all(|l| l.starts_with("tls:")), "{seen:?}");
@@ -2065,11 +2173,85 @@ mod tests {
     async fn a_server_without_starttls_gets_no_login_and_no_message() {
         let (root, server) = localhost_cert();
         let (port, task) = fake_smtp("plain-only", server).await;
-        let out = send_mail_with(&config(port, "starttls"), "occam.example.com", "s", "b\n".into(), &[root], StdDuration::from_secs(10)).await;
+        let out = send_mail_with(&config(port, "starttls"), "occam.example.com", "s", "b\n".into(), &[root], StdDuration::from_secs(10), true).await;
         let seen = task.await.expect("the server");
         assert_eq!(out.as_ref().map_err(|e| e.kind), Err("tls"), "{out:?} {seen:?}");
         assert!(auth_line(&seen).is_none(), "a login in clear: {seen:?}");
         assert!(!seen.lines.iter().any(|l| l.contains("MAIL FROM") || l == "plain:DATA"), "{seen:?}");
+    }
+
+    /// The SMTP server's name is refused on the addresses it resolves to:
+    /// loopback, private, shared, link-local, unspecified and unroutable
+    /// ranges, in IPv4, in IPv6 and as an IPv4 address carried in an IPv6
+    /// one; one internal address among public ones refuses the name; the
+    /// address taken is one of those checked. Only the deployment's
+    /// variable, `yes` exactly, admits an internal relay.
+    #[test]
+    fn a_name_that_resolves_to_an_internal_address_is_refused() {
+        let ip = |s: &str| s.parse::<IpAddr>().expect("an address");
+        for internal in [
+            "127.0.0.1", "127.8.9.10", "10.0.0.1", "10.43.0.10", "172.16.0.1", "172.31.255.254", "192.168.1.1",
+            "169.254.169.254", "0.0.0.0", "0.1.2.3", "100.64.0.1", "100.127.255.254", "192.0.0.8", "192.0.2.1",
+            "198.51.100.7", "203.0.113.9", "224.0.0.1", "240.0.0.1", "255.255.255.255",
+            "::1", "::", "fc00::1", "fd12:3456::1", "fe80::1", "fec0::1", "ff02::1",
+            "::ffff:127.0.0.1", "::ffff:10.0.0.1", "::10.0.0.1", "64:ff9b::a00:1", "64:ff9b::7f00:1",
+        ] {
+            assert!(internal_address(ip(internal)), "{internal} was taken as public");
+            assert!(relay_address(&[ip(internal)], false).is_err(), "{internal} was connected to");
+            assert!(relay_address(&[ip("9.9.9.9"), ip(internal)], false).is_err(), "{internal} hidden behind a public address");
+            assert_eq!(relay_address(&[ip(internal)], true), Ok(ip(internal)), "{internal}: the deployment admitted it");
+        }
+        for public in [
+            "9.9.9.9", "8.8.8.8", "100.63.255.255", "100.128.0.1", "172.15.0.1", "172.32.0.1", "192.0.1.1",
+            "169.253.0.1", "2001:4860:4860::8888", "2606:4700:4700::1111", "::ffff:8.8.8.8", "64:ff9b::808:808",
+        ] {
+            assert!(!internal_address(ip(public)), "{public} was refused");
+            assert_eq!(relay_address(&[ip(public)], false), Ok(ip(public)));
+        }
+        let refused = relay_address(&[ip("10.43.0.10")], false).expect_err("a refusal");
+        assert!(refused.contains("internal address (10.43.0.10)") && refused.contains("OCCAM_SMTP_INTERNAL_RELAY=yes"), "{refused}");
+        assert!(relay_address(&[], false).is_err() && relay_address(&[], true).is_err(), "no address is no server");
+        // The first IPv4 address, else the first: always one of those checked.
+        assert_eq!(relay_address(&[ip("2001:4860:4860::8888"), ip("8.8.8.8"), ip("8.8.4.4")], false), Ok(ip("8.8.8.8")));
+        assert_eq!(relay_address(&[ip("2001:4860:4860::8888"), ip("2606:4700:4700::1111")], false), Ok(ip("2001:4860:4860::8888")));
+
+        assert!(internal_relay_from(Some("yes")));
+        for no in [None, Some(""), Some("no"), Some("true"), Some("1"), Some("YES"), Some("yes ")] {
+            assert!(!internal_relay_from(no), "{no:?} admitted an internal relay");
+        }
+        // The failure is `connect`'s fixed sentence: the address stays in the log.
+        let answered = serde_json::to_string(&test_outcome(&Err(MailError::new("connect", &refused)))).expect("a body");
+        assert!(!answered.contains("10.43.0.10") && answered.contains(failure_sentence("connect")), "{answered}");
+
+        let src = include_str!("tcb_watch_mail.rs");
+        let code = &src[..src.find("mod tests {").expect("the tests")];
+        let send = &code[code.find("async fn send_mail_with(").expect("the sender")..];
+        let send = &send[..send.find("\n}\n").expect("its end")];
+        let resolved = send.find("let address = resolved_relay(&cfg.host, cfg.port, internal_relay, timeout).await?;").expect("resolved once");
+        let connected = send.find("builder_dangerous(address.to_string())").expect("the address checked is the one reached");
+        assert!(resolved < connected);
+        assert!(!send.contains("builder_dangerous(cfg.host"), "the name is resolved a second time by the client");
+        assert!(send.contains("let params = tls_parameters(&cfg.host, extra_roots)?;"), "the certificate is verified for the name");
+        assert_eq!(code.matches("lookup_host(").count(), 1, "one resolution");
+        assert!(code.contains("internal_relay_from(std::env::var(INTERNAL_RELAY_VAR).ok().as_deref())"));
+    }
+
+    /// The same on a real socket: with no internal relay admitted, a name
+    /// that resolves to this host (`localhost`) gets no connection at all,
+    /// and the failure is `connect`; admitted, the same settings send (the
+    /// tests above), the certificate still verified for the name.
+    #[tokio::test]
+    async fn a_server_on_an_internal_address_gets_no_connection() {
+        let (root, _server) = localhost_cert();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("a port");
+        let port = listener.local_addr().expect("its address").port();
+        let out =
+            send_mail_with(&config(port, "starttls"), "occam.example.com", "s", "b\n".into(), &[root], StdDuration::from_secs(10), false).await;
+        let e = out.expect_err("the mail went to an internal address");
+        assert_eq!(e.kind, "connect", "{e:?}");
+        assert!(e.message.contains("internal address"), "{e:?}");
+        let knocked = tokio::time::timeout(StdDuration::from_millis(300), listener.accept()).await;
+        assert!(knocked.is_err(), "a connection was made to the internal address");
     }
 
     /// TCB-POSTURE Q9c: a certificate that does not chain to the roots is
@@ -2078,7 +2260,7 @@ mod tests {
     async fn an_unknown_certificate_gets_no_login() {
         let (_root, server) = localhost_cert();
         let (port, task) = fake_smtp("starttls", server).await;
-        let out = send_mail_with(&config(port, "starttls"), "occam.example.com", "s", "b\n".into(), &[], StdDuration::from_secs(10)).await;
+        let out = send_mail_with(&config(port, "starttls"), "occam.example.com", "s", "b\n".into(), &[], StdDuration::from_secs(10), true).await;
         assert!(out.is_err(), "an unknown certificate was taken");
         task.abort();
     }

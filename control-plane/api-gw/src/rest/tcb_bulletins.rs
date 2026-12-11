@@ -110,7 +110,8 @@ const NEWEST_RECORD_KEY_SQL: &str = "SELECT record_sha256 FROM tcb_bulletin_reco
       ORDER BY received_at DESC, record_sha256 LIMIT 1";
 /// Each live enclave's newest passing record: what the exposure judges. The
 /// newest PASS, as `ENCLAVES_BY_POSTURE_SQL` and `NEWEST_PASS_POSTURE_JOIN`
-/// read it, over the statuses the gauge counts.
+/// read it, over the statuses the gauge counts. One chunk of the fleet, in
+/// the order of the enclaves' ids: `$1` rows from row `$2`.
 pub const LIVE_ENCLAVES_SQL: &str = "SELECT e.id AS enclave_id, e.node_id, e.tenant_id, np.tee_type, \
             np.platform_id, np.tcb_posture, np.jwt, np.attested_at \
        FROM enclaves e \
@@ -118,7 +119,16 @@ pub const LIVE_ENCLAVES_SQL: &str = "SELECT e.id AS enclave_id, e.node_id, e.ten
                        FROM attestation_records ar \
                       WHERE ar.enclave_id = e.id AND ar.result = 'pass' \
                       ORDER BY ar.attested_at DESC LIMIT 1) np ON TRUE \
-      WHERE e.status IN ('enrolled', 'verified') ORDER BY e.id LIMIT $1";
+      WHERE e.status IN ('enrolled', 'verified') ORDER BY e.id LIMIT $1 OFFSET $2";
+/// The snapshot [`live_all`] reads its chunks in: one view of the fleet for
+/// every chunk, so that an enclave enrolled or revoked between two chunks
+/// neither repeats a row nor skips one.
+const LIVE_SNAPSHOT_SQL: &str = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY";
+/// Enclaves a page of `GET /tcb/vulnerabilities/{id}` returns when the
+/// caller names no `limit`.
+pub const DETAIL_ENCLAVES_LIMIT: i64 = 100;
+/// The most enclaves one page of `GET /tcb/vulnerabilities/{id}` returns.
+pub const DETAIL_ENCLAVES_MAX: i64 = 500;
 
 /// The schema's grants on the three tables, as the tests hold them.
 #[cfg(test)]
@@ -1013,8 +1023,15 @@ pub struct StatusEvent {
 pub struct VulnerabilityDetail {
     /// The row.
     pub row: VulnerabilityRow,
-    /// The enclaves it concerns, vulnerable first.
+    /// One page of the enclaves it concerns, vulnerable first: `enclaves_limit`
+    /// of them from `enclaves_offset`. The row's exposure counts all of them.
     pub enclaves: Vec<ExposedEnclave>,
+    /// How many enclaves it concerns, over the whole fleet.
+    pub enclaves_total: usize,
+    /// The first enclave of this page.
+    pub enclaves_offset: i64,
+    /// The most enclaves this page holds.
+    pub enclaves_limit: i64,
     /// Every record, newest first.
     pub record_history: Vec<RecordVersion>,
     /// The newest record's revision table.
@@ -1089,8 +1106,24 @@ pub struct Reading {
     /// More bulletins than [`MAX_BULLETINS`] or more live enclaves than
     /// [`MAX_LIVE_ENCLAVES`]: the rest was not read.
     pub truncated: bool,
+    /// More bulletins than [`MAX_BULLETINS`]: the part of `truncated` that
+    /// leaves bulletins out.
+    pub bulletins_cut: bool,
     /// Newest records left out by [`checked`].
     pub records_unreadable: usize,
+}
+
+impl Reading {
+    /// Whether the read holds the newest record of every bulletin stored:
+    /// none cut at [`MAX_BULLETINS`], none left out as unreadable. What
+    /// [`keep_subjects`] needs before the retention deletes by its list: a
+    /// bulletin the read left out is a subject the list does not name. The
+    /// live enclaves are no part of that list, so a fleet past
+    /// [`MAX_LIVE_ENCLAVES`] does not make it short.
+    #[must_use]
+    pub const fn every_bulletin_read(&self) -> bool {
+        !self.bulletins_cut && self.records_unreadable == 0
+    }
 }
 
 /// Everything a view reads, once.
@@ -1129,6 +1162,7 @@ pub async fn load_reading(db: &sqlx::PgPool) -> Result<(Loaded, Reading), (&'sta
         sqlx::query_as(NEWEST_STATUS_SQL).fetch_all(db).await.map_err(|e| ("bulletin statuses", e))?;
     let mut live: Vec<LiveRow> = sqlx::query_as(LIVE_ENCLAVES_SQL)
         .bind(MAX_LIVE_ENCLAVES + 1)
+        .bind(0_i64)
         .fetch_all(db)
         .await
         .map_err(|e| ("live enclaves", e))?;
@@ -1153,8 +1187,47 @@ pub async fn load_reading(db: &sqlx::PgPool) -> Result<(Loaded, Reading), (&'sta
             statuses: statuses.into_iter().map(|s| (s.bulletin_id.clone(), s)).collect(),
             live: live.into_iter().map(LiveEnclave::from).collect(),
         },
-        Reading { truncated: bulletins_cut || enclaves_cut, records_unreadable },
+        Reading { truncated: bulletins_cut || enclaves_cut, bulletins_cut, records_unreadable },
     ))
+}
+
+/// Every live enclave, read [`MAX_LIVE_ENCLAVES`] at a time in one snapshot:
+/// what a bulletin's detail judges. The detail read the first
+/// [`MAX_LIVE_ENCLAVES`] and said nothing of the rest until 2026-12-09, so a
+/// larger fleet's exposure was counted short with no sign of it.
+///
+/// # Errors
+///
+/// The database's.
+pub async fn live_all(db: &sqlx::PgPool) -> Result<Vec<LiveEnclave>, sqlx::Error> {
+    let mut tx = db.begin().await?;
+    sqlx::query(LIVE_SNAPSHOT_SQL).execute(&mut *tx).await?;
+    let live = live_chunks(&mut tx, MAX_LIVE_ENCLAVES).await?;
+    tx.commit().await?;
+    Ok(live)
+}
+
+/// [`LIVE_ENCLAVES_SQL`], `chunk` rows at a time until a chunk comes short.
+async fn live_chunks(conn: &mut sqlx::PgConnection, chunk: i64) -> Result<Vec<LiveEnclave>, sqlx::Error> {
+    let mut live: Vec<LiveEnclave> = Vec::new();
+    let mut offset = 0_i64;
+    loop {
+        let rows: Vec<LiveRow> = sqlx::query_as(LIVE_ENCLAVES_SQL).bind(chunk).bind(offset).fetch_all(&mut *conn).await?;
+        let read = i64::try_from(rows.len()).unwrap_or(i64::MAX);
+        live.extend(rows.into_iter().map(LiveEnclave::from));
+        if read < chunk {
+            return Ok(live);
+        }
+        offset = offset.saturating_add(chunk);
+    }
+}
+
+/// One page of a list: `limit` items from `offset`, both as
+/// [`crate::rest::scope::PageFilter::bounds`] gives them.
+fn page_of<T>(list: Vec<T>, limit: i64, offset: i64) -> Vec<T> {
+    let skip = usize::try_from(offset).unwrap_or(usize::MAX);
+    let take = usize::try_from(limit).unwrap_or(0);
+    list.into_iter().skip(skip).take(take).collect()
 }
 
 /// Whether the newest click approved the bulletin on another record than
@@ -1469,7 +1542,16 @@ fn no_such_bulletin() -> Response {
 
 /// `GET /api/v1/tcb/vulnerabilities/{id}`. Administrators only (403); 400
 /// for an id off its rule, 404 when no record names it, 503 when unreadable.
-async fn detail(State(state): State<AppState>, identity: axum::Extension<AuthIdentity>, Path(id): Path<String>) -> Response {
+/// The exposure judges every live enclave ([`live_all`]); the enclaves it
+/// concerns are answered one page at a time (`?limit=`, `?offset=`, the
+/// other listings' [`crate::rest::scope::PageFilter`], whose `tenant_id`
+/// this route does not read), `enclaves_total` saying how many there are.
+async fn detail(
+    State(state): State<AppState>,
+    identity: axum::Extension<AuthIdentity>,
+    Path(id): Path<String>,
+    Query(page): Query<crate::rest::scope::PageFilter>,
+) -> Response {
     if !identity.is_admin {
         return forbidden();
     }
@@ -1487,11 +1569,10 @@ async fn detail(State(state): State<AppState>, identity: axum::Extension<AuthIde
         Ok(s) => s,
         Err(e) => return crate::rest::read_unavailable("bulletin statuses", &e),
     };
-    let live: Vec<LiveRow> = match sqlx::query_as(LIVE_ENCLAVES_SQL).bind(MAX_LIVE_ENCLAVES).fetch_all(&state.db).await {
+    let live = match live_all(&state.db).await {
         Ok(l) => l,
         Err(e) => return crate::rest::read_unavailable("live enclaves", &e),
     };
-    let live: Vec<LiveEnclave> = live.into_iter().map(LiveEnclave::from).collect();
     let mut subjects: Vec<String> = newest.record.cves.iter().map(|c| c.id.clone()).collect();
     subjects.push(id.clone());
     let captures = match crate::rest::tcb_captures::captures_of(&state.db, &subjects).await {
@@ -1500,9 +1581,14 @@ async fn detail(State(state): State<AppState>, identity: axum::Extension<AuthIde
     };
     let stored = StoredRecord { stored: total, ..newest };
     let (row, enclaves) = row_of(&stored, statuses.first(), tcb_baseline::embedded(), &live);
+    let (enclaves_limit, enclaves_offset) = page.bounds(DETAIL_ENCLAVES_LIMIT, DETAIL_ENCLAVES_MAX);
+    let enclaves_total = enclaves.len();
     let d = VulnerabilityDetail {
         row,
-        enclaves,
+        enclaves: page_of(enclaves, enclaves_limit, enclaves_offset),
+        enclaves_total,
+        enclaves_offset,
+        enclaves_limit,
         revisions: stored.record.revisions,
         record_history: history
             .into_iter()
@@ -2026,7 +2112,7 @@ pub mod tests {
         let loaded = Loaded { records, ..Loaded::default() };
         let whole = serde_json::to_value(view_of(&loaded, None, false)).expect("a view");
         assert_eq!((&whole["truncated"], &whole["records_unreadable"]), (&serde_json::json!(false), &serde_json::json!(0)));
-        let reading = Reading { truncated: true, records_unreadable: unreadable };
+        let reading = Reading { truncated: true, bulletins_cut: true, records_unreadable: unreadable };
         let short = serde_json::to_value(view_of_reading(&loaded, reading, None, false)).expect("a view");
         assert_eq!((&short["truncated"], &short["records_unreadable"]), (&serde_json::json!(true), &serde_json::json!(2)));
         assert_eq!(short["bulletins"].as_array().map(Vec::len), Some(1));
@@ -2120,6 +2206,83 @@ pub mod tests {
         let handler = &src[src.find("async fn set_status(").expect("the handler")..];
         let key = handler.find("NEWEST_RECORD_KEY_SQL").expect("the newest key is read");
         assert!(key < handler.find(".require(status_entry(").expect("the entry"), "the key is read before the entry names it");
+    }
+
+    /// A bulletin's detail judges the whole fleet and answers the enclaves
+    /// it concerns a page at a time: the row's exposure counts every one,
+    /// `enclaves_total` says how many there are, and the pages put end to
+    /// end are the whole list, in order, each enclave once. Until
+    /// 2026-12-09 the route read the first [`MAX_LIVE_ENCLAVES`] live
+    /// enclaves and said nothing of the rest.
+    #[test]
+    fn a_details_enclaves_come_in_pages_and_its_exposure_counts_the_fleet() {
+        assert_eq!(page_of(vec![1, 2, 3, 4, 5], 2, 0), vec![1, 2]);
+        assert_eq!(page_of(vec![1, 2, 3, 4, 5], 2, 4), vec![5]);
+        assert_eq!(page_of(vec![1, 2, 3, 4, 5], 2, 5), Vec::<i32>::new());
+        assert_eq!(page_of(vec![1, 2, 3, 4, 5], 500, 0).len(), 5);
+        assert_eq!(page_of(vec![1, 2, 3], 2, i64::MAX), Vec::<i32>::new());
+
+        let stored = StoredRecord { sha: "a".repeat(64), record: record(&amd_3059()), received_at: now(), stored: 1 };
+        let live: Vec<LiveEnclave> =
+            (1..=7).map(|n| enclave(n, "SEV_SNP", Some("Turin"), Some(levels(6, Some(1))), "a")).collect();
+        let (row, all) = row_of(&stored, None, None, &live);
+        assert_eq!(all.len(), 7);
+        let filter = |limit, offset| crate::rest::scope::PageFilter { tenant_id: None, limit, offset };
+        assert_eq!(filter(None, 0).bounds(DETAIL_ENCLAVES_LIMIT, DETAIL_ENCLAVES_MAX), (100, 0));
+        assert_eq!(filter(Some(100_000), -3).bounds(DETAIL_ENCLAVES_LIMIT, DETAIL_ENCLAVES_MAX), (500, 0));
+        let mut read: Vec<Uuid> = Vec::new();
+        for offset in [0, 3, 6, 9] {
+            let (limit, offset) = filter(Some(3), offset).bounds(DETAIL_ENCLAVES_LIMIT, DETAIL_ENCLAVES_MAX);
+            read.extend(page_of(all.clone(), limit, offset).into_iter().map(|e| e.enclave_id));
+        }
+        assert_eq!(read, all.iter().map(|e| e.enclave_id).collect::<Vec<_>>(), "the pages are the list");
+
+        let d = VulnerabilityDetail {
+            row,
+            enclaves: page_of(all.clone(), 3, 6),
+            enclaves_total: all.len(),
+            enclaves_offset: 6,
+            enclaves_limit: 3,
+            record_history: Vec::new(),
+            revisions: Vec::new(),
+            status_history: Vec::new(),
+            captures: Vec::new(),
+        };
+        let v = serde_json::to_value(&d).expect("a detail");
+        assert_eq!(v["enclaves"].as_array().map(Vec::len), Some(1));
+        assert_eq!((&v["enclaves_total"], &v["enclaves_offset"], &v["enclaves_limit"]), (&serde_json::json!(7), &serde_json::json!(6), &serde_json::json!(3)));
+        let counted = ["judged", "unknown"].iter().filter_map(|k| v["row"]["exposure"][k].as_u64()).sum::<u64>();
+        assert_eq!(counted, 7, "the exposure counts the fleet, not the page: {}", v["row"]["exposure"]);
+
+        let src = include_str!("tcb_bulletins.rs");
+        let handlers = &src[..src.find("pub mod tests {").expect("the tests")];
+        let detail = &handlers[handlers.find("async fn detail(").expect("the handler")..];
+        let detail = &detail[..detail.find("\n}\n").expect("its end")];
+        assert!(detail.contains("Query(page): Query<crate::rest::scope::PageFilter>"), "the other listings' filter");
+        assert!(detail.contains("let live = match live_all(&state.db).await {"), "the whole fleet is judged");
+        assert!(detail.contains("page.bounds(DETAIL_ENCLAVES_LIMIT, DETAIL_ENCLAVES_MAX)"));
+        assert!(detail.contains("enclaves: page_of(enclaves, enclaves_limit, enclaves_offset),"));
+        assert!(detail.contains("let enclaves_total = enclaves.len();"));
+        assert!(!detail.contains("LIVE_ENCLAVES_SQL"), "the detail reads the fleet through live_all only");
+        let chunks = &handlers[handlers.find("async fn live_chunks(").expect("the reader")..];
+        let chunks = &chunks[..chunks.find("\n}\n").expect("its end")];
+        assert!(chunks.contains("if read < chunk {"), "it stops on a short chunk only");
+        assert!(LIVE_ENCLAVES_SQL.ends_with("ORDER BY e.id LIMIT $1 OFFSET $2"));
+    }
+
+    /// The retention's keep list is whole only when every bulletin's newest
+    /// record was read: a list cut at [`MAX_BULLETINS`] or a record left out
+    /// as unreadable makes it short, a fleet past [`MAX_LIVE_ENCLAVES`] does
+    /// not (the list names no enclave).
+    #[test]
+    fn a_reading_says_whether_every_bulletin_was_read() {
+        assert!(Reading::default().every_bulletin_read());
+        assert!(Reading { truncated: true, bulletins_cut: false, records_unreadable: 0 }.every_bulletin_read(), "enclaves cut only");
+        assert!(!Reading { truncated: true, bulletins_cut: true, records_unreadable: 0 }.every_bulletin_read());
+        assert!(!Reading { truncated: false, bulletins_cut: false, records_unreadable: 1 }.every_bulletin_read());
+        let src = include_str!("tcb_bulletins.rs");
+        let handlers = &src[..src.find("pub mod tests {").expect("the tests")];
+        assert!(handlers.contains("Reading { truncated: bulletins_cut || enclaves_cut, bulletins_cut, records_unreadable }"));
     }
 
     /// TCB-POSTURE Q9d: every write is audited before it is stored.
@@ -2375,6 +2538,7 @@ mod pg_integration {
         }
         let rows: Vec<LiveRow> = sqlx::query_as(LIVE_ENCLAVES_SQL)
             .bind(MAX_LIVE_ENCLAVES)
+            .bind(0_i64)
             .fetch_all(&mut *conn)
             .await
             .map_err(|e| format!("live: {e}"))?;
@@ -2386,6 +2550,33 @@ mod pg_integration {
         // e1's newest PASS (Turin); e2 revoked; e3 never passed.
         if got != vec![(e1, Some("Turin".to_owned()))] {
             return Err(format!("live enclaves: {got:?}"));
+        }
+        // The detail's reader: the fleet a chunk at a time, every live
+        // enclave once and in the order of one read, whatever the chunk.
+        let more = [4, 5, 6].map(Uuid::from_u128);
+        for e in more {
+            sqlx::query("INSERT INTO enclaves (id, node_id, tenant_id, status) VALUES ($1, 'n', $1, 'verified')")
+                .bind(e)
+                .execute(&mut *conn)
+                .await
+                .map_err(|e| format!("enclave: {e}"))?;
+            sqlx::query(
+                "INSERT INTO attestation_records (id, enclave_id, result, tee_type, attested_at) \
+                 VALUES ($1, $2, 'pass', 'SEV_SNP', NOW())",
+            )
+            .bind(Uuid::new_v4())
+            .bind(e)
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| format!("record: {e}"))?;
+        }
+        let want = vec![e1, more[0], more[1], more[2]];
+        for chunk in [1, 2, 3, 4, 5, MAX_LIVE_ENCLAVES] {
+            let got: Vec<Uuid> =
+                live_chunks(conn, chunk).await.map_err(|e| format!("chunks of {chunk}: {e}"))?.into_iter().map(|l| l.enclave_id).collect();
+            if got != want {
+                return Err(format!("live enclaves in chunks of {chunk}: {got:?}"));
+            }
         }
         Ok(())
     }

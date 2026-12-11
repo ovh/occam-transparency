@@ -719,7 +719,6 @@ mod pg_integration {
             .connect(&format!("{base}/{name}"))
             .await
             .expect("connects to the new database");
-        occam_shared::schema_fixture::ensure_uuid_ossp(&pool).await;
         for stmt in occam_shared::schema_fixture::ddl(SCHEMA) {
             sqlx::query(sqlx::AssertSqlSafe(&*stmt))
                 .execute(&pool)

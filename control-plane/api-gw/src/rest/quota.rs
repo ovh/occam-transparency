@@ -327,7 +327,7 @@ mod tests {
         // The ceiling's worth of live credentials, each with its own key.
         sqlx::query(
             "INSERT INTO enrolment_credentials (id, tenant_id, public_key, expires_at, created_by) \
-             SELECT uuid_generate_v4(), $1, \
+             SELECT gen_random_uuid(), $1, \
                     '\\x04'::bytea || sha256(convert_to('x' || g, 'UTF8')) || sha256(convert_to('y' || g, 'UTF8')), \
                     NOW() + INTERVAL '1 day', 'test' \
              FROM generate_series(1, $2) AS g",

@@ -36,10 +36,10 @@ what the build reads.
 
 | | |
 |---|---|
-| oCCAM commit | `2ae4ab6f3526d1dbd6f1635ead41f47bd26000e5` |
-| Commit time | 2026-12-09 08:48:01 UTC |
-| Decision-plane measurement | `fca3a85bc503feb1cba6c7330d7c7e4ce15dee447e2c63dbf3e41cabd53764395a313622d0138648510329819b28a31d` |
-| Tag | `dp-fca3a85bc503` |
+| oCCAM commit | `ab1aeb847ab96d40aaa2ea46dfca90b6bdc61d3c` |
+| Commit time | 2026-12-11 09:23:26 UTC |
+| Decision-plane measurement | `68a54538318b1fe85ce7c3fbf9ee61ddcc2627b7f628b3ad3e8be3dfb102f798fd30da3031537a00b2d09fc4f233ba36` |
+| Tag | `dp-68a54538318b` |
 | Rust toolchain | 1.100.0 |
 
 `MANIFEST.json` says the same in a form a program reads, with every file's SHA-256, size and mode
@@ -47,9 +47,8 @@ and, when the deployment recorded them, the SHA-256 of the three binaries (`dp_b
 
 ## What you check, and with what
 
-You need the Python SDK, `occam-sdk`, from its public repository
-[github.com/ovh/occam-sdk](https://github.com/ovh/occam-sdk) (it is not on PyPI yet: see its
-[Install](https://github.com/ovh/occam-sdk#install) section), with its `[image]` extra; and, to
+You need the Python SDK, `ovhcloud-occam` on PyPI (`pip install 'ovhcloud-occam[image]'`, its
+sources in [github.com/ovh/occam-sdk](https://github.com/ovh/occam-sdk)), with its `[image]` extra; and, to
 rebuild, Linux x86-64, git and Rust 1.100.0 by rustup
 (`rustup toolchain install 1.100.0 --profile minimal`).
 
@@ -60,14 +59,14 @@ rebuild, Linux x86-64, git and Rust 1.100.0 by rustup
 
    ```bash
    occam-dp-bundle fetch --cp https://<the service> --out bundle
-   # or: occam-dp-bundle fetch --base-url <the bucket's address> --measurement fca3a85bc503feb1cba6c7330d7c7e4ce15dee447e2c63dbf3e41cabd53764395a313622d0138648510329819b28a31d --out bundle
+   # or: occam-dp-bundle fetch --base-url <the bucket's address> --measurement 68a54538318b1fe85ce7c3fbf9ee61ddcc2627b7f628b3ad3e8be3dfb102f798fd30da3031537a00b2d09fc4f233ba36 --out bundle
    ```
 
 2. **The binaries inside that archive are the ones these sources build.** Extract them:
 
    ```bash
    git clone https://github.com/ovh/occam-transparency && cd occam-transparency
-   git checkout dp-fca3a85bc503
+   git checkout dp-68a54538318b
    python3 deployment/snp/dp-archive.py extract ../bundle/<measurement>/initrd.img ../archive
    sha256sum ../archive/usr/bin/occam-api-gw ../archive/usr/bin/occam-verifier-svc ../archive/usr/bin/occam-policy-engine
    ```
@@ -89,7 +88,7 @@ rebuild, Linux x86-64, git and Rust 1.100.0 by rustup
    public, append-only log (RFC 9162 tree heads, signed by an offline release key whose key id you
    obtain outside oCCAM). Its predicate names `commit` and `decision_plane.measurement`: they must
    be this repository's `MANIFEST.json` `occam_commit` and `decision_plane_measurement`, and its tag
-   `dp-fca3a85bc503` the measurement's first 12 hex characters.
+   `dp-68a54538318b` the measurement's first 12 hex characters.
 
    ```bash
    occam-release-log fetch --url <the log's address, the discovery document's release_log> --out release-log
@@ -127,7 +126,7 @@ the version you rely on:
 
 ```toml
 [dependencies]
-occam-verify = { git = "https://github.com/ovh/occam-transparency", tag = "dp-fca3a85bc503" }
+occam-verify = { git = "https://github.com/ovh/occam-transparency", tag = "dp-68a54538318b" }
 ```
 
 Cargo resolves its dependencies afresh for your project; this repository's `Cargo.lock` is the

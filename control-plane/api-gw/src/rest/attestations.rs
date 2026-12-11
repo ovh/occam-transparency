@@ -85,6 +85,64 @@ pub struct ListParams {
     /// an outcome (no such requirement, a record of before) matches
     /// neither. Anything else is a 400.
     pub posture_compliance: Option<String>,
+    /// Only the records attested at or after this instant (RFC 3339,
+    /// inclusive). Read as text and parsed by [`period`], so that a value
+    /// that is no instant is this service's 400 `OCCAM_ERR_014` naming the
+    /// field, never a filter dropped in silence.
+    pub from: Option<String>,
+    /// Only the records attested before this instant (RFC 3339, exclusive),
+    /// so that two periods that share a bound share no record.
+    pub to: Option<String>,
+}
+
+/// The period a reading of attestation records asks for, on `attested_at`:
+/// `from` inclusive, `to` exclusive, either absent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Period {
+    /// The first instant read.
+    pub from: Option<DateTime<Utc>>,
+    /// The first instant no longer read.
+    pub to: Option<DateTime<Utc>>,
+}
+
+/// The period `?from=` and `?to=` name, for the listing and for an enclave's
+/// history: one reading of both, so the two routes cannot disagree on a bound.
+///
+/// Each is an RFC 3339 instant with its offset (`Z` or `+02:00`), trimmed; an
+/// absent or empty one bounds nothing. The 400 is the audit export's
+/// sentence (`audit::export_window_refusal`), with what a query string adds:
+/// an unencoded `+` reaches the service as a space.
+///
+/// # Errors
+///
+/// The 400's message: a bound that is no RFC 3339 instant, named, or a
+/// `from` that is not before `to` (a period that can hold no record is a
+/// mistake of the caller's, not an empty history).
+pub(super) fn period(from: Option<&str>, to: Option<&str>) -> Result<Period, String> {
+    let instant = |field: &str, value: Option<&str>| -> Result<Option<DateTime<Utc>>, String> {
+        value
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|text| {
+                DateTime::parse_from_rfc3339(text)
+                    .map(|at| at.with_timezone(&Utc))
+                    .map_err(|_| {
+                        format!(
+                            "{field} is not an RFC 3339 date-time (e.g. 2026-10-05T00:00:00Z; in a \
+                             query string the + of an offset is written %2B): {text:?}"
+                        )
+                    })
+            })
+            .transpose()
+    };
+    let period = Period {
+        from: instant("from", from)?,
+        to: instant("to", to)?,
+    };
+    match (period.from, period.to) {
+        (Some(from), Some(to)) if from >= to => Err("from must be before to".to_owned()),
+        _ => Ok(period),
+    }
 }
 
 /// Default page size.
@@ -263,8 +321,10 @@ macro_rules! code_of_record {
 /// without a posture matches neither), `$10` an enclave id (P3b), `$11` a
 /// report-only posture outcome, `false` for non-compliant and `true` for
 /// compliant (P8b; a record without one matches neither; `false` is the
-/// predicate of `idx_attestations_posture_non_compliant`). Bound by
-/// [`listing_binds`].
+/// predicate of `idx_attestations_posture_non_compliant`), `$12` and `$13`
+/// the [`Period`], `attested_at` from `$12` and before `$13`, compared to the
+/// bare column so that the indexes ending in `attested_at DESC` serve it.
+/// Bound by [`listing_binds`].
 macro_rules! listing_predicate {
     () => {
         concat!(
@@ -279,7 +339,9 @@ macro_rules! listing_predicate {
                AND ($9::text IS NULL OR ar.tcb_posture->'advisories' @> \
                     jsonb_build_array(jsonb_build_object('id', $9::text, 'status', 'behind'))) \
                AND ($10::uuid IS NULL OR ar.enclave_id = $10) \
-               AND ($11::text IS NULL OR (ar.posture_compliance->>'met') = $11) "
+               AND ($11::text IS NULL OR (ar.posture_compliance->>'met') = $11) \
+               AND ($12::timestamptz IS NULL OR ar.attested_at >= $12) \
+               AND ($13::timestamptz IS NULL OR ar.attested_at < $13) "
         )
     };
 }
@@ -295,7 +357,7 @@ const LISTING_COUNT_SQL: &str = concat!(
 );
 
 /// The listing's page: [`LISTING_WHERE`], the order [`order_column`] chose,
-/// `$12` rows from row `$13`.
+/// `$14` rows from row `$15`.
 fn page_sql(order_column: &str, direction: &str) -> String {
     format!(
         "SELECT ar.id, ar.enclave_id, ar.tenant_id, ar.tee_type, \
@@ -306,7 +368,7 @@ fn page_sql(order_column: &str, direction: &str) -> String {
          FROM attestation_records ar \
          LEFT JOIN enclaves e ON e.id = ar.enclave_id \
          {LISTING_WHERE} ORDER BY {order_column} {direction} NULLS LAST, ar.id \
-         LIMIT $12 OFFSET $13"
+         LIMIT $14 OFFSET $15"
     )
 }
 
@@ -330,6 +392,8 @@ struct ListingFilters {
     /// A report-only posture outcome (P8b): `Some(false)` non-compliant,
     /// `Some(true)` compliant.
     posture_met: Option<bool>,
+    /// The period asked for, on `attested_at`.
+    period: Period,
 }
 
 /// Trim, drop the empties, canonicalise what the database spells its own
@@ -343,8 +407,10 @@ struct ListingFilters {
 ///
 /// # Errors
 ///
-/// The 400's message, when `fail_code` is not one of [`FailCode::ALL`].
+/// The 400's message, when `fail_code` is not one of [`FailCode::ALL`], or
+/// another filter is not a value of its kind ([`period`]'s included).
 fn listing_filters(params: &ListParams) -> Result<ListingFilters, String> {
+    let period = period(params.from.as_deref(), params.to.as_deref())?;
     let fail_code = params
         .fail_code
         .as_deref()
@@ -422,6 +488,7 @@ fn listing_filters(params: &ListParams) -> Result<ListingFilters, String> {
         advisory,
         enclave_id,
         posture_met,
+        period,
     })
 }
 
@@ -431,7 +498,7 @@ fn unknown_fail_code() -> String {
     format!("fail_code must be one of: {}", codes.join(", "))
 }
 
-/// The listing's first eleven binds, in the one order [`LISTING_COUNT_SQL`]
+/// The listing's first thirteen binds, in the one order [`LISTING_COUNT_SQL`]
 /// and [`page_sql`] number them: the rules, the scope, then the filters.
 ///
 /// One function for both statements and for the database test, so a bind
@@ -454,6 +521,8 @@ fn listing_binds<'q, O>(
         .bind(&filters.advisory)
         .bind(filters.enclave_id)
         .bind(filters.posture_met.map(|met| if met { "true" } else { "false" }))
+        .bind(filters.period.from)
+        .bind(filters.period.to)
 }
 
 /// `GET /attestations` - list attestation records for the authenticated tenant.
@@ -1313,6 +1382,49 @@ mod listing_tests {
         }
     }
 
+    /// `?from=` and `?to=` name RFC 3339 instants, trimmed, read in UTC
+    /// whatever their offset, or are refused with the field named; absent or
+    /// empty, neither bounds anything; a `from` that is not before `to` is
+    /// refused, and so is the space an unencoded `+` becomes.
+    ///
+    /// To watch it fail: return `Ok(Period::default())` from `period`.
+    #[test]
+    fn a_listing_names_a_period_or_is_refused() {
+        use chrono::TimeZone;
+        let ask = |from: Option<&str>, to: Option<&str>| -> ListParams {
+            serde_json::from_value(serde_json::json!({ "from": from, "to": to })).expect("the listing's parameters")
+        };
+        let at = |h: u32| chrono::Utc.with_ymd_and_hms(2026, 3, 1, h, 0, 0).single().expect("an instant");
+        let got = listing_filters(&ask(Some(" 2026-03-01T10:00:00Z "), Some("2026-03-01T14:00:00+02:00")))
+            .expect("a period")
+            .period;
+        assert_eq!((got.from, got.to), (Some(at(10)), Some(at(12))));
+        let got = listing_filters(&ask(Some("2026-03-01T10:00:00.5Z"), None)).expect("from alone").period;
+        assert_eq!(got.from, Some(at(10) + chrono::Duration::milliseconds(500)));
+        assert_eq!(got.to, None);
+        let got = listing_filters(&ask(None, Some("2026-03-01T12:00:00Z"))).expect("to alone").period;
+        assert_eq!((got.from, got.to), (None, Some(at(12))));
+        for nothing in [None, Some(""), Some("  ")] {
+            let got = listing_filters(&ask(nothing, nothing)).expect("no period").period;
+            assert_eq!(got, super::Period::default(), "{nothing:?}");
+        }
+        for refused in ["2026-03-01", "2026-03-01T10:00:00", "2026-03-01T10:00:00 02:00", "yesterday", "1772359200"] {
+            let why = listing_filters(&ask(Some(refused), None)).expect_err("not an instant");
+            assert!(why.starts_with("from is not an RFC 3339 date-time"), "{why}");
+            assert!(why.contains(refused), "{why}");
+            let why = listing_filters(&ask(None, Some(refused))).expect_err("not an instant");
+            assert!(why.starts_with("to is not an RFC 3339 date-time"), "{why}");
+        }
+        for (from, to) in [
+            ("2026-03-01T12:00:00Z", "2026-03-01T10:00:00Z"),
+            ("2026-03-01T12:00:00Z", "2026-03-01T12:00:00Z"),
+            ("2026-03-01T12:00:00Z", "2026-03-01T13:00:00+02:00"),
+        ] {
+            let why = listing_filters(&ask(Some(from), Some(to))).expect_err("an empty period");
+            assert_eq!(why, "from must be before to");
+        }
+    }
+
     /// The count and the page run one predicate; its code filter admits only
     /// failed records, and classifies them as `fail_code::classify` does -
     /// first prefix in table order, `unclassified` otherwise, compared by
@@ -1322,7 +1434,13 @@ mod listing_tests {
         assert!(LISTING_COUNT_SQL.ends_with(LISTING_WHERE), "{LISTING_COUNT_SQL}");
         let page = page_sql("ar.attested_at", "DESC");
         assert!(page.contains(LISTING_WHERE), "{page}");
-        assert!(page.ends_with("LIMIT $12 OFFSET $13"), "{page}");
+        assert!(page.ends_with("LIMIT $14 OFFSET $15"), "{page}");
+        for needed in [
+            "AND ($12::timestamptz IS NULL OR ar.attested_at >= $12)",
+            "AND ($13::timestamptz IS NULL OR ar.attested_at < $13)",
+        ] {
+            assert!(LISTING_WHERE.contains(needed), "{needed:?} is not in {LISTING_WHERE}");
+        }
         assert!(LISTING_WHERE.contains("AND ($10::uuid IS NULL OR ar.enclave_id = $10)"), "{LISTING_WHERE}");
         assert!(
             LISTING_WHERE.contains("AND ($11::text IS NULL OR (ar.posture_compliance->>'met') = $11)"),
@@ -1500,6 +1618,33 @@ mod pg_integration {
         Ok(tenant)
     }
 
+    /// A fifth tenant's five records, one at each hour 0 to 4 of a day long
+    /// past (so that no other fixture's record, attested now, is in a period
+    /// of these), the one at hour 2 a refusal; the tenant, and hour `n`.
+    async fn period_records(
+        conn: &mut sqlx::PgConnection,
+        enclave: Uuid,
+    ) -> Result<(Uuid, impl Fn(i64) -> DateTime<Utc>), String> {
+        let tenant = Uuid::new_v4();
+        let day: DateTime<Utc> = "2020-03-01T00:00:00Z".parse().map_err(|e| format!("the day: {e}"))?;
+        let hour = move |n: i64| day + chrono::Duration::hours(n);
+        for n in 0..5_i64 {
+            sqlx::query(
+                "INSERT INTO attestation_records (id, enclave_id, tenant_id, result, tcb_status, \
+                 tee_type, attested_at) VALUES ($1, $2, $3, $4, 'NotPublished', 'SEV_SNP', $5)",
+            )
+            .bind(Uuid::new_v4())
+            .bind(enclave)
+            .bind(tenant)
+            .bind(if n == 2 { "fail" } else { "pass" })
+            .bind(hour(n))
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| format!("period record: {e}"))?;
+        }
+        Ok((tenant, hour))
+    }
+
     /// TCB-POSTURE P3b: a second enclave, with one pass of `tenant`; its id.
     async fn other_enclave_record(conn: &mut sqlx::PgConnection, tenant: Uuid) -> Result<Uuid, String> {
         let other = Uuid::new_v4();
@@ -1561,6 +1706,7 @@ mod pg_integration {
             advisory: None,
             enclave_id: None,
             posture_met: None,
+            period: Period::default(),
         };
         let posture = |verdict: Option<PostureVerdict>, advisory: Option<&str>| ListingFilters {
             tcb_posture: verdict,
@@ -1596,9 +1742,51 @@ mod pg_integration {
             (Some(tenant_d), ListingFilters { posture_met: Some(false), ..filters(Some("fail"), None, None) }, 0),
             (Some(tenant_c), ListingFilters { posture_met: Some(false), ..filters(None, None, None) }, 0),
         ];
+        listed_as_expected(&mut *conn, &cases).await?;
+        exercise_period(conn, enclave, tenant_a).await
+    }
+
+    /// The period, under the handler's binds: `from` inclusive, `to`
+    /// exclusive, either alone, on a tenant's records at hours 0 to 4; with
+    /// another filter; and `stranger`'s records, attested now, in none of it.
+    ///
+    /// To watch it fail: write `ar.attested_at <= $13` in `listing_predicate!`.
+    async fn exercise_period(conn: &mut sqlx::PgConnection, enclave: Uuid, stranger: Uuid) -> Result<(), String> {
+        let (tenant, hour) = period_records(&mut *conn, enclave).await?;
+        let within = |from: Option<i64>, to: Option<i64>| ListingFilters {
+            search: None,
+            tee_type: None,
+            result: None,
+            fail_code: None,
+            tcb_posture: None,
+            advisory: None,
+            enclave_id: None,
+            posture_met: None,
+            period: Period { from: from.map(&hour), to: to.map(&hour) },
+        };
+        let cases = [
+            (Some(tenant), within(None, None), 5),
+            (Some(tenant), within(Some(1), None), 4),
+            (Some(tenant), within(None, Some(3)), 3),
+            (Some(tenant), within(Some(1), Some(3)), 2),
+            (Some(tenant), within(Some(4), Some(5)), 1),
+            (Some(tenant), within(Some(5), None), 0),
+            (Some(tenant), ListingFilters { result: Some("fail".to_owned()), ..within(Some(1), Some(4)) }, 1),
+            (Some(tenant), ListingFilters { enclave_id: Some(enclave), ..within(Some(2), Some(4)) }, 2),
+            (Some(stranger), within(Some(0), Some(5)), 0),
+        ];
+        listed_as_expected(conn, &cases).await
+    }
+
+    /// Each case's count and page, bound as the handler binds them, are the
+    /// rows expected, every one of the code its filter names.
+    async fn listed_as_expected(
+        conn: &mut sqlx::PgConnection,
+        cases: &[(Option<Uuid>, ListingFilters, i64)],
+    ) -> Result<(), String> {
         let rules = sql_rules();
         let page = page_sql("ar.attested_at", "DESC");
-        for (scope, filter, expected) in &cases {
+        for (scope, filter, expected) in cases {
             let (count,): (i64,) = listing_binds(sqlx::query_as(LISTING_COUNT_SQL), &rules, *scope, filter)
                 .fetch_one(&mut *conn)
                 .await

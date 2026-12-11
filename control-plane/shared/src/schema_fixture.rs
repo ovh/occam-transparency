@@ -8,11 +8,11 @@
 //! after a column (`collateral_endpoints`) then commented out the rest of its
 //! table. Their database tests, run for the first time on the reference host on
 //! 2026-10-07, all failed on "syntax error at end of input"; occam-shared's
-//! failed first on [`ensure_uuid_ossp`]'s race. The copies also left out
+//! failed first on the race of the `uuid-ossp` helper, gone since 2026-12-11
+//! with the extension (the schema's UUIDs are `gen_random_uuid()`, core
+//! PostgreSQL). The copies also left out
 //! every column a convergence block adds (`mrenclave_whitelist.mac` among
 //! them), which [`ddl`] now replays too.
-
-use sqlx::PgPool;
 
 /// `line` without its `--` comment, when that comment is outside a string
 /// literal. A doubled quote inside a literal toggles twice, so it needs no
@@ -77,28 +77,6 @@ pub fn ddl(schema: &str) -> Vec<String> {
         .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
         .filter_map(|s| worth_applying(&s))
         .collect()
-}
-
-/// Creates `uuid-ossp` unless it exists, as the tests' superuser.
-///
-/// Fixtures running at once on a fresh database race: `CREATE EXTENSION IF
-/// NOT EXISTS` is not atomic, and the loser sees `unique_violation` on
-/// `pg_extension` (five occam-shared tests at once, the reference host, 2026-10-07).
-/// The extension then exists, which is all a fixture asks of it.
-///
-/// # Panics
-///
-/// On any other failure.
-pub async fn ensure_uuid_ossp(admin: &PgPool) {
-    if let Err(e) = sqlx::query(r#"CREATE EXTENSION IF NOT EXISTS "uuid-ossp""#)
-        .execute(admin)
-        .await
-    {
-        let raced = e
-            .as_database_error()
-            .is_some_and(|d| d.code().as_deref() == Some("23505"));
-        assert!(raced, "uuid-ossp is available: {e}");
-    }
 }
 
 #[cfg(test)]

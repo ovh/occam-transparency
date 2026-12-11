@@ -756,17 +756,40 @@ pub struct PurgeOutcome {
     pub kept_subjects: usize,
 }
 
+/// Why the retention does not run on this reading, `None` when it may: the
+/// keep list is built from the newest record of every bulletin, so a read
+/// that left one out (the list cut at its limit, a record that no longer
+/// hashes to its key or no longer parses) gives a list that does not name
+/// that bulletin, and the purge would delete the captures of a subject it
+/// should keep. Nothing is deleted on such a read: until 2026-12-09 the
+/// purge ran on whatever the read gave.
+#[must_use]
+pub fn purge_refusal(reading: &crate::rest::tcb_bulletins::Reading) -> Option<String> {
+    if reading.every_bulletin_read() {
+        return None;
+    }
+    Some(format!(
+        "the bulletins were not all read (list cut at its limit: {}, records unreadable: {}): nothing purged",
+        reading.bulletins_cut, reading.records_unreadable
+    ))
+}
+
 /// `POST /api/v1/tcb/watch/captures/purge`. Administrators only (the watch
 /// calls it at the end of each run); audited first; the schema's
-/// `tcb_watch_capture_purge` with the subjects to keep.
+/// `tcb_watch_capture_purge` with the subjects to keep. A read that fails,
+/// or that left a bulletin out ([`purge_refusal`]), is a 503 with nothing
+/// audited and nothing deleted.
 async fn purge(State(state): State<AppState>, identity: axum::Extension<AuthIdentity>) -> Response {
     if !identity.is_admin {
         return forbidden();
     }
-    let loaded = match crate::rest::tcb_bulletins::load(&state.db).await {
+    let (loaded, reading) = match crate::rest::tcb_bulletins::load_reading(&state.db).await {
         Ok(l) => l,
         Err((what, e)) => return crate::rest::read_unavailable(what, &e),
     };
+    if let Some(why) = purge_refusal(&reading) {
+        return crate::rest::read_unavailable("bulletin records", &why);
+    }
     let keep = crate::rest::tcb_bulletins::keep_subjects(&loaded, occam_shared::tcb_baseline::embedded());
     let actor = crate::middleware::auth::audit_actor(Some(&identity.0), identity.tenant_id);
     let details = format!("tcb_watch_captures_purge retention_days:{RETENTION_DAYS} kept_subjects:{}", keep.len());
@@ -885,6 +908,34 @@ mod tests {
     /// TCB-POSTURE Q9d: the download is the exact bytes, never rendered:
     /// an attachment of `application/octet-stream`, `nosniff`; and each
     /// read and download is audited before anything is opened.
+    /// The retention never deletes on a read that left a bulletin out: a
+    /// list cut at its limit or a record that does not read is refused
+    /// before the audit entry and before the purge, as a failed read is (a
+    /// 503). A fleet past the view's enclave limit does not stop it: the
+    /// keep list names no enclave.
+    #[test]
+    fn the_retention_refuses_a_reading_that_left_a_bulletin_out() {
+        use crate::rest::tcb_bulletins::Reading;
+        assert_eq!(purge_refusal(&Reading::default()), None);
+        assert_eq!(purge_refusal(&Reading { truncated: true, bulletins_cut: false, records_unreadable: 0 }), None);
+        let cut = purge_refusal(&Reading { truncated: true, bulletins_cut: true, records_unreadable: 0 }).expect("a refusal");
+        assert!(cut.contains("cut at its limit: true") && cut.contains("nothing purged"), "{cut}");
+        let unreadable =
+            purge_refusal(&Reading { truncated: false, bulletins_cut: false, records_unreadable: 2 }).expect("a refusal");
+        assert!(unreadable.contains("records unreadable: 2"), "{unreadable}");
+
+        let src = include_str!("tcb_captures.rs");
+        let handler = &src[src.find("async fn purge(").expect("the handler")..];
+        let handler = &handler[..handler.find("\n}\n").expect("its end")];
+        assert!(handler.contains("tcb_bulletins::load_reading(&state.db)"), "the reading is kept");
+        let refusal = handler.find("if let Some(why) = purge_refusal(&reading) {").expect("the refusal");
+        assert!(handler[refusal..].starts_with(
+            "if let Some(why) = purge_refusal(&reading) {\n        return crate::rest::read_unavailable(\"bulletin records\", &why);"
+        ));
+        assert!(refusal < handler.find(".require(capture_entry(").expect("the entry"), "refused before the entry");
+        assert!(refusal < handler.find("PURGE_SQL").expect("the purge"), "refused before anything is deleted");
+    }
+
     #[test]
     fn tcb_posture_q9d_a_download_is_an_attachment_audited_first() {
         let src = include_str!("tcb_captures.rs");
