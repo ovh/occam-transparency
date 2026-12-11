@@ -716,6 +716,11 @@ pub struct PurgeRequest {
     /// Purge although an enclave attested within the last hour.
     #[serde(default)]
     pub force_recent: bool,
+    /// The tenant's OKMS keys are gone (mode `delete` only): its audit
+    /// trail, which nothing can open any more, is deleted instead of
+    /// archived, once audit-svc has OKMS confirm that every key is absent.
+    #[serde(default)]
+    pub acknowledge_keys_lost: bool,
 }
 
 /// One stored job.
@@ -745,10 +750,37 @@ pub struct JobRow {
     pub updated_at: chrono::DateTime<chrono::Utc>,
     /// When it ended.
     pub finished_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// The request acknowledged that the tenant's OKMS keys are gone.
+    pub keys_lost_acknowledged: bool,
 }
 
 const JOB_COLUMNS: &str = "id, tenant_id, mode, state, step, steps, last_error, attempts, \
-     requested_by, created_at, updated_at, finished_at";
+     requested_by, created_at, updated_at, finished_at, keys_lost_acknowledged";
+
+/// The refusal of `acknowledge_keys_lost`, or `None`: only with mode
+/// `delete` (an archive keeps the trail, which needs the keys), and never
+/// different from the running job's own (a job keeps what it was started
+/// with).
+#[must_use]
+pub fn keys_lost_refusal(
+    mode: PurgeMode,
+    acknowledge_keys_lost: bool,
+    running_acknowledged: Option<bool>,
+) -> Option<(StatusCode, String)> {
+    if acknowledge_keys_lost && mode != PurgeMode::Delete {
+        return Some((
+            StatusCode::BAD_REQUEST,
+            "acknowledge_keys_lost is accepted with mode delete only".to_owned(),
+        ));
+    }
+    match running_acknowledged {
+        Some(running) if running != acknowledge_keys_lost => Some((
+            StatusCode::CONFLICT,
+            format!("The running purge of this tenant was started with acknowledge_keys_lost={running}: wait for it"),
+        )),
+        _ => None,
+    }
+}
 
 /// The answer describing a job: every step of its mode, with its state.
 #[must_use]
@@ -795,6 +827,7 @@ pub fn job_view(job: &JobRow) -> serde_json::Value {
         "created_at": job.created_at.to_rfc3339(),
         "updated_at": job.updated_at.to_rfc3339(),
         "finished_at": job.finished_at.map(|t| t.to_rfc3339()),
+        "keys_lost_acknowledged": job.keys_lost_acknowledged,
     })
 }
 
@@ -850,10 +883,20 @@ async fn start_purge(
         };
         return error_response(status, code, &why);
     }
+    if let Some((status, why)) = keys_lost_refusal(req.mode, req.acknowledge_keys_lost, None) {
+        return error_response(status, OccamErrorCode::ValidationFailed, &why);
+    }
     // The same mode running: this request is a repetition, answered with it.
     if facts.running == Some(req.mode) {
         return match newest_job(&state, tenant_id).await {
-            Ok(Some(job)) => (StatusCode::OK, Json(job_view(&job))).into_response(),
+            Ok(Some(job)) => {
+                if let Some((status, why)) =
+                    keys_lost_refusal(req.mode, req.acknowledge_keys_lost, Some(job.keys_lost_acknowledged))
+                {
+                    return error_response(status, OccamErrorCode::PolicyViolation, &why);
+                }
+                (StatusCode::OK, Json(job_view(&job))).into_response()
+            }
             Ok(None) => crate::rest::read_unavailable("tenant's purge job", &"no job"),
             Err(e) => crate::rest::read_unavailable("tenant's purge job", &e),
         };
@@ -868,10 +911,11 @@ async fn start_purge(
             action: AuditAction::TenantPurgeRequested,
             enclave_id: None,
             details_plaintext: format!(
-                "Tenant purge requested: id={tenant_id} name={} mode={} force_recent={}",
+                "Tenant purge requested: id={tenant_id} name={} mode={} force_recent={} acknowledge_keys_lost={}",
                 facts.name,
                 req.mode.as_str(),
-                req.force_recent
+                req.force_recent,
+                req.acknowledge_keys_lost
             )
             .into_bytes(),
         })
@@ -880,34 +924,7 @@ async fn start_purge(
     {
         return crate::rest::audit_unavailable();
     }
-    // A failed job of this mode is resumed at its step; else a new one.
-    let resumed: Result<Option<JobRow>, sqlx::Error> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "UPDATE tenant_purge_jobs SET state = 'running', last_error = NULL, attempts = 0, \
-         lease_until = NULL, updated_at = NOW(), force_recent = force_recent OR $3 \
-         WHERE id = (SELECT id FROM tenant_purge_jobs WHERE tenant_id = $1 AND mode = $2 \
-                     AND state = 'failed' ORDER BY created_at DESC LIMIT 1) \
-         RETURNING {JOB_COLUMNS}"
-    )))
-    .bind(tenant_id)
-    .bind(req.mode.as_str())
-    .bind(req.force_recent)
-    .fetch_optional(&state.db)
-    .await;
-    let job = match resumed {
-        Ok(Some(job)) => Ok(job),
-        Ok(None) => sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "INSERT INTO tenant_purge_jobs (tenant_id, mode, step, force_recent, requested_by) \
-             VALUES ($1, $2, $3, $4, $5) RETURNING {JOB_COLUMNS}"
-        )))
-        .bind(tenant_id)
-        .bind(req.mode.as_str())
-        .bind(Step::SoftDelete.as_str())
-        .bind(req.force_recent)
-        .bind(&actor.id)
-        .fetch_one(&state.db)
-        .await,
-        Err(e) => Err(e),
-    };
+    let job = write_job(&state, tenant_id, &req, &actor.id).await;
     match job {
         Ok(job) => {
             tracing::warn!(%tenant_id, mode = req.mode.as_str(), job = %job.id, "tenant purge started");
@@ -927,6 +944,48 @@ async fn start_purge(
                 "The purge job could not be written: nothing was purged",
             )
         }
+    }
+}
+
+/// The job a purge request runs: a failed job of its mode, started with the
+/// same acknowledgement, resumed at its step; else a new one.
+async fn write_job(
+    state: &AppState,
+    tenant_id: Uuid,
+    req: &PurgeRequest,
+    actor_id: &str,
+) -> Result<JobRow, sqlx::Error> {
+    // A failed job of this mode, started with the same acknowledgement, is
+    // resumed at its step; else a new one (a job keeps what it was started
+    // with).
+    let resumed: Result<Option<JobRow>, sqlx::Error> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "UPDATE tenant_purge_jobs SET state = 'running', last_error = NULL, attempts = 0, \
+         lease_until = NULL, updated_at = NOW(), force_recent = force_recent OR $3 \
+         WHERE id = (SELECT id FROM tenant_purge_jobs WHERE tenant_id = $1 AND mode = $2 \
+                     AND state = 'failed' AND keys_lost_acknowledged = $4 ORDER BY created_at DESC LIMIT 1) \
+         RETURNING {JOB_COLUMNS}"
+    )))
+    .bind(tenant_id)
+    .bind(req.mode.as_str())
+    .bind(req.force_recent)
+    .bind(req.acknowledge_keys_lost)
+    .fetch_optional(&state.db)
+    .await;
+    match resumed {
+        Ok(Some(job)) => Ok(job),
+        Ok(None) => sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO tenant_purge_jobs (tenant_id, mode, step, force_recent, requested_by, keys_lost_acknowledged) \
+             VALUES ($1, $2, $3, $4, $5, $6) RETURNING {JOB_COLUMNS}"
+        )))
+        .bind(tenant_id)
+        .bind(req.mode.as_str())
+        .bind(Step::SoftDelete.as_str())
+        .bind(req.force_recent)
+        .bind(actor_id)
+        .bind(req.acknowledge_keys_lost)
+        .fetch_one(&state.db)
+        .await,
+        Err(e) => Err(e),
     }
 }
 
@@ -1178,15 +1237,21 @@ fn step_entry(state: &AppState, job: &JobRow, actor: &AuditActor, what: &str) ->
 }
 
 /// An entry under the tenant itself (the steps before its trail is
-/// archived), as the route that acts on one item writes it.
+/// archived), as the route that acts on one item writes it; under the system
+/// tenant when the job acknowledged the tenant's keys lost, since nothing
+/// could seal it under the tenant (the details name the tenant either way).
 fn tenant_entry(job: &JobRow, actor: &AuditActor, action: AuditAction, details: String) -> AuditEntry {
     AuditEntry {
-        tenant_id: job.tenant_id,
+        tenant_id: if job.keys_lost_acknowledged { SYSTEM_TENANT_ID } else { job.tenant_id },
         actor: actor.kind.clone(),
         actor_id: actor.id.clone(),
         action,
         enclave_id: None,
-        details_plaintext: format!("{details} tenant_purged=true").into_bytes(),
+        details_plaintext: if job.keys_lost_acknowledged {
+            format!("{details} tenant_purged=true tenant={} keys_lost=true", job.tenant_id).into_bytes()
+        } else {
+            format!("{details} tenant_purged=true").into_bytes()
+        },
     }
 }
 
@@ -1328,7 +1393,7 @@ async fn run_step(
         }
         Step::ArchiveAudit => {
             require(state, step_entry(state, job, actor, "step=archive_audit")).await?;
-            archive_audit(state, tenant).await
+            archive_audit(state, tenant, job.keys_lost_acknowledged).await
         }
         Step::DestroyKeys => {
             require(state, step_entry(state, job, actor, "step=destroy_keys")).await?;
@@ -1369,8 +1434,8 @@ async fn run_step(
 }
 
 /// audit-svc archives the tenant's trail ([`Step::ArchiveAudit`]).
-async fn archive_audit(state: &AppState, tenant: Uuid) -> Result<StepOutcome, StepError> {
-    let url = format!("{}/internal/tenants/{tenant}/audit-archive", state.audit_svc_url);
+async fn archive_audit(state: &AppState, tenant: Uuid, keys_lost: bool) -> Result<StepOutcome, StepError> {
+    let url = archive_url(&state.audit_svc_url, tenant, keys_lost);
     let answer = state
         .http_client
         .post(&url)
@@ -1388,10 +1453,24 @@ async fn archive_audit(state: &AppState, tenant: Uuid) -> Result<StepOutcome, St
     let rows = data.get("rows_resealed").and_then(serde_json::Value::as_i64).unwrap_or(0);
     let keys = data.get("data_keys").and_then(serde_json::Value::as_i64).unwrap_or(0);
     let chain = data.get("chain_key").and_then(serde_json::Value::as_bool).unwrap_or(false);
+    if keys_lost {
+        return Ok(StepOutcome {
+            count: 0,
+            detail: "audit trail deleted: the tenant's OKMS keys were gone, OKMS confirmed each absent".to_owned(),
+        });
+    }
     Ok(StepOutcome {
         count: rows,
         detail: format!("audit trail archived: {rows} format-1 entries re-sealed, {keys} data key(s), chain key {chain}"),
     })
+}
+
+/// audit-svc's archive route for a tenant, `?keys_lost=true` when the job
+/// acknowledged the tenant's keys lost (the trail deleted, not archived).
+#[must_use]
+pub fn archive_url(audit_svc_url: &str, tenant: Uuid, keys_lost: bool) -> String {
+    let base = format!("{audit_svc_url}/internal/tenants/{tenant}/audit-archive");
+    if keys_lost { format!("{base}?keys_lost=true") } else { base }
 }
 
 /// The tenant's keys destroyed ([`Step::DestroyKeys`]): only once its audit
@@ -1607,7 +1686,12 @@ mod tests {
     }
 
     fn body() -> PurgeRequest {
-        PurgeRequest { mode: PurgeMode::Archive, confirm_name: "acme".to_owned(), force_recent: false }
+        PurgeRequest {
+            mode: PurgeMode::Archive,
+            confirm_name: "acme".to_owned(),
+            force_recent: false,
+            acknowledge_keys_lost: false,
+        }
     }
 
     /// Only an administrator reads an inventory, a job or starts a purge;
@@ -1753,6 +1837,60 @@ mod tests {
         assert!(kind_sql("SELECT 1").contains("count(*) OVER ()"));
     }
 
+    fn job(keys_lost_acknowledged: bool) -> JobRow {
+        let now = chrono::Utc::now();
+        JobRow {
+            id: Uuid::nil(),
+            tenant_id: T,
+            mode: "delete".to_owned(),
+            state: "running".to_owned(),
+            step: "revoke_certificates".to_owned(),
+            steps: serde_json::json!({}),
+            last_error: None,
+            attempts: 0,
+            requested_by: "op".to_owned(),
+            created_at: now,
+            updated_at: now,
+            finished_at: None,
+            keys_lost_acknowledged,
+        }
+    }
+
+    #[test]
+    fn keys_lost_is_accepted_with_delete_only_and_as_the_running_job_has_it() {
+        let refused = keys_lost_refusal(PurgeMode::Archive, true, None);
+        assert_eq!(refused.map(|(s, _)| s), Some(StatusCode::BAD_REQUEST), "an archive needs the keys");
+        assert!(keys_lost_refusal(PurgeMode::Archive, false, None).is_none());
+        assert!(keys_lost_refusal(PurgeMode::Delete, true, None).is_none());
+        assert!(keys_lost_refusal(PurgeMode::Delete, true, Some(true)).is_none());
+        assert!(keys_lost_refusal(PurgeMode::Delete, false, Some(false)).is_none());
+        for (asked, running) in [(true, false), (false, true)] {
+            let refused = keys_lost_refusal(PurgeMode::Delete, asked, Some(running));
+            assert_eq!(refused.map(|(s, _)| s), Some(StatusCode::CONFLICT), "{asked} against {running}");
+        }
+    }
+
+    #[test]
+    fn with_keys_lost_a_tenant_entry_is_filed_under_the_system_tenant_and_names_the_tenant() {
+        let actor = AuditActor { kind: ActorType::Admin, id: "op".to_owned() };
+        let plain = tenant_entry(&job(false), &actor, AuditAction::SecretDeleted, "secret:x".to_owned());
+        assert_eq!(plain.tenant_id, T);
+        assert_eq!(plain.details_plaintext, b"secret:x tenant_purged=true".to_vec());
+        let lost = tenant_entry(&job(true), &actor, AuditAction::SecretDeleted, "secret:x".to_owned());
+        assert_eq!(lost.tenant_id, SYSTEM_TENANT_ID, "nothing seals under the tenant's lost keys");
+        assert_eq!(
+            String::from_utf8(lost.details_plaintext).unwrap(),
+            format!("secret:x tenant_purged=true tenant={T} keys_lost=true")
+        );
+    }
+
+    #[test]
+    fn the_archive_call_asks_for_the_deletion_only_when_the_job_acknowledged_it() {
+        let t = Uuid::nil();
+        assert_eq!(archive_url("http://a", t, false), format!("http://a/internal/tenants/{t}/audit-archive"));
+        assert_eq!(archive_url("http://a", t, true), format!("http://a/internal/tenants/{t}/audit-archive?keys_lost=true"));
+    }
+
     #[test]
     fn a_job_view_names_every_step_of_its_mode() {
         let now = chrono::Utc::now();
@@ -1769,6 +1907,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             finished_at: None,
+            keys_lost_acknowledged: false,
         };
         let view = job_view(&job);
         let steps = view["steps"].as_array().unwrap();

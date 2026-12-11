@@ -642,9 +642,32 @@ async fn purge_audit(
 async fn archive_tenant_audit(
     State(state): State<Arc<AppState>>,
     Path(tenant_id): Path<Uuid>,
+    Query(query): Query<ArchiveQuery>,
 ) -> axum::response::Response {
     let request_id = Uuid::new_v4();
     let (pool, kms, region) = state.audit_engine.archive_parts();
+    if query.keys_lost {
+        // A tenant whose OKMS keys are gone (the user's decision of
+        // 2026-12-11): its trail is deleted, never archived, and only when
+        // OKMS answers that every one of its keys is absent.
+        return match archive::archive_lost_keys(pool, state.audit_engine.purge_pool(), kms, tenant_id).await {
+            Ok(outcome) => (
+                StatusCode::OK,
+                Json(serde_json::json!({"data": outcome, "request_id": request_id})),
+            )
+                .into_response(),
+            Err(archive::ArchiveError::NoTenant) => {
+                archive_answer(StatusCode::NOT_FOUND, "no such tenant", request_id)
+            }
+            Err(e @ (archive::ArchiveError::NotDeleted(_) | archive::ArchiveError::KeysPresent(_))) => {
+                archive_answer(StatusCode::CONFLICT, &e.to_string(), request_id)
+            }
+            Err(e) => {
+                tracing::error!(%request_id, %tenant_id, error = %e, "lost keys: the tenant's audit trail is not deleted");
+                archive_answer(StatusCode::SERVICE_UNAVAILABLE, &e.to_string(), request_id)
+            }
+        };
+    }
     // The system tenant's key of THIS deployment's region (`OCCAM_REGION`),
     // the region api-gw gives the system tenant and its keys at its start
     // (`provision_system_tenant`), and the only one the reader opens an
@@ -667,6 +690,14 @@ async fn archive_tenant_audit(
             archive_answer(StatusCode::SERVICE_UNAVAILABLE, &e.to_string(), request_id)
         }
     }
+}
+
+/// The archive route's query: `keys_lost=true` for a tenant whose OKMS
+/// keys are gone ([`archive::archive_lost_keys`]).
+#[derive(Debug, Default, serde::Deserialize)]
+struct ArchiveQuery {
+    #[serde(default)]
+    keys_lost: bool,
 }
 
 /// An archive's refusal, `{"error", "request_id"}` as every answer here.

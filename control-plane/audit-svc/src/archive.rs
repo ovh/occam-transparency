@@ -130,6 +130,9 @@ pub struct Outcome {
     pub chain_key: bool,
     /// The mark was there already: nothing was done.
     pub already_complete: bool,
+    /// The trail was deleted, not archived: the tenant's keys were gone
+    /// ([`archive_lost_keys`]).
+    pub keys_lost: bool,
 }
 
 /// Why an archive did not complete. Nothing is marked on any of these.
@@ -157,6 +160,13 @@ pub enum ArchiveError {
     /// this deployment's region ([`sealer_refusal`]): not opened.
     #[error("{0}: refused, the archive is sealed by the system tenant only")]
     Sealer(String),
+    /// A lost-keys deletion found one of the tenant's keys in OKMS: the
+    /// trail can be archived, so nothing is deleted.
+    #[error("the key {0} exists in OKMS: the trail is archived, not deleted")]
+    KeysPresent(String),
+    /// This replica holds no connection as the audit purge role.
+    #[error("no connection as the audit purge role on this replica")]
+    NoPurgeRole,
 }
 
 /// What is left to archive, or `None` when nothing is (the mark may be
@@ -507,14 +517,8 @@ pub async fn archive_tenant(
     if status != ARCHIVABLE_STATUS || tenant_id == SYSTEM_TENANT_ID {
         return Err(ArchiveError::NotDeleted(status));
     }
-    let marked: Option<(i64, i32, bool)> = sqlx::query_as(
-        "SELECT rows_resealed, data_keys, chain_key FROM audit_tenant_archives WHERE tenant_id = $1",
-    )
-    .bind(tenant_id)
-    .fetch_optional(pool)
-    .await?;
-    if let Some((rows_resealed, data_keys, chain_key)) = marked {
-        return Ok(Outcome { rows_resealed, data_keys, chain_key, already_complete: true });
+    if let Some(done) = marked(pool, tenant_id).await? {
+        return Ok(done);
     }
 
     // 1. Format-1 entries, under the tenant's data key of the current epoch
@@ -650,12 +654,111 @@ async fn mark_if_complete(
         .execute(&mut *conn)
         .await?;
     tracing::warn!(%tenant_id, rows_resealed, data_keys, chain_key = has_chain_key, "audit trail archived under the system tenant's key");
-    Ok(Outcome { rows_resealed, data_keys, chain_key: has_chain_key, already_complete: false })
+    Ok(Outcome { rows_resealed, data_keys, chain_key: has_chain_key, already_complete: false, keys_lost: false })
+}
+
+/// The archive mark of a tenant, as an outcome found done.
+async fn marked(pool: &sqlx::PgPool, tenant_id: Uuid) -> Result<Option<Outcome>, ArchiveError> {
+    let row: Option<(i64, i32, bool, bool)> = sqlx::query_as(
+        "SELECT rows_resealed, data_keys, chain_key, keys_lost FROM audit_tenant_archives WHERE tenant_id = $1",
+    )
+    .bind(tenant_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(rows_resealed, data_keys, chain_key, keys_lost)| Outcome {
+        rows_resealed,
+        data_keys,
+        chain_key,
+        already_complete: true,
+        keys_lost,
+    }))
+}
+
+/// The call that deletes a trail whose keys are lost, as the audit purge
+/// role (the database function's guards: a deleted tenant, a running delete
+/// job that acknowledged the lost keys, no archive mark yet).
+pub const KEYS_LOST_PURGE_SQL: &str = "SELECT purged_table, purged FROM audit_keys_lost_purge($1::uuid)";
+
+/// What OKMS answered for each key a lost-keys deletion needs absent: the
+/// refusal, or `None` when every one is positively absent. One rule, read
+/// by [`archive_lost_keys`]: a key that exists means the trail can still be
+/// archived, and an OKMS error is no proof of absence.
+#[must_use]
+pub fn lost_keys_refusal(answers: Vec<(String, Result<bool, String>)>) -> Option<ArchiveError> {
+    for (name, answer) in answers {
+        match answer {
+            Ok(false) => {}
+            Ok(true) => return Some(ArchiveError::KeysPresent(name)),
+            Err(e) => return Some(ArchiveError::Kms(format!("{name}: {e}"))),
+        }
+    }
+    None
+}
+
+/// Deletes the audit trail of a deleted tenant whose OKMS keys are gone (the
+/// user's decision of 2026-12-11), instead of archiving it, which would need
+/// them. Only when OKMS answers that the tenant's encryption key, its audit
+/// HMAC key and the key its chain row names are all absent; then the
+/// database function, as the audit purge role, deletes the trail and writes
+/// the mark with `keys_lost`, so that api-gw's purge proceeds.
+///
+/// # Errors
+///
+/// [`ArchiveError`]: nothing is deleted on any of these.
+pub async fn archive_lost_keys(
+    pool: &sqlx::PgPool,
+    purge_pool: Option<&sqlx::PgPool>,
+    kms: &dyn KmsClient,
+    tenant_id: Uuid,
+) -> Result<Outcome, ArchiveError> {
+    let tenant: Option<(String, String)> =
+        sqlx::query_as(TENANT_SQL).bind(tenant_id).fetch_optional(pool).await?;
+    let Some((status, region)) = tenant else {
+        return Err(ArchiveError::NoTenant);
+    };
+    if status != ARCHIVABLE_STATUS || tenant_id == SYSTEM_TENANT_ID {
+        return Err(ArchiveError::NotDeleted(status));
+    }
+    if let Some(done) = marked(pool, tenant_id).await? {
+        return Ok(done);
+    }
+    let mut keys = vec![
+        KeyRef::tenant_encryption_in(tenant_id, &region),
+        KeyRef::audit_hmac_in(tenant_id, &region),
+    ];
+    let chain_ref: Option<String> = sqlx::query_scalar("SELECT key_ref FROM audit_chain_keys WHERE tenant_id = $1")
+        .bind(tenant_id)
+        .fetch_optional(pool)
+        .await?;
+    if let Some(name) = chain_ref {
+        keys.push(KeyRef::from_name(name));
+    }
+    let mut answers = Vec::with_capacity(keys.len());
+    for key in &keys {
+        answers.push((key.as_str().to_owned(), kms.key_exists(key).await.map_err(|e| e.to_string())));
+    }
+    if let Some(refusal) = lost_keys_refusal(answers) {
+        return Err(refusal);
+    }
+    let purge_pool = purge_pool.ok_or(ArchiveError::NoPurgeRole)?;
+    let purged: Vec<(String, i64)> = sqlx::query_as(KEYS_LOST_PURGE_SQL).bind(tenant_id).fetch_all(purge_pool).await?;
+    tracing::warn!(%tenant_id, ?purged, "audit trail DELETED: the tenant's OKMS keys are gone, nothing could archive it");
+    Ok(Outcome { rows_resealed: 0, data_keys: 0, chain_key: false, already_complete: false, keys_lost: true })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_trail_is_deleted_only_when_okms_says_every_key_absent() {
+        let absent = |n: &str| (n.to_owned(), Ok(false));
+        assert!(lost_keys_refusal(vec![absent("enc"), absent("hmac")]).is_none());
+        let present = lost_keys_refusal(vec![absent("enc"), ("hmac".to_owned(), Ok(true))]);
+        assert!(matches!(present, Some(ArchiveError::KeysPresent(ref n)) if n == "hmac"), "{present:?}");
+        let unknown = lost_keys_refusal(vec![("enc".to_owned(), Err("503".to_owned())), absent("hmac")]);
+        assert!(matches!(unknown, Some(ArchiveError::Kms(_))), "an OKMS error is no proof of absence: {unknown:?}");
+    }
     use occam_shared::kms_client::EncryptingMockKmsClient;
 
     #[test]

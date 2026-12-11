@@ -514,6 +514,12 @@ impl PgAuditLogEngine {
         (&self.pool, &*self.kms, &self.region)
     }
 
+    /// The connection as the audit purge role, `None` on a replica without
+    /// its credential (a lost-keys deletion then refuses).
+    pub const fn purge_pool(&self) -> Option<&PgPool> {
+        self.purge_pool.as_ref()
+    }
+
     /// Creates a new PG-backed audit log engine.
     pub fn new(kms: Arc<dyn KmsClient>, pool: PgPool, region: String) -> Self {
         Self {
@@ -2865,6 +2871,145 @@ mod audit_purge_role_pg {
             .connect(url)
             .await
             .expect("connects")
+    }
+
+    /// A trail whose keys are lost (2026-12-11): deleted only by the audit
+    /// purge role, only for a deleted tenant whose running delete job
+    /// acknowledged the lost keys, and marked so that the purge proceeds.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL: set OCCAM_TEST_DATABASE_URL, see the module docs"]
+    #[allow(clippy::too_many_lines, reason = "one database, every guard of the function in turn")]
+    async fn pg_a_trail_whose_keys_are_lost_is_deleted_only_as_acknowledged() {
+        let url = std::env::var("OCCAM_TEST_DATABASE_URL")
+            .expect("OCCAM_TEST_DATABASE_URL: this test was asked for and has no database");
+        let name = format!("occam_keyslost_{}", Uuid::new_v4().simple());
+        let admin = PgPoolOptions::new().max_connections(1).connect(&url).await.expect("connects");
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}"))).execute(&admin).await.expect("a database");
+        let base = url.rsplit_once('/').map_or(url.as_str(), |(b, _)| b).to_owned();
+        let db_url = format!("{base}/{name}");
+        let pool = PgPoolOptions::new().max_connections(1).connect(&db_url).await.expect("connects");
+        for stmt in occam_shared::schema_fixture::ddl(SCHEMA) {
+            sqlx::query(sqlx::AssertSqlSafe(&*stmt)).execute(&pool).await.unwrap_or_else(|e| panic!("{e}: {stmt}"));
+        }
+        let role_block = piece(
+            "DO $$\nBEGIN\n    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'occam_audit_purge')",
+            "END $$;",
+        );
+        if let Err(e) = sqlx::raw_sql(sqlx::AssertSqlSafe(&*role_block)).execute(&pool).await {
+            let code = e.as_database_error().and_then(|d| d.code().map(std::borrow::Cow::into_owned));
+            assert!(matches!(code.as_deref(), Some("42710" | "23505")), "the role: {e}");
+        }
+        sqlx::raw_sql(sqlx::AssertSqlSafe(&*piece("CREATE OR REPLACE FUNCTION audit_keys_lost_purge(p_tenant UUID)", "$$;")))
+            .execute(&pool)
+            .await
+            .expect("the function");
+        let app = format!("{name}_app");
+        let purger = format!("{name}_purge");
+        for stmt in [
+            format!("CREATE ROLE {app} NOLOGIN"),
+            format!("CREATE ROLE {purger} NOLOGIN IN ROLE occam_audit_purge"),
+            format!("GRANT SELECT ON ALL TABLES IN SCHEMA public TO {app}, {purger}"),
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(&*stmt)).execute(&pool).await.unwrap_or_else(|e| panic!("{e}: {stmt}"));
+        }
+        let grants = piece("REVOKE ALL ON FUNCTION audit_keys_lost_purge(UUID) FROM PUBLIC;", "END $$;");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(&*grants)).execute(&pool).await.expect("the function's grants");
+
+        let tenant = Uuid::new_v4();
+        let s = tenant.simple().to_string();
+        sqlx::query(
+            "INSERT INTO tenants (id, name, home_region, encryption_key_ref, pki_ca_key_ref, status) \
+             VALUES ($1, $2, 'eu-west-gra', $3, $4, 'active')",
+        )
+        .bind(tenant)
+        .bind(format!("t-{s}"))
+        .bind(format!("T_{s}_ENC"))
+        .bind(format!("T_{s}_PKI"))
+        .execute(&pool)
+        .await
+        .expect("the tenant");
+        for action in ["enclave.revoked", "attestation.completed"] {
+            sqlx::query(
+                "INSERT INTO audit_log (tenant_id, actor_type, actor_id, action, details_enc, \
+                 details_size, prev_hmac, hmac, region) \
+                 VALUES ($1, 'admin', 'a', $2, '\\x00', 1, '\\x00', '\\x00', 'eu-west-gra')",
+            )
+            .bind(tenant)
+            .bind(action)
+            .execute(&pool)
+            .await
+            .expect("an entry");
+        }
+        sqlx::query("INSERT INTO audit_chain_keys (tenant_id, key_ref, wrapped_key) VALUES ($1, $2, '\\x00')")
+            .bind(tenant)
+            .bind(format!("T_eu-west-gra_{}_HMAC", &s[..8]))
+            .execute(&pool)
+            .await
+            .expect("a chain key");
+        let left = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT (SELECT count(*) FROM audit_log WHERE tenant_id = $1) \
+                      + (SELECT count(*) FROM audit_chain_keys WHERE tenant_id = $1)",
+            )
+            .bind(tenant)
+            .fetch_one(&pool)
+            .await
+            .expect("a count")
+        };
+        let kms = MockKmsClient::new();
+        let as_purger = pool_as(&db_url, &purger).await;
+        let as_app = pool_as(&db_url, &app).await;
+
+        // An active tenant: refused before OKMS is asked.
+        let refused = crate::archive::archive_lost_keys(&pool, Some(&as_purger), &kms, tenant).await;
+        assert!(matches!(refused, Err(crate::archive::ArchiveError::NotDeleted(_))), "{refused:?}");
+        sqlx::query("UPDATE tenants SET status = 'deleted' WHERE id = $1").bind(tenant).execute(&pool).await.expect("deleted");
+
+        // No running delete job that acknowledged the lost keys: the function refuses.
+        let refused = crate::archive::archive_lost_keys(&pool, Some(&as_purger), &kms, tenant).await;
+        assert!(refused.is_err(), "deleted without an acknowledged job: {refused:?}");
+        sqlx::query(
+            "INSERT INTO tenant_purge_jobs (tenant_id, mode, step, requested_by, keys_lost_acknowledged) \
+             VALUES ($1, 'delete', 'archive_audit', 'op', false)",
+        )
+        .bind(tenant)
+        .execute(&pool)
+        .await
+        .expect("a job");
+        let refused = crate::archive::archive_lost_keys(&pool, Some(&as_purger), &kms, tenant).await;
+        assert!(refused.is_err(), "deleted under a job that did not acknowledge: {refused:?}");
+        sqlx::query("UPDATE tenant_purge_jobs SET keys_lost_acknowledged = true WHERE tenant_id = $1")
+            .bind(tenant)
+            .execute(&pool)
+            .await
+            .expect("acknowledged");
+
+        // Not as a service role, nor without the purge role's connection.
+        let refused = crate::archive::archive_lost_keys(&pool, Some(&as_app), &kms, tenant).await;
+        assert!(refused.is_err(), "deleted as the service role: {refused:?}");
+        let refused = crate::archive::archive_lost_keys(&pool, None, &kms, tenant).await;
+        assert!(matches!(refused, Err(crate::archive::ArchiveError::NoPurgeRole)), "{refused:?}");
+        assert_eq!(left().await, 3, "a refusal deleted something");
+
+        // As the purge role, under the acknowledged job: deleted and marked.
+        let done = crate::archive::archive_lost_keys(&pool, Some(&as_purger), &kms, tenant).await.expect("deleted");
+        assert!(done.keys_lost && !done.already_complete);
+        assert_eq!(left().await, 0, "the trail or the chain key stayed");
+        let mark: bool = sqlx::query_scalar("SELECT keys_lost FROM audit_tenant_archives WHERE tenant_id = $1")
+            .bind(tenant)
+            .fetch_one(&pool)
+            .await
+            .expect("the mark");
+        assert!(mark);
+        let again = crate::archive::archive_lost_keys(&pool, Some(&as_purger), &kms, tenant).await.expect("again");
+        assert!(again.already_complete && again.keys_lost);
+
+        drop((as_purger, as_app, pool));
+        let _ = sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE {name} WITH (FORCE)"))).execute(&admin).await;
+        for role in [&app, &purger] {
+            let _ = sqlx::query(sqlx::AssertSqlSafe(format!("DROP OWNED BY {role}"))).execute(&admin).await;
+            let _ = sqlx::query(sqlx::AssertSqlSafe(format!("DROP ROLE IF EXISTS {role}"))).execute(&admin).await;
+        }
     }
 
     #[tokio::test]
