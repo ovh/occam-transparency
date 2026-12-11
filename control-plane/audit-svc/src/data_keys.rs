@@ -343,40 +343,32 @@ mod destroyed_key_tests {
 
 #[cfg(test)]
 mod grants {
-    const SCHEMA: &str = include_str!("../../database/occam_database.sql");
+    const SCHEMA: &str = occam_shared::schema_fixture::SCHEMA;
 
-    /// `occam` may read and insert a data key, and nothing else: the claim is
-    /// `DO NOTHING`, and an upsert needs UPDATE, which `occam` must not hold -
-    /// replacing a key would strand every entry sealed under it (the
-    /// 2026-09-27 signature regression was an upsert against such a grant).
+    /// audit-svc's role may read and insert a data key, and update its
+    /// wrapped bytes alone (a key's rebinding): the claim is `DO NOTHING`, and
+    /// an upsert needs a table-wide UPDATE, which no role holds - replacing a
+    /// key would strand every entry sealed under it (the 2026-09-27
+    /// signature regression was an upsert against such a grant).
     #[test]
-    fn occam_may_only_select_and_insert_data_keys() {
-        assert!(SCHEMA.contains("GRANT SELECT, INSERT ON audit_data_keys TO occam;"));
-        assert_eq!(SCHEMA.matches(" ON audit_data_keys TO occam;").count(), 1);
+    fn audit_svc_may_only_select_and_insert_data_keys() {
+        use occam_shared::schema_fixture::{granted, grantees, set};
+        assert_eq!(grantees(SCHEMA, "audit_data_keys"), set(&["occam_audit"]));
+        assert_eq!(granted(SCHEMA, "occam_audit", "audit_data_keys"), set(&["SELECT", "INSERT", "UPDATE(wrapped_dek)"]));
         assert!(super::CLAIM_DATA_KEY.contains("ON CONFLICT (tenant_id, key_epoch) DO NOTHING"));
         assert!(!super::CLAIM_DATA_KEY.contains("DO UPDATE"));
-        let created = SCHEMA
-            .find("CREATE TABLE IF NOT EXISTS audit_data_keys (")
-            .expect("audit_data_keys is created");
-        let granted = SCHEMA
-            .find("GRANT SELECT, INSERT ON audit_data_keys TO occam;")
-            .expect("audit_data_keys is granted");
-        assert!(created < granted, "a GRANT before its CREATE stops a fresh initdb");
     }
 
-    /// The rows written before the envelope read as format 1, on a fresh
-    /// install and on a live database alike, and nothing re-seals them:
-    /// `audit_log` rewrites every UPDATE to nothing, and the chain MAC covers
-    /// the ciphertext.
+    /// A row written without a format reads as format 1, and nothing
+    /// re-seals one: `audit_log` rewrites every UPDATE to nothing, and the
+    /// chain MAC covers the ciphertext.
     #[test]
-    fn existing_rows_converge_as_format_one_and_are_never_updated() {
-        for line in [
-            "ADD COLUMN IF NOT EXISTS details_format SMALLINT NOT NULL DEFAULT 1",
-            "ADD COLUMN IF NOT EXISTS details_key_epoch INTEGER",
-            "CREATE RULE no_update_audit AS ON UPDATE TO audit_log DO INSTEAD NOTHING;",
-        ] {
-            assert!(SCHEMA.contains(line), "{line}");
+    fn existing_rows_read_as_format_one_and_are_never_updated() {
+        let table = occam_shared::schema_fixture::create_table(SCHEMA, "audit_log");
+        for line in ["    details_format smallint DEFAULT 1 NOT NULL,", "    details_key_epoch integer,"] {
+            assert!(table.lines().any(|l| l == line), "{line}");
         }
+        assert!(SCHEMA.contains("CREATE RULE no_update_audit AS\n    ON UPDATE TO audit_log DO INSTEAD NOTHING;"));
     }
 }
 

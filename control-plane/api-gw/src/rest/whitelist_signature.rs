@@ -928,8 +928,12 @@ mod key_chain_insert_tests {
     #[test]
     fn a_whitelist_key_is_inserted_never_upserted() {
         assert!(!super::WHITELIST_KEY_INSERT.contains("ON CONFLICT"));
-        let schema = include_str!("../../../database/occam_database.sql");
-        assert!(schema.contains("GRANT SELECT, INSERT ON whitelist_keys TO occam;"));
+        let schema = occam_shared::schema_fixture::SCHEMA;
+        for role in occam_shared::schema_fixture::grantees(schema, "whitelist_keys") {
+            let held = occam_shared::schema_fixture::granted(schema, &role, "whitelist_keys");
+            assert!(!held.iter().any(|p| p.starts_with("UPDATE") || p == "DELETE"), "{role}: {held:?}");
+        }
+        assert!(occam_shared::schema_fixture::granted(schema, "occam_api_gw", "whitelist_keys").contains("INSERT"));
     }
 }
 

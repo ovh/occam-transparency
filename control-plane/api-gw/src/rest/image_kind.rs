@@ -65,7 +65,7 @@ const INSERT_SQL: &str = concat!(
 
 /// The schema's grant on the table, as the tests hold it.
 #[cfg(test)]
-const GRANT: &str = "GRANT SELECT, INSERT ON policy_image_kinds TO occam;";
+const GRANT: &str = "GRANT SELECT,INSERT ON TABLE policy_image_kinds TO occam_api_gw;";
 
 /// The answer of both routes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -322,14 +322,14 @@ mod tests {
     #[test]
     fn the_statements_need_no_more_than_the_grant() {
         assert!(INSERT_SQL.contains("ON CONFLICT DO NOTHING") && !INSERT_SQL.contains("DO UPDATE"));
-        let schema = include_str!("../../../database/occam_database.sql");
+        let schema = occam_shared::schema_fixture::SCHEMA;
         let granted: Vec<&str> = schema
             .lines()
             .map(str::trim)
-            .filter(|l| l.starts_with("GRANT") && l.contains(" ON policy_image_kinds "))
+            .filter(|l| l.starts_with("GRANT") && l.contains(" ON TABLE policy_image_kinds "))
             .collect();
-        // S-DBROLES: and api-gw's own role, the same privileges, no more.
-        assert_eq!(granted, [GRANT, "GRANT SELECT, INSERT ON policy_image_kinds TO occam_api_gw;"]);
+        // S-DBROLES: api-gw's own role alone, SELECT and INSERT, no more.
+        assert_eq!(granted, [GRANT]);
         let src = include_str!("image_kind.rs").replace("\r\n", "\n");
         let h = src.find("async fn declare_image_kind(").expect("the handler");
         let d = &src[h..];
@@ -397,7 +397,7 @@ mod pg_integration {
     use occam_shared::enclave_role::EnclaveRole;
     use sqlx::postgres::PgPoolOptions;
 
-    const SCHEMA: &str = include_str!("../../../database/occam_database.sql");
+    const SCHEMA: &str = occam_shared::schema_fixture::SCHEMA;
     const NODE: &str = "N_occam-image-0123456789ab-89abcdef_7ae8d0156fe927a1f7fe4cab0c0f88ac";
 
     async fn fixture() -> sqlx::PgPool {

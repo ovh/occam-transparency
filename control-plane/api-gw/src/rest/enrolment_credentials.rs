@@ -1019,16 +1019,16 @@ mod tests {
         );
     }
 
-    /// The one-way revocation, as written: only the two columns `occam` may
-    /// update, and never a revoked row again.
+    /// The one-way revocation, as written: only the two columns api-gw's role
+    /// may update for it, and never a revoked row again.
     #[test]
     fn the_revocation_writes_only_granted_columns_and_never_twice() {
         assert!(CREDENTIAL_REVOKE_UPDATE.contains("SET revoked_at = NOW(), revoked_by = $2"));
         assert!(CREDENTIAL_REVOKE_UPDATE.contains("AND revoked_at IS NULL"));
-        let schema = include_str!("../../../database/occam_database.sql");
-        assert!(schema.contains(
-            "GRANT UPDATE (nodes_admitted, last_used_at, revoked_at, revoked_by, tenant_signature) ON enrolment_credentials TO occam;"
-        ));
+        let schema = occam_shared::schema_fixture::SCHEMA;
+        let held = occam_shared::schema_fixture::granted(schema, "occam_api_gw", "enrolment_credentials");
+        assert!(held.contains("UPDATE(revoked_at)") && held.contains("UPDATE(revoked_by)"), "{held:?}");
+        assert!(!held.contains("UPDATE"), "a table-wide UPDATE: {held:?}");
     }
 
     /// Another tenant's policy is not found, never readable; an

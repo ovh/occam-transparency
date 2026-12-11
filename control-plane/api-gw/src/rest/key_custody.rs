@@ -290,24 +290,23 @@ mod tests {
         assert!(CUSTODY_SQL.contains("FROM unnest($1::uuid[])"));
     }
 
-    /// Both tables the query reads are readable by `occam`: the schema's
-    /// grants, read out of the schema file.
+    /// Every table the query reads is readable by api-gw's role: the
+    /// schema's grants, read out of the migration.
     #[test]
-    fn the_query_reads_only_tables_occam_may_select() {
-        let schema = include_str!("../../../database/occam_database.sql");
-        for grant in [
-            "GRANT SELECT, INSERT ON policy_key_modes TO occam;",
-            "GRANT SELECT, INSERT ON policy_key_mode_supersessions TO occam;",
-            "GRANT SELECT, INSERT, UPDATE, DELETE ON released_secrets TO occam;",
-        ] {
-            assert!(schema.contains(grant), "{grant}");
+    fn the_query_reads_only_tables_api_gw_may_select() {
+        let schema = occam_shared::schema_fixture::SCHEMA;
+        for table in ["policies", "policy_key_modes", "policy_key_mode_supersessions", "released_secrets"] {
+            assert!(
+                occam_shared::schema_fixture::granted(schema, "occam_api_gw", table).contains("SELECT"),
+                "{table}"
+            );
         }
     }
 }
 
 /// [`CUSTODY_SQL`] against PostgreSQL: two temporary tables, which shadow
 /// the schema's in this session, so the test needs no tenant or policy (the
-/// grants are held by `the_query_reads_only_tables_occam_may_select`).
+/// grants are held by `the_query_reads_only_tables_api_gw_may_select`).
 /// Run with
 /// `cargo test -p occam-api-gw --bins -- --ignored key_custody::pg_integration`.
 #[cfg(test)]

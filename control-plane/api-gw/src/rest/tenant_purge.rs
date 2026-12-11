@@ -1097,8 +1097,8 @@ pub const CLAIM_SQL: &str = "UPDATE tenant_purge_jobs SET lease_until = NOW() + 
                  AND (lease_until IS NULL OR lease_until < NOW()) \
                  AND NOT (step = ANY($2)) \
                  ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED) \
-     RETURNING id, tenant_id, mode, state, step, steps, last_error, attempts, requested_by, \
-               created_at, updated_at, finished_at";
+     RETURNING id, tenant_id, mode, state, step, steps, last_error, attempts, \
+     requested_by, created_at, updated_at, finished_at, keys_lost_acknowledged";
 
 /// Runs the purge jobs on this replica, forever: one at a time, a step at a
 /// time, every five seconds when idle.
@@ -1659,6 +1659,18 @@ mod claim_tests {
         let body = source.split("\nmod claim_tests").next().unwrap_or_default();
         assert_eq!(body.matches("return Err(StepError::Wait(").count(), 2, "the steps that wait");
         assert!(CLAIM_SQL.contains("AND NOT (step = ANY($2))"));
+        // The claim returns what a job row is read with: a column of
+        // `JOB_COLUMNS` missing from its RETURNING stopped every claim in
+        // production on 2026-12-11 ("no column found for name:
+        // keys_lost_acknowledged"), the jobs left at their first step.
+        let returning = CLAIM_SQL.split("RETURNING").nth(1).unwrap_or_default();
+        let words = |t: &str| {
+            t.split(|c: char| c == ',' || c.is_whitespace())
+                .filter(|w| !w.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(words(returning), words(JOB_COLUMNS), "the claim's RETURNING is JOB_COLUMNS");
         // A step left for another replica is left at once: the replica that
         // leaves it never claims it again, so no minute is owed.
         let wait = body.split("async fn record_wait").nth(1).unwrap_or_default();
@@ -1920,15 +1932,12 @@ mod tests {
     }
 
     /// The function the `delete` mode calls refuses unless the purge has
-    /// reached it, and `occam` gains no DELETE on an append-only table.
+    /// reached it, and no service role holds DELETE on an append-only table.
     #[test]
     fn the_rows_go_only_through_the_guarded_function() {
-        const SCHEMA: &str = include_str!("../../../database/occam_database.sql");
-        let body = SCHEMA
-            .split("CREATE OR REPLACE FUNCTION tenant_purge_rows(p_tenant UUID)")
-            .nth(1)
-            .and_then(|r| r.split("$$;").next())
-            .expect("the function");
+        use occam_shared::schema_fixture::{function, granted, grantees, set};
+        const SCHEMA: &str = occam_shared::schema_fixture::SCHEMA;
+        let body = function(SCHEMA, "tenant_purge_rows");
         for guard in [
             "t.status = 'deleted'",
             "audit_tenant_archives",
@@ -1939,32 +1948,40 @@ mod tests {
         }
         assert!(!body.contains("DELETE FROM public.audit_log"), "the audit log is kept");
         assert!(!body.contains("DELETE FROM public.tenants "), "the row is kept");
-        assert!(SCHEMA.contains("SECURITY DEFINER\nSET search_path = pg_catalog, public, pg_temp\nAS $$\nDECLARE")
-            || SCHEMA.contains("SECURITY DEFINER\r\nSET search_path = pg_catalog, public, pg_temp\r\nAS $$\r\nDECLARE"));
-        assert!(SCHEMA.contains("GRANT SELECT, INSERT, UPDATE ON tenant_purge_jobs TO occam;"));
+        assert!(
+            body.contains("SECURITY DEFINER\n    SET search_path TO 'pg_catalog', 'public', 'pg_temp'\n    AS $$\nDECLARE"),
+            "{body}"
+        );
+        assert_eq!(granted(SCHEMA, "occam_api_gw", "tenant_purge_jobs"), set(&["SELECT", "INSERT", "UPDATE"]));
         for table in ["revocation_list", "whitelist_signatures", "policy_set_signatures", "release_receipts", "enrolment_credentials"] {
-            assert!(!SCHEMA.contains(&format!("DELETE ON {table} TO occam")), "{table}");
+            for role in grantees(SCHEMA, table) {
+                assert!(!granted(SCHEMA, &role, table).contains("DELETE"), "{role} may delete from {table}");
+            }
         }
     }
 
     /// S-PURGEGUARD (2026-11-07): the function runs for the purge role
-    /// alone, `occam` loses EXECUTE, the function checks the session's role
-    /// itself, and nothing that proves a revocation or holds a floor is
+    /// alone (PUBLIC's EXECUTE revoked, no service role granted it), the
+    /// function checks the session's role itself, its record is written by
+    /// it alone, and nothing that proves a revocation or holds a floor is
     /// among what it deletes.
     #[test]
     fn the_purge_role_alone_runs_it_and_the_proofs_stay() {
-        const SCHEMA: &str = include_str!("../../../database/occam_database.sql");
-        let schema = SCHEMA.replace("\r\n", "\n");
-        let body = schema
-            .split("CREATE OR REPLACE FUNCTION tenant_purge_rows(p_tenant UUID)")
-            .nth(1)
-            .and_then(|r| r.split("$$;").next())
-            .expect("the function");
+        const SCHEMA: &str = occam_shared::schema_fixture::SCHEMA;
+        let body = occam_shared::schema_fixture::function(SCHEMA, "tenant_purge_rows");
         assert!(body.contains("IF NOT pg_has_role(session_user, 'occam_purge', 'MEMBER') THEN"));
-        assert!(!schema.contains("GRANT EXECUTE ON FUNCTION tenant_purge_rows(UUID) TO occam;"));
-        assert!(schema.contains("REVOKE EXECUTE ON FUNCTION tenant_purge_rows(UUID) FROM occam;"));
-        assert!(schema.contains("GRANT EXECUTE ON FUNCTION tenant_purge_rows(UUID) TO occam_purge;"));
-        assert!(schema.contains("GRANT SELECT ON tenant_row_purges TO occam;"));
+        let on_it: Vec<String> = occam_shared::schema_fixture::statements(SCHEMA)
+            .into_iter()
+            .filter(|s| (s.starts_with("GRANT ") || s.starts_with("REVOKE ")) && s.contains(" ON FUNCTION tenant_purge_rows("))
+            .collect();
+        assert_eq!(
+            on_it,
+            [
+                "REVOKE ALL ON FUNCTION tenant_purge_rows(p_tenant uuid) FROM PUBLIC;",
+                "GRANT ALL ON FUNCTION tenant_purge_rows(p_tenant uuid) TO occam_purge;",
+            ]
+        );
+        assert!(occam_shared::schema_fixture::grantees(SCHEMA, "tenant_row_purges").is_empty());
         for kept in [
             "revocation_list",
             "node_revocations",
@@ -1987,16 +2004,17 @@ mod tests {
     /// the guard.
     #[test]
     fn every_definer_function_qualifies_its_relations_and_lists_pg_temp_last() {
-        const SCHEMA: &str = include_str!("../../../database/occam_database.sql");
-        let schema = SCHEMA.replace("\r\n", "\n");
+        const SCHEMA: &str = occam_shared::schema_fixture::SCHEMA;
         let mut found = 0;
-        for (at, _) in schema.match_indices("\nSECURITY DEFINER\n") {
+        for function in occam_shared::schema_fixture::statements(SCHEMA)
+            .into_iter()
+            .filter(|s| s.starts_with("CREATE FUNCTION ") && s.contains(" SECURITY DEFINER\n"))
+        {
             found += 1;
-            let rest = &schema[at..];
-            let body_end = rest.find("$$;").expect("the function ends");
-            let head = &rest[..rest.find("AS $$").expect("its body")];
-            assert!(head.contains("SET search_path = pg_catalog, public, pg_temp\n"), "{head}");
-            let body = &rest[..body_end];
+            let at = function.find("AS $$").expect("its body");
+            let head = &function[..at];
+            assert!(head.contains("SET search_path TO 'pg_catalog', 'public', 'pg_temp'\n"), "{head}");
+            let body = &function[at..];
             // A common table expression's name is not a relation of a schema.
             let ctes: Vec<String> = body
                 .match_indices("WITH ")
@@ -2064,16 +2082,14 @@ mod pg_integration {
     use super::*;
     use sqlx::postgres::PgPoolOptions;
 
-    const SCHEMA: &str = include_str!("../../../database/occam_database.sql");
+    const SCHEMA: &str = occam_shared::schema_fixture::SCHEMA;
 
-    /// The text of the schema from `start` to the end of the statement that
-    /// ends with `end`.
-    fn piece(start: &str, end: &str) -> String {
-        let schema = SCHEMA.replace("\r\n", "\n");
-        let from = schema.find(start).unwrap_or_else(|| panic!("{start}"));
-        let rest = &schema[from..];
-        let to = rest.find(end).unwrap_or_else(|| panic!("{end}")) + end.len();
-        rest[..to].to_owned()
+    /// The migration's statement that starts with `head`.
+    fn piece(head: &str) -> String {
+        occam_shared::schema_fixture::statements(SCHEMA)
+            .into_iter()
+            .find(|s| s.starts_with(head))
+            .unwrap_or_else(|| panic!("{head}"))
     }
 
     async fn fixture() -> (sqlx::PgPool, sqlx::PgPool, String) {
@@ -2094,22 +2110,24 @@ mod pg_integration {
                 .await
                 .unwrap_or_else(|e| panic!("applying `{}...`: {e}", &stmt[..60.min(stmt.len())]));
         }
-        // The purge role, cluster-wide: tests running at once race on its
-        // creation, and the loser's duplicate is the role existing.
-        let role_block = piece(
-            "DO $$\nBEGIN\n    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'occam_purge')",
-            "END $$;",
+        // The purge role, cluster-wide, as the admin migration creates it:
+        // tests running at once race on its creation, and the loser's
+        // duplicate is the role existing.
+        let role = occam_shared::schema_fixture::statements(occam_shared::schema_fixture::ADMIN)
+            .into_iter()
+            .find(|s| s.starts_with("CREATE ROLE occam_purge "))
+            .expect("the admin migration creates the purge role");
+        let role_block = format!(
+            "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'occam_purge') THEN {role} END IF; END $$"
         );
         if let Err(e) = sqlx::raw_sql(sqlx::AssertSqlSafe(&*role_block)).execute(&pool).await {
             let code = e.as_database_error().and_then(|d| d.code().map(std::borrow::Cow::into_owned));
             assert!(matches!(code.as_deref(), Some("42710" | "23505")), "the purge role: {e}");
         }
         for block in [
-            piece("DO $$\nBEGIN\n    -- `revocation_list` outlives the enclave.", "END\n$$;"),
-            piece("DO $$\nBEGIN\n    ALTER TABLE tenants ADD COLUMN IF NOT EXISTS purge_mode TEXT;", "END\n$$;"),
-            piece("CREATE OR REPLACE FUNCTION tenants_purge_is_final()", "$$;"),
-            piece("CREATE TRIGGER trg_tenants_purge_is_final", "tenants_purge_is_final();"),
-            piece("CREATE OR REPLACE FUNCTION tenant_purge_rows(p_tenant UUID)", "$$;"),
+            piece("CREATE FUNCTION tenants_purge_is_final()"),
+            piece("CREATE TRIGGER trg_tenants_purge_is_final "),
+            piece("CREATE FUNCTION tenant_purge_rows("),
         ] {
             sqlx::raw_sql(sqlx::AssertSqlSafe(&*block)).execute(&pool).await.unwrap_or_else(|e| panic!("{e}: {block}"));
         }
@@ -2238,10 +2256,11 @@ mod pg_integration {
         }
     }
 
-    /// S-PURGEGUARD (2026-11-07): `occam`, holding exactly the schema's
-    /// grants, writes every one of the guard's four facts and still deletes
-    /// nothing: no EXECUTE, and with EXECUTE granted back by mistake the
-    /// function refuses its session. A login member of `occam_purge` (what
+    /// S-PURGEGUARD (2026-11-07): a role holding exactly api-gw's and
+    /// audit-svc's grants on the four tables of the guard (the services
+    /// together, the legacy `occam` of before) writes every one of its four
+    /// facts and still deletes nothing: no EXECUTE, and with EXECUTE granted
+    /// back by mistake the function refuses its session. A login member of `occam_purge` (what
     /// api-gw's pods connect as) deletes, the proofs stay, and the run is
     /// recorded under its name.
     #[tokio::test]
@@ -2252,39 +2271,23 @@ mod pg_integration {
         seed_proofs(&pool, tenant).await;
         let app = format!("{name}_app");
         let purger = format!("{name}_purge");
-        let function_grants = piece(
-            "REVOKE ALL ON FUNCTION tenant_purge_rows(UUID) FROM PUBLIC;\nDO $$",
-            "END $$;",
-        )
-        .replace("'occam'", &format!("'{app}'"))
-        .replace(" occam;", &format!(" {app};"));
         let mut setup = vec![
             format!("CREATE ROLE {app} NOLOGIN"),
             format!("CREATE ROLE {purger} NOLOGIN IN ROLE occam_purge"),
         ];
-        for grant in [
-            "GRANT SELECT, INSERT, UPDATE, DELETE ON tenants TO occam;",
-            "GRANT SELECT, INSERT, UPDATE, DELETE ON kms_keys TO occam;",
-            "GRANT SELECT, INSERT ON audit_tenant_archives TO occam;",
-            "GRANT SELECT, INSERT, UPDATE ON tenant_purge_jobs TO occam;",
-        ] {
-            assert!(SCHEMA.contains(grant), "the schema lacks {grant}");
-            setup.push(grant.replace("TO occam;", &format!("TO {app}")));
+        let guarded = ["tenants", "kms_keys", "audit_tenant_archives", "tenant_purge_jobs"];
+        for service in ["occam_api_gw", "occam_audit"] {
+            setup.extend(occam_shared::schema_fixture::grant_statements(SCHEMA, service, &guarded, &app));
         }
+        // The function's own grants, as the migration writes them: PUBLIC's
+        // EXECUTE revoked, the purge role's granted.
+        setup.push(piece("REVOKE ALL ON FUNCTION tenant_purge_rows("));
+        setup.push(piece("GRANT ALL ON FUNCTION tenant_purge_rows("));
         for stmt in &setup {
-            sqlx::query(sqlx::AssertSqlSafe(stmt.as_str())).execute(&pool).await.unwrap_or_else(|e| panic!("{e}: {stmt}"));
+            sqlx::query(sqlx::AssertSqlSafe(stmt.trim_end_matches(';'))).execute(&pool).await.unwrap_or_else(|e| panic!("{e}: {stmt}"));
         }
-        sqlx::raw_sql(sqlx::AssertSqlSafe(&*function_grants)).execute(&pool).await.expect("the function's grants");
-        // The purge record's grants, the schema's own block, `occam` played
-        // by this test's role: what it grants is what the role can write.
-        let schema = SCHEMA.replace("\r\n", "\n");
-        let grant_at = schema.find("GRANT SELECT ON tenant_row_purges TO occam;").expect("the record's grant");
-        let block_at = schema[..grant_at].rfind("DO $$").expect("its DO block");
-        let block_end = grant_at + schema[grant_at..].find("END $$;").expect("its end") + "END $$;".len();
-        let record_grants = schema[block_at..block_end]
-            .replace("'occam'", &format!("'{app}'"))
-            .replace(" occam;", &format!(" {app};"));
-        sqlx::raw_sql(sqlx::AssertSqlSafe(&*record_grants)).execute(&pool).await.expect("the purge record's grants");
+        // The purge record: no service role holds anything on it, so this
+        // test's role holds nothing either.
         let mut conn = pool.acquire().await.expect("a connection");
         sqlx::query(sqlx::AssertSqlSafe(format!("SET SESSION AUTHORIZATION {app}"))).execute(&mut *conn).await.expect("as occam");
         stage_the_four_facts(&mut conn, tenant).await;

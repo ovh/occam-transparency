@@ -35,7 +35,7 @@
 //!
 //! # Storage
 //!
-//! PostgreSQL, `published_firmware`; `occam_database.sql` says why. The
+//! PostgreSQL, `published_firmware`; its COMMENT in the schema says why. The
 //! public API is served by the decision-plane guests as well as by the pods,
 //! and the database is the one store both reach. A row is written once but
 //! for its `profiles` column, by grant; since 2026-11-28 api-gw may delete
@@ -179,15 +179,13 @@ const PUBLISH_INSERT: &str = concat!(
 const PROFILES_UPDATE: &str =
     "UPDATE published_firmware SET profiles = $2 WHERE sha256 = $1";
 
-/// The schema's grants on the table, as the tests hold them: the legacy
-/// `occam` role's, then api-gw's own (S-DBROLES), DELETE api-gw's alone
-/// (FW-RETIRE, 2026-11-28).
+/// The schema's grants on the table, as the migration writes them and the
+/// tests hold them: api-gw's role alone (S-DBROLES), DELETE included
+/// (FW-RETIRE, 2026-11-28), UPDATE on the profiles only.
 #[cfg(test)]
-const GRANTS: [&str; 4] = [
-    "GRANT SELECT, INSERT ON published_firmware TO occam;",
-    "GRANT UPDATE (profiles) ON published_firmware TO occam;",
-    "GRANT SELECT, INSERT, DELETE ON published_firmware TO occam_api_gw;",
-    "GRANT UPDATE (profiles) ON published_firmware TO occam_api_gw;",
+const GRANTS: [&str; 2] = [
+    "GRANT SELECT,INSERT,DELETE ON TABLE published_firmware TO occam_api_gw;",
+    "GRANT UPDATE(profiles) ON TABLE published_firmware TO occam_api_gw;",
 ];
 
 /// One published firmware, as `GET /.well-known/firmware` lists it.
@@ -1135,8 +1133,8 @@ mod tests {
             assert!(!valid_name(bad), "{bad:?}");
         }
         assert!(valid_name(&"a".repeat(NAME_MAX)));
-        let schema = include_str!("../../../database/occam_database.sql");
-        assert!(schema.contains("CHECK (name ~ '^[a-z0-9][a-z0-9._-]{0,63}$')"));
+        let schema = occam_shared::schema_fixture::SCHEMA;
+        assert!(schema.contains("CHECK ((name ~ '^[a-z0-9][a-z0-9._-]{0,63}$'::text))"));
     }
 
     /// A good query parses, its profiles sorted and each once.
@@ -1341,14 +1339,13 @@ mod tests {
         assert!(PUBLISH_INSERT.contains("ON CONFLICT DO NOTHING"));
         assert!(!PUBLISH_INSERT.contains("DO UPDATE"));
         assert!(PROFILES_UPDATE.starts_with("UPDATE published_firmware SET profiles = $2 WHERE"));
-        let schema = include_str!("../../../database/occam_database.sql");
+        let schema = occam_shared::schema_fixture::SCHEMA;
         let granted: Vec<&str> = schema
             .lines()
             .map(str::trim)
-            .filter(|l| l.starts_with("GRANT") && l.contains(" ON published_firmware "))
+            .filter(|l| l.starts_with("GRANT") && l.contains(" ON TABLE published_firmware "))
             .collect();
-        // S-DBROLES: and api-gw's own role, which alone may delete.
-        assert_eq!(granted, GRANTS, "exactly these grants, DELETE api-gw's alone");
+        assert_eq!(granted, GRANTS, "exactly these grants, api-gw's alone");
     }
 
     /// The entry is the system tenant's and names the firmware, never its bytes.
@@ -1523,15 +1520,12 @@ mod pg_integration {
     use super::*;
     use sqlx::postgres::PgPoolOptions;
 
-    const SCHEMA_SQL: &str = include_str!("../../../database/occam_database.sql");
+    const SCHEMA_SQL: &str = occam_shared::schema_fixture::SCHEMA;
 
-    /// The table's CREATE TABLE, exactly as the schema file writes it.
-    fn create_table() -> String {
-        let start = SCHEMA_SQL
-            .find("CREATE TABLE IF NOT EXISTS published_firmware (")
-            .expect("the table is in the schema");
-        let end = SCHEMA_SQL[start..].find(");").expect("the statement is closed") + start + 2;
-        SCHEMA_SQL[start..end].to_owned()
+    /// The table, its keys and its indexes, exactly as the migration writes
+    /// them.
+    fn create_table() -> Vec<String> {
+        occam_shared::schema_fixture::table_ddl(SCHEMA_SQL, "published_firmware")
     }
 
     async fn run(conn: &mut sqlx::PgConnection, statement: &str) {
@@ -1569,11 +1563,13 @@ mod pg_integration {
         let mut conn = pool.acquire().await.expect("a connection");
         run(&mut conn, &format!("CREATE SCHEMA {scratch}")).await;
         run(&mut conn, &format!("SET search_path TO {scratch}")).await;
-        run(&mut conn, &create_table()).await;
+        for statement in create_table() {
+            run(&mut conn, &statement).await;
+        }
         run(&mut conn, &format!("CREATE ROLE {scratch} NOLOGIN")).await;
         run(&mut conn, &format!("GRANT USAGE ON SCHEMA {scratch} TO {scratch}")).await;
-        for grant in &GRANTS[..2] {
-            run(&mut conn, &grant.replace("TO occam;", &format!("TO {scratch}"))).await;
+        for grant in &GRANTS {
+            run(&mut conn, &grant.replace("TO occam_api_gw;", &format!("TO {scratch}"))).await;
         }
         run(&mut conn, &format!("SET ROLE {scratch}")).await;
         let outcome = exercise(&mut conn).await;
@@ -1627,14 +1623,12 @@ mod pg_integration {
         if existing.len() != 1 || updated.rows_affected() != 1 {
             return Err(format!("pre-read {existing:?}, profiles updated {}", updated.rows_affected()));
         }
-        for forbidden in [
-            "UPDATE published_firmware SET version = 'x'",
-            "DELETE FROM published_firmware",
-        ] {
-            match sqlx::query(forbidden).execute(&mut *conn).await {
-                Err(e) if e.to_string().contains("permission denied") => {}
-                other => return Err(format!("{forbidden}: {other:?}, not a permission error")),
-            }
+        // DELETE is api-gw's (FW-RETIRE): only a column outside the profiles
+        // is refused.
+        let forbidden = "UPDATE published_firmware SET version = 'x'";
+        match sqlx::query(forbidden).execute(&mut *conn).await {
+            Err(e) if e.to_string().contains("permission denied") => {}
+            other => return Err(format!("{forbidden}: {other:?}, not a permission error")),
         }
         Ok(())
     }

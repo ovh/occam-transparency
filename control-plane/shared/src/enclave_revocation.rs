@@ -492,7 +492,7 @@ pub async fn would_revoke(
 mod tests {
     use super::*;
 
-    const SCHEMA: &str = include_str!("../../database/occam_database.sql");
+    const SCHEMA: &str = crate::schema_fixture::SCHEMA;
 
     fn at(secs: i64) -> DateTime<Utc> {
         DateTime::from_timestamp(secs, 0).expect("a representable instant")
@@ -578,34 +578,37 @@ mod tests {
         assert!(WOULD_REVOKE.contains("t.id = $1 AND t.status = 'active'"), "{WOULD_REVOKE}");
     }
 
-    /// The bounds `check_setting` and `is_due` apply are the schema's CHECK,
-    /// in the CREATE and in the convergence block, and the predicate's.
+    /// The bounds `check_setting` and `is_due` apply are the schema's CHECK
+    /// and the predicate's.
     #[test]
     fn the_bounds_are_the_schemas_and_the_predicates() {
-        let normalised = SCHEMA.split_whitespace().collect::<Vec<_>>().join(" ");
+        let tenants = crate::schema_fixture::create_table(SCHEMA, "tenants");
         let check = format!(
-            "CHECK (auto_revoke_stale_after_secs IS NULL OR auto_revoke_stale_after_secs BETWEEN {AUTO_REVOKE_MIN_SECS} AND {AUTO_REVOKE_MAX_SECS})"
+            "CHECK (((auto_revoke_stale_after_secs IS NULL) OR ((auto_revoke_stale_after_secs >= {AUTO_REVOKE_MIN_SECS}) AND (auto_revoke_stale_after_secs <= {AUTO_REVOKE_MAX_SECS}))))"
         );
-        assert_eq!(normalised.matches(check.as_str()).count(), 2, "the CREATE and the convergence block");
-        assert!(normalised.contains("ADD COLUMN IF NOT EXISTS auto_revoke_stale_after_secs INTEGER;"));
+        assert_eq!(tenants.matches(check.as_str()).count(), 1, "{check}");
+        assert!(tenants.contains("\n    auto_revoke_stale_after_secs integer,\n"), "a nullable integer");
         assert!(stale_too_long!("$1").contains(&format!(
             "BETWEEN {AUTO_REVOKE_MIN_SECS} AND {AUTO_REVOKE_MAX_SECS} "
         )));
     }
 
-    /// What the statements read and write, against the grants: a test run as
-    /// the superuser cannot see a missing one.
+    /// What the statements read and write, against the grants of api-gw's
+    /// role, which runs the sweep: a test run as the superuser cannot see a
+    /// missing one.
     #[test]
     fn the_statements_need_no_more_than_the_grants() {
-        for grant in [
-            "GRANT SELECT, INSERT, UPDATE, DELETE ON enclaves TO occam;",
-            "GRANT SELECT, INSERT, UPDATE, DELETE ON tenants TO occam;",
-            "GRANT SELECT, INSERT, UPDATE, DELETE ON attestation_records TO occam;",
-            "GRANT SELECT, INSERT ON revocation_list TO occam;",
+        use crate::schema_fixture::{granted, set};
+        for (table, needed) in [
+            ("enclaves", &["SELECT", "UPDATE"][..]),
+            ("tenants", &["SELECT"][..]),
+            ("attestation_records", &["SELECT"][..]),
+            ("revocation_list", &["SELECT", "INSERT"][..]),
             // The trigger's INSERT of the revoked node.
-            "GRANT SELECT, INSERT, UPDATE ON node_revocations TO occam;",
+            ("node_revocations", &["SELECT", "INSERT", "UPDATE"][..]),
         ] {
-            assert!(SCHEMA.contains(grant), "the schema lacks {grant}");
+            let held = granted(SCHEMA, "occam_api_gw", table);
+            assert!(held.is_superset(&set(needed)), "occam_api_gw on {table}: {held:?}, needs {needed:?}");
         }
         assert!(BLACKLIST_RESULTS.starts_with("INSERT INTO revocation_list "));
     }
@@ -634,6 +637,6 @@ mod tests {
     #[test]
     fn the_sweeps_reason_is_one_the_list_admits() {
         assert_eq!(RevocationReason::StaleHeartbeat.to_string(), "stale_heartbeat");
-        assert!(SCHEMA.contains("'tcb_revoked', 'stale_heartbeat',"));
+        assert!(crate::schema_fixture::create_table(SCHEMA, "revocation_list").contains("'tcb_revoked'::text, 'stale_heartbeat'::text,"));
     }
 }

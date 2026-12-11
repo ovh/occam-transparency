@@ -3171,7 +3171,7 @@ mod pg_integration {
     use occam_shared::policy_rules::{gpu_policy_of, GpuColumns};
     use sqlx::postgres::PgPoolOptions;
 
-    const SCHEMA: &str = include_str!("../../../database/occam_database.sql");
+    const SCHEMA: &str = occam_shared::schema_fixture::SCHEMA;
 
     async fn fixture() -> (sqlx::PgPool, String) {
         let url = std::env::var("OCCAM_TEST_DATABASE_URL")
@@ -3239,42 +3239,19 @@ mod pg_integration {
         }
     }
 
-    /// TCB-POSTURE P8b: `report` is stored with or without advisories; a
-    /// database converged under P8 (both CHECKs without `report`) is
-    /// converged again by replaying the schema, which then admits it and
-    /// still refuses advisories under `current`, and a second replay changes
-    /// nothing; `attestation_records.posture_compliance` holds an object and
-    /// refuses anything else.
+    /// TCB-POSTURE P8b: `report` is stored with or without advisories, the
+    /// schema still refuses advisories under `current`, and
+    /// `attestation_records.posture_compliance` holds an object and refuses
+    /// anything else. (Until 2026-12-11 it also replayed the convergent
+    /// schema's P8b block over a database as P8 left it; that block went
+    /// with the convergent file, every database being at the target.)
     ///
-    /// To watch it fail: drop the P8b block of the schema's converge, or
-    /// its `'report'` in either CHECK.
+    /// To watch it fail: drop `'report'` from either CHECK in the migration.
     #[tokio::test]
     #[ignore = "needs a PostgreSQL database: set OCCAM_TEST_DATABASE_URL"]
-    async fn pg_integration_tcb_posture_p8b_report_is_stored_converged_and_recorded() {
+    async fn pg_integration_tcb_posture_p8b_report_is_stored_and_recorded() {
         let (pool, schema) = fixture().await;
         let tenant = a_tenant(&pool).await;
-        // The P8b part of the schema's convergence block, as a live database
-        // replays it: the fixture applies tables, indexes and added columns
-        // only (`schema_fixture::ddl`), never a `DO` block.
-        let replay = |pool: sqlx::PgPool| async move {
-            let start = SCHEMA
-                .find("    -- TCB-POSTURE P8b (2026-12-01): `report` admitted by both CHECKs.")
-                .expect("the P8b convergence");
-            let end = start + SCHEMA[start..].find("    -- Only the default moves.").expect("its end");
-            let block = format!("DO $$ BEGIN\n{}END $$", &SCHEMA[start..end]);
-            sqlx::query(sqlx::AssertSqlSafe(block)).execute(&pool).await.expect("the P8b convergence runs");
-        };
-        // A database as P8 left it: both CHECKs without `report`.
-        for stmt in [
-            "ALTER TABLE policies DROP CONSTRAINT policies_tcb_posture_required_mode",
-            "ALTER TABLE policies ADD CONSTRAINT policies_tcb_posture_required_mode \
-             CHECK (tcb_posture_required IN ('none', 'current', 'advisories'))",
-            "ALTER TABLE policies DROP CONSTRAINT policies_tcb_posture_check",
-            "ALTER TABLE policies ADD CONSTRAINT policies_tcb_posture_check \
-             CHECK ((tcb_posture_required = 'advisories') = (cardinality(tcb_posture_advisories) > 0))",
-        ] {
-            sqlx::query(stmt).execute(&pool).await.expect("the P8 form");
-        }
         let post = serde_json::json!({
             "name": "reported", "tee_types": ["SEV_SNP"], "tcb_posture_required": "report",
         });
@@ -3291,31 +3268,6 @@ mod pg_integration {
             .await
         };
         let id = Uuid::new_v4();
-        let Err(refused) = insert(pool.clone(), id, post.clone()).await else {
-            panic!("the P8 CHECK admitted report");
-        };
-        assert!(refused.to_string().contains("policies_tcb_posture_required_mode"), "{refused}");
-
-        replay(pool.clone()).await;
-        let defs: Vec<(String,)> = sqlx::query_as(
-            "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'policies'::regclass \
-             AND conname IN ('policies_tcb_posture_required_mode', 'policies_tcb_posture_check') ORDER BY conname",
-        )
-        .fetch_all(&pool)
-        .await
-        .expect("the CHECKs read");
-        assert_eq!(defs.len(), 2);
-        assert!(defs.iter().all(|(d,)| d.contains("'report'")), "{defs:?}");
-        replay(pool.clone()).await;
-        let again: Vec<(String,)> = sqlx::query_as(
-            "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'policies'::regclass \
-             AND conname IN ('policies_tcb_posture_required_mode', 'policies_tcb_posture_check') ORDER BY conname",
-        )
-        .fetch_all(&pool)
-        .await
-        .expect("the CHECKs read");
-        assert_eq!(again, defs, "a second replay changed a CHECK");
-
         insert(pool.clone(), id, post).await.expect("report stored");
         let read = sqlx::query_as::<_, (String, Vec<String>)>(
             "SELECT tcb_posture_required, tcb_posture_advisories FROM policies WHERE id = $1",

@@ -117,8 +117,8 @@ const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 /// presented, the agent may never have received it (a renewal response lost
 /// on the way back), and revoking the certificate it does hold would lock it
 /// out. Written once - `first_presented_at IS NULL` - and never on a revoked
-/// row. `occam` holds UPDATE on `agent_certificates`
-/// (`GRANT SELECT, INSERT, UPDATE, DELETE ON agent_certificates TO occam;`).
+/// row. api-gw's role holds UPDATE on `agent_certificates` (the schema's
+/// migration).
 const MARK_PRESENTED: &str = "UPDATE agent_certificates SET first_presented_at = NOW() \
      WHERE serial = $1 AND enclave_id = $2 \
      AND first_presented_at IS NULL AND revoked_at IS NULL";
@@ -996,10 +996,9 @@ mod tests {
         ] {
             assert!(sql.contains(clause), "{clause} missing from {sql}");
         }
-        let schema = include_str!("../../../database/occam_database.sql");
-        assert!(schema.contains("GRANT SELECT, INSERT, UPDATE, DELETE ON agent_certificates TO occam;"));
-        assert!(schema.contains(
-            "ALTER TABLE agent_certificates ADD COLUMN IF NOT EXISTS first_presented_at TIMESTAMPTZ;"
-        ));
+        let schema = occam_shared::schema_fixture::SCHEMA;
+        assert!(occam_shared::schema_fixture::granted(schema, "occam_api_gw", "agent_certificates").contains("UPDATE"));
+        assert!(occam_shared::schema_fixture::create_table(schema, "agent_certificates")
+            .contains("\n    first_presented_at timestamp with time zone,\n"));
     }
 }

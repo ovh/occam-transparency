@@ -808,19 +808,21 @@ mod tests {
         }
     }
 
+    /// The archive is appended to: audit-svc's role reads and inserts, the
+    /// one UPDATE it holds is the column a key's rebinding rewrites
+    /// (`audit_key_archive.wrapped`), api-gw reads the marks, and nobody
+    /// holds a table-wide UPDATE or a DELETE.
     #[test]
     fn the_archive_tables_are_append_only_by_grant() {
-        const SCHEMA: &str = include_str!("../../database/occam_database.sql");
-        for line in [
-            "GRANT SELECT, INSERT ON audit_key_archive TO occam;",
-            "GRANT SELECT, INSERT ON audit_details_resealed TO occam;",
-            "GRANT SELECT, INSERT ON audit_tenant_archives TO occam;",
-        ] {
-            assert!(SCHEMA.contains(line), "{line}");
-        }
-        for table in ["audit_key_archive", "audit_details_resealed", "audit_tenant_archives"] {
-            assert_eq!(SCHEMA.matches(&format!(" ON {table} TO occam;")).count(), 1, "{table}");
-        }
+        use occam_shared::schema_fixture::{granted, grantees, set};
+        const SCHEMA: &str = occam_shared::schema_fixture::SCHEMA;
+        assert_eq!(granted(SCHEMA, "occam_audit", "audit_key_archive"), set(&["SELECT", "INSERT", "UPDATE(wrapped)"]));
+        assert_eq!(granted(SCHEMA, "occam_audit", "audit_details_resealed"), set(&["SELECT", "INSERT"]));
+        assert_eq!(granted(SCHEMA, "occam_audit", "audit_tenant_archives"), set(&["SELECT", "INSERT"]));
+        assert_eq!(grantees(SCHEMA, "audit_key_archive"), set(&["occam_audit"]));
+        assert_eq!(grantees(SCHEMA, "audit_details_resealed"), set(&["occam_audit"]));
+        assert_eq!(grantees(SCHEMA, "audit_tenant_archives"), set(&["occam_api_gw", "occam_audit"]));
+        assert_eq!(granted(SCHEMA, "occam_api_gw", "audit_tenant_archives"), set(&["SELECT"]));
         for sql in [INSERT_RESEALED_SQL, INSERT_KEY_SQL, INSERT_MARK_SQL] {
             assert!(sql.contains("DO NOTHING") && !sql.contains("DO UPDATE"), "{sql}");
         }
@@ -872,7 +874,7 @@ mod pg_integration {
     use occam_shared::kms_client::EncryptingMockKmsClient;
     use sqlx::postgres::PgPoolOptions;
 
-    const SCHEMA: &str = include_str!("../../database/occam_database.sql");
+    const SCHEMA: &str = occam_shared::schema_fixture::SCHEMA;
     const REGION: &str = "eu-west-gra";
 
     async fn fixture() -> (sqlx::PgPool, sqlx::PgPool, String) {
@@ -1038,13 +1040,10 @@ mod pg_integration {
     #[ignore = "needs a PostgreSQL: set OCCAM_TEST_DATABASE_URL, see the module docs"]
     async fn pg_a_live_tenant_is_never_read_from_the_archive() {
         let (pool, admin, name) = fixture().await;
-        // The schema's own convergence block for the sealer's CHECK (the
-        // fixture applies DDL, not DO blocks).
-        let schema = SCHEMA.replace("\r\n", "\n");
-        let at = schema.find("WHERE conname = 'audit_key_archive_sealed_by_system'").expect("the CHECK's block");
-        let from = schema[..at].rfind("DO $$").expect("its DO");
-        let to = at + schema[at..].find("END\n$$;").expect("its end") + "END\n$$;".len();
-        sqlx::raw_sql(sqlx::AssertSqlSafe(&schema[from..to])).execute(&pool).await.expect("the sealer's CHECK");
+        // The sealer's CHECK is in the migration's CREATE TABLE, which the
+        // fixture applies.
+        assert!(occam_shared::schema_fixture::create_table(SCHEMA, "audit_key_archive")
+            .contains("CONSTRAINT audit_key_archive_sealed_by_system CHECK "));
         let kms = EncryptingMockKmsClient::new();
         let tenant = Uuid::new_v4();
         let attacker = Uuid::new_v4();

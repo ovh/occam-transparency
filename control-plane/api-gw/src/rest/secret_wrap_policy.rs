@@ -380,30 +380,26 @@ mod pg_integration {
     use super::*;
     use sqlx::postgres::PgPoolOptions;
 
-    const SCHEMA_SQL: &str = include_str!("../../../database/occam_database.sql");
+    const SCHEMA_SQL: &str = occam_shared::schema_fixture::SCHEMA;
 
-    const GRANTS: [&str; 2] = [
-        "GRANT SELECT, INSERT, UPDATE, DELETE ON tenants TO occam;",
-        "GRANT SELECT, INSERT, UPDATE, DELETE ON enclaves TO occam;",
-    ];
+    /// The tables whose grants to api-gw's role the role under test holds.
+    const TABLES: [&str; 2] = ["tenants", "enclaves"];
 
     async fn run(pool: &sqlx::PgPool, sql: &str) {
         sqlx::query(sqlx::AssertSqlSafe(sql)).execute(pool).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
 
-    /// The v2 or v3 requirement's one-way trigger, read out of the schema:
-    /// the fixture's DDL is tables, indexes and added columns only.
+    /// The v2 or v3 requirement's one-way trigger, read out of the
+    /// migration: the fixture's DDL is tables, constraints and indexes only.
     async fn wrap_trigger(admin: &sqlx::PgPool, schema: &str, version: &str) {
-        let start = schema
-            .find(&format!("CREATE OR REPLACE FUNCTION tenants_wrap_{version}_requirement_is_final()"))
-            .expect("the trigger function is in the schema");
-        let body_end = schema[start..].find("$$;").expect("the body ends") + start + 3;
-        let t = schema
-            .find(&format!("CREATE TRIGGER trg_tenants_wrap_{version}_requirement_is_final"))
-            .expect("the trigger is in the schema");
-        let t_end = schema[t..].find(';').expect("the trigger ends") + t;
-        for statement in [&schema[start..body_end], &schema[t..t_end]] {
-            sqlx::query(sqlx::AssertSqlSafe(statement)).execute(admin).await.expect("the trigger applies");
+        let function = occam_shared::schema_fixture::function(schema, &format!("tenants_wrap_{version}_requirement_is_final"));
+        let head = format!("CREATE TRIGGER trg_tenants_wrap_{version}_requirement_is_final ");
+        let trigger = occam_shared::schema_fixture::statements(schema)
+            .into_iter()
+            .find(|s| s.starts_with(&head))
+            .expect("the trigger is in the migration");
+        for statement in [function, trigger] {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(statement)).execute(admin).await.expect("the trigger applies");
         }
     }
 
@@ -448,9 +444,8 @@ mod pg_integration {
         wrap_trigger(&admin, SCHEMA_SQL, "v3").await;
         run(&admin, &format!("CREATE ROLE {scratch} NOLOGIN")).await;
         run(&admin, &format!("GRANT USAGE ON SCHEMA {scratch} TO {scratch}")).await;
-        for grant in GRANTS {
-            assert!(SCHEMA_SQL.contains(grant), "the schema lacks {grant}");
-            run(&admin, &grant.replace("TO occam;", &format!("TO {scratch}"))).await;
+        for grant in occam_shared::schema_fixture::grant_statements(SCHEMA_SQL, "occam_api_gw", &TABLES, &scratch) {
+            run(&admin, &grant).await;
         }
         let tenant = Uuid::new_v4();
         run(&admin, &format!(

@@ -2018,8 +2018,11 @@ mod policy_assignment_tests {
         }
         // The grant the statement and the trigger need, read from the schema
         // rather than assumed: a superuser test run cannot see a grant.
-        let schema = include_str!("../../../database/occam_database.sql");
-        assert!(schema.contains("GRANT SELECT, INSERT, UPDATE ON node_revocations TO occam;"));
+        let schema = occam_shared::schema_fixture::SCHEMA;
+        assert_eq!(
+            occam_shared::schema_fixture::granted(schema, "occam_api_gw", "node_revocations"),
+            occam_shared::schema_fixture::set(&["SELECT", "INSERT", "UPDATE"])
+        );
     }
 
     /// The two audit actions are distinct on the wire.
@@ -2200,7 +2203,7 @@ mod polleak_tests {
     #[ignore = "needs a PostgreSQL: set OCCAM_TEST_DATABASE_URL, see the doc comment"]
     async fn pg_another_tenants_policy_is_a_404_for_a_tenant() {
         use sqlx::postgres::PgPoolOptions;
-        const SCHEMA: &str = include_str!("../../../database/occam_database.sql");
+        const SCHEMA: &str = occam_shared::schema_fixture::SCHEMA;
         let url = std::env::var("OCCAM_TEST_DATABASE_URL")
             .expect("OCCAM_TEST_DATABASE_URL: this test was asked for and has no database");
         let name = format!("occam_polleak_{}", Uuid::new_v4().simple());

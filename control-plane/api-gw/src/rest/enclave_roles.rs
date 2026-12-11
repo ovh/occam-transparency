@@ -262,8 +262,8 @@ mod tests {
         assert!(ROLE_FACTS_SQL.contains("FROM policy_image_kinds k"));
         assert!(ROLE_FACTS_SQL.contains("JOIN policies p ON p.id = k.policy_id AND p.tenant_id = k.tenant_id"));
         assert!(ROLE_FACTS_SQL.contains("WHERE k.tenant_id = ANY($1)"));
-        let schema = include_str!("../../../database/occam_database.sql");
-        assert!(schema.contains("GRANT SELECT, INSERT ON policy_image_kinds TO occam;"));
+        let schema = occam_shared::schema_fixture::SCHEMA;
+        assert!(occam_shared::schema_fixture::granted(schema, "occam_api_gw", "policy_image_kinds").contains("SELECT"));
     }
 
     const CH: &str = "N_occam-image-0123456789ab-89abcdef_7ae8d0156fe927a1f7fe4cab0c0f88ac";
@@ -303,8 +303,8 @@ mod tests {
         assert!(ImageKind::parse(CLOUD_HYPERVISOR_SOURCE).is_none());
         assert!(ENCLAVE_PASSES_SQL.contains("WHERE r.enclave_id = e.id AND r.result = 'pass' AND r.jwt IS NOT NULL"));
         assert!(ENCLAVE_PASSES_SQL.contains("ORDER BY r.attested_at DESC LIMIT 1"));
-        let schema = include_str!("../../../database/occam_database.sql");
-        assert!(schema.contains("GRANT SELECT, INSERT, UPDATE, DELETE ON mrenclave_whitelist TO occam_api_gw;"));
+        let schema = occam_shared::schema_fixture::SCHEMA;
+        assert!(occam_shared::schema_fixture::granted(schema, "occam_api_gw", "mrenclave_whitelist").contains("SELECT"));
     }
 
     /// CH-ROLE: an enclave's measurement is its newest passing result's

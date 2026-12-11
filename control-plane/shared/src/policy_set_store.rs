@@ -1300,7 +1300,7 @@ mod floor_tests {
     };
     use crate::policy_set::PolicySetError;
 
-    const SCHEMA: &str = include_str!("../../database/occam_database.sql");
+    const SCHEMA: &str = crate::schema_fixture::SCHEMA;
 
     fn state(key: bool, epoch: i64, signed: bool, floor: Option<i64>) -> SignatureState {
         SignatureState {
@@ -1347,41 +1347,22 @@ mod floor_tests {
         assert!(matches!(to_verify(state(true, 6, false, Some(5))), Err(LoadError::NotSigned { epoch: 6 })));
     }
 
-    /// The table is append-only for the application's role: exactly these
-    /// grant lines, the REVOKE that converges a database where more was ever
-    /// granted, granted after it is created (a fresh initdb stops on a GRANT
-    /// before its table), and the one statement that writes it needs INSERT
+    /// The table is append-only for the services' roles: the three that
+    /// raise it hold SELECT and INSERT on it and nothing else, nobody else
+    /// holds anything, and the one statement that writes it needs INSERT
     /// alone - an upsert would need UPDATE and be refused live, as the two
     /// signature tables were on 2026-09-27.
     ///
-    /// To watch it fail: grant UPDATE on the table in the schema, or make the
-    /// statement `DO UPDATE`.
+    /// To watch it fail: grant UPDATE on the table in a migration, or make
+    /// the statement `DO UPDATE`.
     #[test]
     fn the_floor_is_append_only_and_its_statement_needs_no_more() {
-        let lines: Vec<&str> = SCHEMA
-            .lines()
-            .map(str::trim)
-            .filter(|l| (l.starts_with("GRANT") || l.starts_with("REVOKE")) && l.contains(" policy_set_epoch_floor "))
-            .collect();
-        assert_eq!(
-            lines,
-            [
-                "GRANT SELECT, INSERT ON policy_set_epoch_floor TO occam;",
-                "REVOKE UPDATE, DELETE, TRUNCATE ON policy_set_epoch_floor FROM occam;",
-                // S-DBROLES: the three services that raise it, the same two
-                // privileges each; the block revokes everything first.
-                "GRANT SELECT, INSERT ON policy_set_epoch_floor TO occam_api_gw;",
-                "GRANT SELECT, INSERT ON policy_set_epoch_floor TO occam_enrollment;",
-                "GRANT SELECT, INSERT ON policy_set_epoch_floor TO occam_policy;",
-            ]
-        );
-        let created = SCHEMA
-            .find("CREATE TABLE IF NOT EXISTS policy_set_epoch_floor (")
-            .expect("the table is created");
-        let granted = SCHEMA
-            .find("GRANT SELECT, INSERT ON policy_set_epoch_floor TO occam;")
-            .expect("the table is granted");
-        assert!(created < granted, "granted before it is created");
+        use crate::schema_fixture::{granted, grantees, set};
+        let raisers = ["occam_api_gw", "occam_enrollment", "occam_policy"];
+        assert_eq!(grantees(SCHEMA, "policy_set_epoch_floor"), set(&raisers));
+        for role in raisers {
+            assert_eq!(granted(SCHEMA, role, "policy_set_epoch_floor"), set(&["SELECT", "INSERT"]), "{role}");
+        }
         assert!(EPOCH_FLOOR_INSERT.starts_with("INSERT INTO policy_set_epoch_floor (tenant_id, epoch) VALUES"));
         assert!(EPOCH_FLOOR_INSERT.contains("DO NOTHING"), "{EPOCH_FLOOR_INSERT}");
         assert!(!EPOCH_FLOOR_INSERT.contains("UPDATE"), "{EPOCH_FLOOR_INSERT}");
@@ -1398,7 +1379,10 @@ mod floor_tests {
     fn a_signature_is_inserted_never_upserted_or_dropped() {
         assert!(!POLICY_SIGNATURE_INSERT.contains("ON CONFLICT"), "{POLICY_SIGNATURE_INSERT}");
         assert!(POLICY_SIGNATURE_INSERT.starts_with("INSERT INTO policy_set_signatures "));
-        assert!(SCHEMA.contains("GRANT SELECT, INSERT ON policy_set_signatures TO occam;"));
+        assert_eq!(
+            crate::schema_fixture::granted(SCHEMA, "occam_api_gw", "policy_set_signatures"),
+            crate::schema_fixture::set(&["SELECT", "INSERT"])
+        );
     }
 
     /// The submission moves the epoch only forward, in the statement that
@@ -1531,16 +1515,14 @@ mod pg_integration {
     use uuid::Uuid;
 
     const ENV_URL: &str = "OCCAM_TEST_DATABASE_URL";
-    const SCHEMA: &str = include_str!("../../database/occam_database.sql");
+    const SCHEMA: &str = crate::schema_fixture::SCHEMA;
     const REGION: &str = "eu-west-gra";
-    /// The column the release reads, which only the convergence block adds.
-    const EPOCH_COLUMN: &str =
-        "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS policy_set_epoch BIGINT NOT NULL DEFAULT 0";
-    /// The column the key chain is held to, which only the convergence block
-    /// adds too.
-    const KEY_COLUMN: &str = "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS whitelist_pubkey BYTEA";
-    /// The tables a load and a submission touch: the role under test holds the
-    /// schema's GRANT lines on these, and nothing else.
+    /// The column the release reads and the one the key chain is held to, as
+    /// the migration's CREATE TABLE writes them.
+    const COLUMNS: [&str; 2] = ["    policy_set_epoch bigint DEFAULT 0 NOT NULL,", "    whitelist_pubkey bytea,"];
+    /// The tables a load and a submission touch: the role under test holds
+    /// the grants of the three services' roles that load or submit a set on
+    /// these (their union), and nothing else.
     const GRANTED_TABLES: [&str; 5] =
         ["tenants", "policies", "whitelist_keys", "policy_set_signatures", "policy_set_epoch_floor"];
 
@@ -1556,9 +1538,6 @@ mod pg_integration {
 
     fn ddl() -> Vec<String> {
         crate::schema_fixture::ddl(SCHEMA)
-            .into_iter()
-            .chain([EPOCH_COLUMN.to_owned(), KEY_COLUMN.to_owned()])
-            .collect()
     }
 
     async fn fixture(url: &str) -> (PgPool, String) {
@@ -1777,23 +1756,22 @@ mod pg_integration {
         teardown(pool, &schema).await;
     }
 
-    /// The schema's guard of B300-07/08, between its two marker lines: the
-    /// block the replay runs at its head and the deploy runs first, read-only
-    /// (`check_stored_policies_readable` in `deployment/control-plane/06-deploy.sh`).
+    /// The deploy's guard of B300-07/08, between its two marker lines in
+    /// `deployment/control-plane/lib/policy-readability-guard.sql`, which
+    /// `check_stored_policies_readable` runs first, read-only.
     fn schema_guard() -> &'static str {
-        let marker = SCHEMA.find("-- BEGIN policy-readability-guard").expect("the guard's first marker");
-        let start = marker + SCHEMA[marker..].find('\n').expect("its line") + 1;
-        let end = start + SCHEMA[start..].find("-- END policy-readability-guard").expect("its last marker");
-        let guard = SCHEMA[start..end].trim();
+        const FILE: &str = include_str!("../../../deployment/control-plane/lib/policy-readability-guard.sql");
+        let marker = FILE.find("-- BEGIN policy-readability-guard").expect("the guard's first marker");
+        let start = marker + FILE[marker..].find('\n').expect("its line") + 1;
+        let end = start + FILE[start..].find("-- END policy-readability-guard").expect("its last marker");
+        let guard = FILE[start..end].trim();
         assert!(guard.starts_with("DO $$") && guard.ends_with("$$;"), "{guard}");
         assert!(guard.contains("RAISE EXCEPTION 'lot B300-07/08"), "{guard}");
-        let first_create = SCHEMA.find("CREATE TABLE").expect("a table");
-        assert!(start < first_create, "the guard runs before the schema creates anything");
         guard
     }
 
-    /// The guard runs before this file creates or adds anything, so it meets
-    /// the databases of before: one without `policies` (a new database),
+    /// The guard runs before the deploy changes anything, so it meets the
+    /// databases of before: one without `policies` (a new database),
     /// which it passes, and one whose `policies` predates the lot's
     /// `gpu_constrained`, which it reads, refusing what the reader refuses.
     #[tokio::test]
@@ -1810,8 +1788,7 @@ mod pg_integration {
         }
         let on_nothing = sqlx::raw_sql(guard).execute(&mut *conn).await;
         // A view named `policies`, which the owner of a schema could put
-        // there, is not read: the guard runs before the replay checks what
-        // that owner planted.
+        // there, is not read.
         sqlx::query("CREATE VIEW policies AS SELECT 1 AS planted").execute(&mut *conn).await.expect("a view");
         let on_a_view = sqlx::raw_sql(guard).execute(&mut *conn).await;
         // The same for `enclaves`, alone in that schema.
@@ -1857,23 +1834,24 @@ mod pg_integration {
         teardown(pool, &schema).await;
     }
 
-    /// An enclave recorded under a TEE type the convergence's CHECK no longer
-    /// lists (lot B300-07/08 removed four) is refused by the guard at the head
-    /// of the replay, named, before anything is applied: left to that CHECK,
-    /// it stopped the replay half way, the templates of the removed types
-    /// deleted and the three GPU columns of `policies` not yet added, which
-    /// every policy read of the new build selects. The guard refuses exactly
-    /// the rows the schema's own `ADD CONSTRAINT enclaves_tee_type_check`
-    /// refuses, run here as the replay runs it, then rolled back.
+    /// An enclave recorded under a TEE type the schema's CHECK no longer lists
+    /// (lot B300-07/08 removed four) is refused by the deploy's guard, named,
+    /// before anything is applied. The guard refuses exactly the rows the
+    /// migration's own `enclaves_tee_type_check` refuses, added back here
+    /// to a table without it, then rolled back.
     #[tokio::test]
     #[ignore = "needs a PostgreSQL: set OCCAM_TEST_DATABASE_URL, see the module docs"]
     async fn the_schema_guard_refuses_an_enclave_the_check_refuses() {
         let Some(url) = url() else { return };
         let (pool, schema) = fixture(&url).await;
         let guard = schema_guard();
-        let at = SCHEMA.find("ADD CONSTRAINT enclaves_tee_type_check").expect("the convergence re-adds the CHECK");
-        let end = at + SCHEMA[at..].find(';').expect("one statement");
-        let readd = format!("ALTER TABLE enclaves {}", &SCHEMA[at..end]);
+        let enclaves = crate::schema_fixture::create_table(SCHEMA, "enclaves");
+        let check = enclaves
+            .lines()
+            .map(str::trim)
+            .find(|l| l.starts_with("CONSTRAINT enclaves_tee_type_check CHECK "))
+            .expect("the migration's CHECK on the TEE type");
+        let readd = format!("ALTER TABLE enclaves ADD {}", check.trim_end_matches(','));
         let tenant_id = a_tenant(&pool, 0).await;
         // The database of before, whose CHECK admitted the four.
         sqlx::query("ALTER TABLE enclaves DROP CONSTRAINT IF EXISTS enclaves_tee_type_check")
@@ -2005,43 +1983,34 @@ mod pg_integration {
         key.verifying_key().to_sec1_point(false).as_bytes().to_vec()
     }
 
-    /// The schema's seed of the floor, as the replay runs it.
-    fn seed_statement() -> String {
-        let start = SCHEMA
-            .find("INSERT INTO policy_set_epoch_floor (tenant_id, epoch)")
-            .expect("the schema seeds the floor");
-        let end = SCHEMA[start..].find(';').expect("the seed is one statement") + start;
-        SCHEMA[start..end].to_owned()
-    }
-
-    /// The schema's GRANT lines on [`GRANTED_TABLES`], as written for `occam`.
-    fn grant_lines() -> Vec<&'static str> {
+    /// The GRANT statements that give `role` what the roles of api-gw,
+    /// enrollment-svc and policy-engine hold on [`GRANTED_TABLES`], their
+    /// union.
+    fn grant_lines(role: &str) -> Vec<String> {
         GRANTED_TABLES
             .iter()
-            .flat_map(|table| {
-                let suffix = format!(" ON {table} TO occam;");
-                let lines: Vec<&'static str> = SCHEMA
-                    .lines()
-                    .map(str::trim)
-                    .filter(|l| l.starts_with("GRANT") && l.ends_with(&suffix))
-                    .collect();
-                assert!(!lines.is_empty(), "the schema grants nothing on {table}");
-                lines
+            .map(|table| {
+                let mut held = std::collections::BTreeSet::new();
+                for service in ["occam_api_gw", "occam_enrollment", "occam_policy"] {
+                    held.extend(crate::schema_fixture::granted(SCHEMA, service, table));
+                }
+                assert!(!held.is_empty(), "the migration grants nothing on {table}");
+                format!("GRANT {} ON TABLE {table} TO {role}", held.into_iter().collect::<Vec<_>>().join(","))
             })
             .collect()
     }
 
-    /// The fixture's two `ALTER`s are the schema's own text, and its seed
-    /// reads the epoch in force: neither can drift from what a live database
-    /// converges to without this saying so. Runs without a database.
+    /// The fixture applies the two `tenants` columns as the migration writes
+    /// them, and the role of the tests under the grants holds the floor's
+    /// two privileges. Runs without a database.
     #[test]
     fn the_fixture_is_the_schemas_own_text() {
-        let flat = SCHEMA.split_whitespace().collect::<Vec<_>>().join(" ");
-        for alter in [EPOCH_COLUMN, KEY_COLUMN] {
-            assert!(flat.contains(alter), "the schema no longer says {alter}");
+        let applied = ddl();
+        let tenants = applied.iter().find(|s| s.starts_with("CREATE TABLE tenants (")).expect("the tenants table");
+        for column in COLUMNS {
+            assert!(tenants.lines().any(|l| l == column), "the fixture does not apply {column}");
         }
-        assert!(seed_statement().contains("SELECT t.id, t.policy_set_epoch"), "{}", seed_statement());
-        assert!(grant_lines().contains(&"GRANT SELECT, INSERT ON policy_set_epoch_floor TO occam;"));
+        assert!(grant_lines("r").contains(&"GRANT INSERT,SELECT ON TABLE policy_set_epoch_floor TO r".to_owned()), "{:?}", grant_lines("r"));
     }
 
     /// A tenant at epoch 0 that has registered `key`: the first link of its
@@ -2404,15 +2373,15 @@ mod pg_integration {
         teardown(pool, &schema).await;
     }
 
-    /// A role holding the schema's grants on [`GRANTED_TABLES`] and nothing
-    /// else.
+    /// A role holding the services' grants on [`GRANTED_TABLES`] and
+    /// nothing else.
     async fn a_role_with_the_grants(pool: &PgPool, schema: &str) -> String {
         let role = format!("{schema}_app");
         let mut statements = vec![
             format!("CREATE ROLE {role} NOLOGIN"),
             format!("GRANT USAGE ON SCHEMA {schema} TO {role}"),
         ];
-        statements.extend(grant_lines().into_iter().map(|g| g.replace("TO occam;", &format!("TO {role}"))));
+        statements.extend(grant_lines(&role));
         for statement in &statements {
             sqlx::query(sqlx::AssertSqlSafe(statement.as_str()))
                 .execute(pool)
@@ -2537,52 +2506,5 @@ mod pg_integration {
             Err(LoadError::Invalid(PolicySetError::Rollback { .. })) => Ok(()),
             other => Err(format!("the release read {other:?}")),
         }
-    }
-
-    /// A signature stored at an epoch never put in force - a build before
-    /// 2026-09-27 wrote the signature and the epoch in two statements and
-    /// could stop between them, answered 409 since - is no floor. Epoch 1 is
-    /// in force, put there before the floor existed, and a stray signature
-    /// sits at 2. The schema's seed, run as the replay runs it, records the
-    /// epoch in force and never the stray one, twice over, and the tenant's
-    /// own set still loads: a floor taken from the signatures would have
-    /// refused it.
-    ///
-    /// To watch it fail: make the seed record the epoch above the one in
-    /// force.
-    #[tokio::test]
-    #[ignore = "needs a PostgreSQL: set OCCAM_TEST_DATABASE_URL, see the module docs"]
-    async fn a_signature_never_put_in_force_is_no_floor() {
-        let Some(url) = url() else { return };
-        let (pool, schema) = fixture(&url).await;
-        let kms = EncryptingMockKmsClient::new();
-        let key = signing_key();
-        let tenant = a_signing_tenant(&pool, &key).await;
-        a_policy(&pool, &kms, tenant, "prod", 0x81).await;
-        put_in_force_as_before(&pool, &kms, &key, tenant, 1)
-            .await
-            .expect("epoch 1, as an older build left it");
-        let (stray, count) = signed_at(&pool, &kms, &key, tenant, 2).await.expect("a signature at 2");
-        sqlx::query(POLICY_SIGNATURE_INSERT)
-            .bind(tenant)
-            .bind(2_i64)
-            .bind(&stray)
-            .bind(count)
-            .execute(&pool)
-            .await
-            .expect("the signature never put in force");
-
-        for run in ["first", "second"] {
-            sqlx::query(sqlx::AssertSqlSafe(&*seed_statement()))
-                .execute(&pool)
-                .await
-                .unwrap_or_else(|e| panic!("the {run} seed: {e}"));
-            assert_eq!(floor_of(&pool, tenant).await.expect("the floor reads"), Some(1), "the {run} seed");
-        }
-        let loaded = load_verified(&pool, &kms, tenant, REGION).await.expect("the set in force loads");
-        assert_eq!(loaded.epoch, 1);
-        assert_eq!(epoch_in_force(&pool, tenant).await.expect("a release reads the epoch"), 1);
-
-        teardown(pool, &schema).await;
     }
 }

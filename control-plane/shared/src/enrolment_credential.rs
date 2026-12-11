@@ -124,8 +124,8 @@ pub const RENEWAL_TENANT_HEADER: &str = "x-occam-renewal-tenant-id";
 /// Whether a tenant requires a credential when nothing says otherwise.
 ///
 /// `true`: the column default for a tenant created from 2026-10-05. Tenants
-/// that existed before keep `false` (the convergence adds the column with
-/// `DEFAULT false`, then sets the default to this). api-gw, the schema, the
+/// that existed before keep `false` (the column was added `DEFAULT false`
+/// on the databases of then, then given this default). api-gw, the schema, the
 /// dashboard and the SDK follow this one value.
 #[must_use]
 pub const fn default_enrolment_credential_required() -> bool {

@@ -172,17 +172,6 @@ pub const LATE_ATTEMPTS_SQL: &str = "SELECT s.episode, s.requested_at, \
      EXISTS (SELECT 1 FROM tcb_watch_mail_outcomes o WHERE o.send_id = s.id AND o.outcome = 'sent') AS sent \
      FROM tcb_watch_mail_sends s WHERE s.kind = 'late' AND s.episode LIKE $1 ORDER BY s.requested_at DESC";
 
-/// The schema's grants on the three tables, as the tests hold them.
-#[cfg(test)]
-const GRANTS: [&str; 6] = [
-    "GRANT SELECT, INSERT ON tcb_watch_mail_settings TO occam;",
-    "GRANT SELECT, INSERT ON tcb_watch_mail_sends TO occam;",
-    "GRANT SELECT, INSERT ON tcb_watch_mail_outcomes TO occam;",
-    "GRANT SELECT, INSERT ON tcb_watch_mail_settings TO occam_api_gw;",
-    "GRANT SELECT, INSERT ON tcb_watch_mail_sends TO occam_api_gw;",
-    "GRANT SELECT, INSERT ON tcb_watch_mail_outcomes TO occam_api_gw;",
-];
-
 // =============================================================================
 // Shapes
 // =============================================================================
@@ -1959,19 +1948,16 @@ mod tests {
         assert_ne!(test_episode(t("2026-12-01T10:01:00Z")), test_episode(t("2026-12-01T10:00:59Z")));
     }
 
-    /// TCB-POSTURE Q9c: the three tables are append-only by grant, as the
-    /// schema and the service-roles block write them, and the episode's
-    /// shape is the schema's.
+    /// TCB-POSTURE Q9c: the three tables are append-only by grant (api-gw's
+    /// role alone holds SELECT and INSERT), and the episode's shape is the
+    /// schema's.
     #[test]
     fn the_mail_tables_are_append_only_by_grant() {
-        let schema = include_str!("../../../database/occam_database.sql");
-        for grant in GRANTS {
-            assert!(schema.contains(grant), "{grant}");
-        }
+        use occam_shared::schema_fixture::{granted, grantees, set};
+        let schema = occam_shared::schema_fixture::SCHEMA;
         for table in ["tcb_watch_mail_settings", "tcb_watch_mail_sends", "tcb_watch_mail_outcomes"] {
-            for verb in ["UPDATE", "DELETE"] {
-                assert!(!schema.contains(&format!("GRANT SELECT, INSERT, {verb} ON {table}")), "{verb} {table}");
-            }
+            assert_eq!(grantees(schema, table), set(&["occam_api_gw"]), "{table}");
+            assert_eq!(granted(schema, "occam_api_gw", table), set(&["SELECT", "INSERT"]), "{table}");
         }
         for kind in ERROR_KINDS {
             assert!(schema.contains(&format!("'{kind}'")), "{kind}");

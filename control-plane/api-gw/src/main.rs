@@ -1172,7 +1172,7 @@ const WHITELIST_MAC_BACKFILL: &str = "INSERT INTO kms_keys \
      WHERE t.status <> 'deleted' \
      ON CONFLICT (name) DO NOTHING";
 
-/// No startup registration and no schema replay writes a deleted tenant's
+/// No startup registration and no migration writes a deleted tenant's
 /// key into `kms_keys` (KMS-DELETED). `main` runs nothing a test can reach,
 /// and no database runs here, so the statements' text is held: every
 /// `INSERT INTO kms_keys` of the schema, the backfill, and the tenant loop's
@@ -1208,12 +1208,17 @@ mod deleted_tenant_inventory_tests {
         assert!(source.contains("sqlx::query(WHITELIST_MAC_BACKFILL)"));
     }
 
+    /// The convergent schema backfilled three keys into the inventory (the
+    /// CA's, the audit chain's, the whitelist MAC's), each skipping a deleted
+    /// tenant; those backfills of live rows went with it on 2026-12-11, and
+    /// a new database has no tenant whose key to register. Any insert a
+    /// migration writes into the inventory is held to the same rule.
     #[test]
     fn every_schema_insert_into_the_inventory_skips_a_deleted_tenant() {
         let schema =
-            include_str!("../../database/occam_database.sql").replace("\r\n", "\n");
+            occam_shared::schema_fixture::SCHEMA.replace("\r\n", "\n");
         let inserts = kms_inserts(&schema);
-        assert_eq!(inserts.len(), 3, "the CA's, the audit chain's, the whitelist MAC's");
+        assert!(inserts.is_empty(), "the migration seeds the inventory: {inserts:?}");
         for stmt in &inserts {
             assert!(
                 stmt.contains("JOIN tenants t ON t.id = "),
@@ -1248,8 +1253,8 @@ mod regional_key_names_tests {
 }
 
 /// S-DBROLES (2026-11-13): api-gw's own database role, `occam_api_gw`, runs
-/// representative paths of the service on the reference schema replayed in a
-/// scratch database, and is refused what it is not granted.
+/// representative paths of the service on the schema's migrations applied in
+/// a scratch database, and is refused what it is not granted.
 /// `tools/check-db-roles.py --db` plans every statement of the service as
 /// this role; this runs a sample for real, the triggers and the column grants
 /// among them.
@@ -1396,7 +1401,9 @@ mod db_role_tests {
             .fetch_optional(&pool)
             .await
             .expect("the purge worker's claim as occam_api_gw");
-        assert!(claimed.is_some(), "no job claimed");
+        let claimed = claimed.expect("no job claimed");
+        let _: bool = sqlx::Row::try_get(&claimed, "keys_lost_acknowledged")
+            .expect("the claim returns keys_lost_acknowledged, which the job row reads");
         let _: i64 = sqlx::query_scalar(crate::rest::tenant_purge::RECENT_ENCLAVES_SQL)
             .bind(tenant)
             .bind(crate::rest::tenant_purge::RECENT_WINDOW_SECS)

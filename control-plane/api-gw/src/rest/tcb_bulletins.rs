@@ -130,17 +130,6 @@ pub const DETAIL_ENCLAVES_LIMIT: i64 = 100;
 /// The most enclaves one page of `GET /tcb/vulnerabilities/{id}` returns.
 pub const DETAIL_ENCLAVES_MAX: i64 = 500;
 
-/// The schema's grants on the three tables, as the tests hold them.
-#[cfg(test)]
-const GRANTS: [&str; 6] = [
-    "GRANT SELECT, INSERT ON tcb_bulletin_records TO occam_api_gw;",
-    "GRANT SELECT, INSERT ON tcb_bulletin_status TO occam_api_gw;",
-    "GRANT SELECT, INSERT ON tcb_watch_captures TO occam_api_gw;",
-    "GRANT SELECT, INSERT ON tcb_bulletin_records TO occam;",
-    "GRANT SELECT, INSERT ON tcb_bulletin_status TO occam;",
-    "GRANT SELECT, INSERT ON tcb_watch_captures TO occam;",
-];
-
 // =============================================================================
 // The record
 // =============================================================================
@@ -2307,14 +2296,11 @@ pub mod tests {
     /// TCB-POSTURE Q9d: the three tables are append-only by grant.
     #[test]
     fn tcb_posture_q9d_the_tables_are_append_only_by_grant() {
-        let schema = include_str!("../../../database/occam_database.sql");
-        for grant in GRANTS {
-            assert!(schema.contains(grant), "{grant}");
-        }
+        use occam_shared::schema_fixture::{granted, grantees, set};
+        let schema = occam_shared::schema_fixture::SCHEMA;
         for table in ["tcb_bulletin_records", "tcb_bulletin_status", "tcb_watch_captures"] {
-            for verb in ["UPDATE", "DELETE"] {
-                assert!(!schema.contains(&format!("GRANT SELECT, INSERT, {verb} ON {table}")), "{table} {verb}");
-            }
+            assert_eq!(grantees(schema, table), set(&["occam_api_gw"]), "{table}");
+            assert_eq!(granted(schema, "occam_api_gw", table), set(&["SELECT", "INSERT"]), "{table}");
         }
     }
 
@@ -2351,13 +2337,16 @@ mod pg_integration {
             .unwrap_or_else(|e| panic!("{statement}: {e}"));
     }
 
-    /// The schema's block for the three tables and the function, cut out of
-    /// the schema file: the test runs the real definitions.
-    fn schema_block() -> &'static str {
-        let s = include_str!("../../../database/occam_database.sql");
-        let start = s.find("CREATE TABLE IF NOT EXISTS tcb_bulletin_records").expect("the tables");
-        let end = s[start..].find("REVOKE ALL ON FUNCTION tcb_watch_capture_purge").expect("the function's end");
-        &s[start..start + end]
+    /// The three tables and the purge function, as the migration writes
+    /// them: the test runs the real definitions.
+    fn schema_block() -> String {
+        let s = occam_shared::schema_fixture::SCHEMA;
+        let mut block: Vec<String> = ["tcb_bulletin_records", "tcb_bulletin_status", "tcb_watch_captures"]
+            .iter()
+            .flat_map(|t| occam_shared::schema_fixture::table_ddl(s, t))
+            .collect();
+        block.push(occam_shared::schema_fixture::function(s, "tcb_watch_capture_purge"));
+        block.join("\n")
     }
 
     #[tokio::test]

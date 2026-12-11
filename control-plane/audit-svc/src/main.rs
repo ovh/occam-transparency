@@ -1495,7 +1495,7 @@ mod tests {
 }
 
 /// S-DBROLES (2026-11-13): audit-svc's own database role, `occam_audit`, runs
-/// the engine on the reference schema replayed in a scratch database, and is
+/// the engine on the schema's migrations applied in a scratch database, and is
 /// refused the tables it is not granted.
 #[cfg(test)]
 mod db_role_tests {

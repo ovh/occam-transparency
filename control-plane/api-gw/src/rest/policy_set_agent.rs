@@ -177,7 +177,7 @@ mod pg_integration {
     use std::sync::Arc;
     use uuid::Uuid;
 
-    const SCHEMA: &str = include_str!("../../../database/occam_database.sql");
+    const SCHEMA: &str = occam_shared::schema_fixture::SCHEMA;
     const REGION: &str = "eu-west-gra";
 
     async fn fixture() -> (sqlx::PgPool, String) {
@@ -200,11 +200,7 @@ mod pg_integration {
             .connect(&url)
             .await
             .expect("connects");
-        let statements = occam_shared::schema_fixture::ddl(SCHEMA).into_iter().chain([
-            "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS policy_set_epoch BIGINT NOT NULL DEFAULT 0".to_owned(),
-            "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS whitelist_pubkey BYTEA".to_owned(),
-        ]);
-        for stmt in statements {
+        for stmt in occam_shared::schema_fixture::ddl(SCHEMA) {
             sqlx::query(sqlx::AssertSqlSafe(&*stmt))
                 .execute(&pool)
                 .await

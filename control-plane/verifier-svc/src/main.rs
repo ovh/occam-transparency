@@ -3430,7 +3430,7 @@ mod frozen_gpu_alone_tests {
 }
 
 /// S-DBROLES (2026-11-13): verifier-svc's own database role, `occam_verifier`,
-/// runs the service's real queries on the reference schema replayed in a
+/// runs the service's real queries on the schema's migrations applied in a
 /// scratch database, and is refused the tables it is not granted.
 #[cfg(test)]
 mod db_role_tests {

@@ -476,8 +476,8 @@ mod tests {
         }
         assert_eq!(ImageKind::parse("K8s_node"), None);
         assert_eq!(ImageKind::parse("cvm"), None);
-        let schema = include_str!("../../database/occam_database.sql");
-        assert!(schema.contains("CHECK (kind IN ('k8s_node'))"));
+        let schema = crate::schema_fixture::create_table(crate::schema_fixture::SCHEMA, "policy_image_kinds");
+        assert!(schema.contains("CHECK ((kind = 'k8s_node'::text))"), "{schema}");
     }
 
     #[test]

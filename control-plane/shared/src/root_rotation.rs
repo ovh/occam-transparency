@@ -322,20 +322,18 @@ mod tests {
 
     /// The schema's CHECK on `superseded_reason` admits all four reasons.
     ///
-    /// Both places hold them, the CREATE TABLE and the convergence block that
-    /// widens a live table's: a reason the CHECK refuses would make every root rotation of
-    /// that mode fail inside its transaction.
+    /// The schema's CHECK holds them: a reason it refuses would make every
+    /// root rotation of that mode fail inside its transaction.
     ///
-    /// To watch it fail: drop `root_compromise` from one of the two lists.
+    /// To watch it fail: drop `root_compromise` from the list.
     #[test]
     fn s_rootrot_the_schema_admits_every_superseded_reason_in_both_places() {
-        let schema = include_str!("../../database/occam_database.sql");
-        let listed = format!("('{}')", SUPERSEDED_REASONS.join("', '"));
-        assert_eq!(
-            schema.matches(listed.as_str()).count(),
-            2,
-            "the CREATE TABLE and the convergence block must both list {listed}"
+        let schema = crate::schema_fixture::create_table(crate::schema_fixture::SCHEMA, "pki_certificates");
+        let listed = format!(
+            "ARRAY[{}]",
+            SUPERSEDED_REASONS.iter().map(|r| format!("'{r}'::text")).collect::<Vec<_>>().join(", ")
         );
+        assert_eq!(schema.matches(listed.as_str()).count(), 1, "the CHECK must list {listed}");
     }
 
     /// A rotation body is the mode and the epoch rotated from, a retirement

@@ -1416,8 +1416,8 @@ const RELEASE_SECRET_SQL: &str = "SELECT s.policy_id, s.ciphertext, s.is_share, 
 
 /// The secret `name` of `tenant` and what its policy says of it: `Ok(None)`
 /// when there is none to release (a refusal), `Err` when the read failed,
-/// which is an outage and never a refusal (a column the convergence has not
-/// added among its causes).
+/// which is an outage and never a refusal (a column missing from the
+/// database among its causes).
 async fn fetch_release_row(
     db: &sqlx::PgPool,
     tenant: Uuid,
@@ -1500,7 +1500,7 @@ async fn release_secret(
     // attestation passed. The policy's split requirement is read in the same
     // statement (condition 10): an INNER JOIN on the secret's own tenant, so
     // a secret whose policy is gone, or is another tenant's, releases nothing.
-    // `occam` holds SELECT on both tables (`occam_database.sql`). The secret's
+    // api-gw's role holds SELECT on both tables (the schema's migration). The secret's
     // GPU requirement and the policy's `gpu_min_count` (condition 13, B300-10)
     // come from the same statement (`RELEASE_SECRET_SQL`).
     //
@@ -1508,7 +1508,7 @@ async fn release_secret(
     // uniform 403: an outage says nothing of the secret, its policy or the
     // result, and answered as a refusal it made every release of the
     // deployment look refused (B300-10 added two columns to this read, which
-    // a database the convergence has not reached lacks).
+    // a database not migrated to them lacked).
     let ReleaseRow {
         policy_id,
         ciphertext,
@@ -2698,7 +2698,7 @@ mod gpu_requirement_tests {
     use uuid::Uuid;
 
     const FIXTURE: &str = include_str!("../../../shared/tests/fixtures/composite_result_v3.json");
-    const SCHEMA: &str = include_str!("../../../database/occam_database.sql");
+    const SCHEMA: &str = occam_shared::schema_fixture::SCHEMA;
 
     /// The composite result of the shared fixture (2 GPUs, indices 0 and 7),
     /// read as the release reads a result: `AttestationClaims` from its JSON.
@@ -2837,28 +2837,17 @@ mod gpu_requirement_tests {
     }
 
     /// PostgreSQL needs UPDATE for an upsert (the lesson of 2026-09-27): the
-    /// GRANT of `released_secrets` holds it, and the schema declares the
-    /// column the upsert writes.
+    /// GRANT of `released_secrets` to api-gw's role holds it, and the schema
+    /// declares the column the upsert writes.
     #[test]
     fn the_secret_upsert_is_granted() {
         assert!(STORE_SECRET_SQL.contains("ON CONFLICT (tenant_id, name) DO UPDATE"));
-        let grant = SCHEMA
-            .lines()
-            .find(|l| l.contains("ON released_secrets TO occam"))
-            .expect("a GRANT on released_secrets");
-        let privileges: Vec<&str> = grant
-            .trim()
-            .trim_start_matches("GRANT ")
-            .split(" ON ")
-            .next()
-            .unwrap_or_default()
-            .split(',')
-            .map(str::trim)
-            .collect();
+        let held = occam_shared::schema_fixture::granted(SCHEMA, "occam_api_gw", "released_secrets");
         for needed in ["SELECT", "INSERT", "UPDATE"] {
-            assert!(privileges.contains(&needed), "{needed} in {grant}");
+            assert!(held.contains(needed), "{needed} in {held:?}");
         }
-        assert!(SCHEMA.contains("ADD COLUMN IF NOT EXISTS require_gpu_evidence BOOLEAN NOT NULL DEFAULT FALSE"));
+        assert!(occam_shared::schema_fixture::create_table(SCHEMA, "released_secrets")
+            .contains("\n    require_gpu_evidence boolean DEFAULT false NOT NULL,\n"));
     }
 
     /// The body of `fn name(` in this file's production code.
@@ -2994,7 +2983,7 @@ mod receipt_tests {
 
     const COMPOSITE: &str = include_str!("../../../shared/tests/fixtures/composite_result_v3.json");
     const RECEIPTS: &str = include_str!("../../../shared/tests/fixtures/release_receipt.json");
-    const SCHEMA: &str = include_str!("../../../database/occam_database.sql");
+    const SCHEMA: &str = occam_shared::schema_fixture::SCHEMA;
 
     /// The composite result of the shared fixture (two GPUs), as the release
     /// reads a result.
@@ -3149,18 +3138,12 @@ mod receipt_tests {
     /// UPDATE, no DELETE.
     #[test]
     fn the_receipt_is_appended_never_updated() {
+        use occam_shared::schema_fixture::{granted, grantees, set};
         assert!(INSERT_RECEIPT_SQL.starts_with("INSERT INTO release_receipts"), "{INSERT_RECEIPT_SQL}");
         assert!(!INSERT_RECEIPT_SQL.contains("ON CONFLICT"), "{INSERT_RECEIPT_SQL}");
-        let grants: Vec<&str> = SCHEMA.lines().filter(|l| l.contains("ON release_receipts TO occam")).collect();
-        // S-DBROLES: and api-gw's own role, the same privileges, no more.
-        assert_eq!(
-            grants,
-            [
-                "        GRANT SELECT, INSERT ON release_receipts TO occam;",
-                "        GRANT SELECT, INSERT ON release_receipts TO occam_api_gw;",
-            ],
-            "{grants:?}"
-        );
+        // S-DBROLES: api-gw's own role alone, SELECT and INSERT, no more.
+        assert_eq!(grantees(SCHEMA, "release_receipts"), set(&["occam_api_gw"]));
+        assert_eq!(granted(SCHEMA, "occam_api_gw", "release_receipts"), set(&["SELECT", "INSERT"]));
     }
 }
 
@@ -3170,33 +3153,34 @@ mod pg_integration {
     use sqlx::postgres::PgPoolOptions;
     use uuid::Uuid;
 
-    const SCHEMA: &str = include_str!("../../../database/occam_database.sql");
+    const SCHEMA: &str = occam_shared::schema_fixture::SCHEMA;
 
-    /// The GRANT lines the release reads under, exactly as the schema writes
-    /// them.
-    const GRANTS: [&str; 2] = [
-        "GRANT SELECT, INSERT, UPDATE, DELETE ON policies TO occam;",
-        "GRANT SELECT, INSERT, UPDATE, DELETE ON released_secrets TO occam;",
-    ];
+    /// The tables the release reads, whose grants to api-gw's role the role
+    /// under test holds.
+    const TABLES: [&str; 2] = ["policies", "released_secrets"];
+
+    /// The GRANT statements that give `role` what api-gw's role holds on
+    /// `tables` by the migration.
+    fn grants(tables: &[&str], role: &str) -> Vec<String> {
+        occam_shared::schema_fixture::grant_statements(SCHEMA, "occam_api_gw", tables, role)
+    }
 
     async fn run(pool: &sqlx::PgPool, sql: &str) {
         sqlx::query(sqlx::AssertSqlSafe(sql)).execute(pool).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
 
     /// The v2 or v3 requirement's one-way trigger (`version` "v2" or "v3"),
-    /// read out of the schema: the fixture's DDL is tables, indexes and added
-    /// columns only.
+    /// read out of the migration: the fixture's DDL is tables, constraints
+    /// and indexes only.
     async fn wrap_trigger(admin: &sqlx::PgPool, schema: &str, version: &str) {
-        let start = schema
-            .find(&format!("CREATE OR REPLACE FUNCTION tenants_wrap_{version}_requirement_is_final()"))
-            .expect("the trigger function is in the schema");
-        let body_end = schema[start..].find("$$;").expect("the body ends") + start + 3;
-        let t = schema
-            .find(&format!("CREATE TRIGGER trg_tenants_wrap_{version}_requirement_is_final"))
-            .expect("the trigger is in the schema");
-        let t_end = schema[t..].find(';').expect("the trigger ends") + t;
-        for statement in [&schema[start..body_end], &schema[t..t_end]] {
-            sqlx::query(sqlx::AssertSqlSafe(statement)).execute(admin).await.expect("the trigger applies");
+        let function = occam_shared::schema_fixture::function(schema, &format!("tenants_wrap_{version}_requirement_is_final"));
+        let head = format!("CREATE TRIGGER trg_tenants_wrap_{version}_requirement_is_final ");
+        let trigger = occam_shared::schema_fixture::statements(schema)
+            .into_iter()
+            .find(|s| s.starts_with(&head))
+            .expect("the trigger is in the migration");
+        for statement in [function, trigger] {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(statement)).execute(admin).await.expect("the trigger applies");
         }
     }
 
@@ -3292,7 +3276,7 @@ mod pg_integration {
             .expect("the store's upsert runs");
     }
 
-    /// A database the convergence has not reached, one column at a time: the
+    /// A database missing a column the read names, one column at a time: the
     /// release's read fails, it does not come back empty.
     async fn unconverged_reads_fail(admin: &sqlx::PgPool, app: &sqlx::PgPool, tenant: Uuid) -> Result<(), String> {
         run(admin, "ALTER TABLE released_secrets DROP COLUMN require_gpu_evidence").await;
@@ -3308,13 +3292,12 @@ mod pg_integration {
     }
 
     /// The release's read (`RELEASE_SECRET_SQL`, through `fetch_release_row`)
-    /// against the reference schema, every column a convergence block adds
-    /// replayed, as a role holding only the schema's grants on the two
-    /// tables: each column of [`ReleaseRow`] comes back as stored (two
-    /// secrets whose values all differ, so that two columns swapped or one
-    /// read as a constant show), no row for another tenant or for a secret
-    /// under another tenant's policy, and a database the convergence has not
-    /// reached (no `require_gpu_evidence`, then no `gpu_min_count`) is an
+    /// against the migration's schema, as a role holding only api-gw's
+    /// grants on the two tables: each column of [`ReleaseRow`] comes back as
+    /// stored (two secrets whose values all differ, so that two columns
+    /// swapped or one read as a constant show), no row for another tenant or
+    /// for a secret under another tenant's policy, and a database missing a
+    /// column (no `require_gpu_evidence`, then no `gpu_min_count`) is an
     /// error, which the handler answers 503, never `Ok(None)`, its 403.
     #[tokio::test]
     #[ignore = "needs a PostgreSQL superuser: set OCCAM_TEST_DATABASE_URL"]
@@ -3335,9 +3318,8 @@ mod pg_integration {
         }
         run(&admin, &format!("CREATE ROLE {scratch} NOLOGIN")).await;
         run(&admin, &format!("GRANT USAGE ON SCHEMA {scratch} TO {scratch}")).await;
-        for grant in GRANTS {
-            assert!(SCHEMA.contains(grant), "the schema lacks {grant}");
-            run(&admin, &grant.replace("TO occam;", &format!("TO {scratch}"))).await;
+        for grant in grants(&TABLES, &scratch) {
+            run(&admin, &grant).await;
         }
         let (tenant, other) = (Uuid::new_v4(), Uuid::new_v4());
         for t in [tenant, other] {
@@ -3413,17 +3395,13 @@ mod pg_integration {
     }
 
     /// PQ-2 (2026-10-24): the release's read of the enclave's keys and its
-    /// tenant's v2 requirement (`REGISTERED_KEYS_SQL`) against the reference
-    /// schema, its convergence replayed, as a role holding only the schema's
-    /// grants on the two tables: each column as stored, no row for an
+    /// tenant's v2 requirement (`REGISTERED_KEYS_SQL`) against the
+    /// migration's schema, as a role holding only api-gw's grants on the two
+    /// tables: each column as stored, no row for an
     /// enclave of another tenant, and the requirement one-way.
     #[tokio::test]
     #[ignore = "needs a PostgreSQL superuser: set OCCAM_TEST_DATABASE_URL"]
     async fn the_release_reads_the_enclaves_keys_and_the_tenants_requirement() {
-        const KEY_GRANTS: [&str; 2] = [
-            "GRANT SELECT, INSERT, UPDATE, DELETE ON tenants TO occam;",
-            "GRANT SELECT, INSERT, UPDATE, DELETE ON enclaves TO occam;",
-        ];
         let url = std::env::var("OCCAM_TEST_DATABASE_URL")
             .expect("OCCAM_TEST_DATABASE_URL: this test was asked for and has no database");
         let scratch = format!("occam_keys_it_{}", Uuid::new_v4().simple());
@@ -3442,9 +3420,8 @@ mod pg_integration {
         wrap_trigger(&admin, SCHEMA, "v3").await;
         run(&admin, &format!("CREATE ROLE {scratch} NOLOGIN")).await;
         run(&admin, &format!("GRANT USAGE ON SCHEMA {scratch} TO {scratch}")).await;
-        for grant in KEY_GRANTS {
-            assert!(SCHEMA.contains(grant), "the schema lacks {grant}");
-            run(&admin, &grant.replace("TO occam;", &format!("TO {scratch}"))).await;
+        for grant in grants(&["tenants", "enclaves"], &scratch) {
+            run(&admin, &grant).await;
         }
         let (tenant, other) = (Uuid::new_v4(), Uuid::new_v4());
         for t in [tenant, other] {
@@ -3520,15 +3497,14 @@ mod pg_integration {
     }
 
     /// DEMO-RECEIPT: the receipt's row through `store_receipt` itself, against
-    /// the reference schema, as a role holding only the schema's GRANT on
-    /// `release_receipts` (read as the schema writes it): every column read
+    /// the migration's schema, as a role holding only api-gw's GRANT on
+    /// `release_receipts` (read as the migration writes it): every column read
     /// back as written (values that all differ, so that two columns swapped
     /// show), a second row of the same id refused, and no UPDATE nor DELETE
     /// allowed: the table is append-only.
     #[tokio::test]
     #[ignore = "needs a PostgreSQL superuser: set OCCAM_TEST_DATABASE_URL"]
     async fn the_receipt_is_stored_with_its_grants_alone() {
-        const GRANT: &str = "GRANT SELECT, INSERT ON release_receipts TO occam;";
         let url = std::env::var("OCCAM_TEST_DATABASE_URL")
             .expect("OCCAM_TEST_DATABASE_URL: this test was asked for and has no database");
         let scratch = format!("occam_receipt_it_{}", Uuid::new_v4().simple());
@@ -3545,8 +3521,9 @@ mod pg_integration {
         }
         run(&admin, &format!("CREATE ROLE {scratch} NOLOGIN")).await;
         run(&admin, &format!("GRANT USAGE ON SCHEMA {scratch} TO {scratch}")).await;
-        assert!(SCHEMA.contains(GRANT), "the schema lacks {GRANT}");
-        run(&admin, &GRANT.replace("TO occam;", &format!("TO {scratch}"))).await;
+        for grant in grants(&["release_receipts"], &scratch) {
+            run(&admin, &grant).await;
+        }
         let tenant = Uuid::new_v4();
         run(&admin, &format!(
             "INSERT INTO tenants (id, name, home_region, encryption_key_ref, pki_ca_key_ref) \

@@ -976,7 +976,7 @@ mod tests {
     fn every_default_lifetime_is_the_published_default() {
         let default = i64::from(DEFAULT_ATTESTATION_TTL_SECS);
         assert_eq!(i64::from(crate::rest::policies::default_attestation_ttl()), default);
-        let schema = include_str!("../../../database/occam_database.sql");
+        let schema = occam_shared::schema_fixture::SCHEMA;
         let column_defaults: Vec<i64> = schema
             .lines()
             .filter(|l| l.contains("attestation_ttl_secs") && l.contains("DEFAULT"))

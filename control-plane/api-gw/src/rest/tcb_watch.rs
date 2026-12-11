@@ -89,13 +89,6 @@ const INSERT_SQL: &str = "INSERT INTO tcb_watch_reports \
      (report_sha256, previous_sha256, state, run_at, report_json, reported_by) \
      VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING RETURNING received_at";
 
-/// The schema's grant on the table, as the tests hold it.
-#[cfg(test)]
-const GRANTS: [&str; 2] = [
-    "GRANT SELECT, INSERT ON tcb_watch_reports TO occam;",
-    "GRANT SELECT, INSERT ON tcb_watch_reports TO occam_api_gw;",
-];
-
 /// A source's last error: its kind, its HTTP code, the address asked.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -969,16 +962,13 @@ mod tests {
         assert!(d.starts_with(&format!("tcb_watch_report:{} previous:none state:proposals_pending", "c".repeat(64))), "{d}");
     }
 
-    /// TCB-POSTURE Q9: the table is append-only by grant, as the schema and
-    /// the service-roles block write it.
+    /// TCB-POSTURE Q9: the table is append-only by grant: api-gw's role
+    /// alone holds SELECT and INSERT on it.
     #[test]
     fn the_table_is_append_only_by_grant() {
-        let schema = include_str!("../../../database/occam_database.sql");
-        for grant in GRANTS {
-            assert!(schema.contains(grant), "{grant}");
-        }
-        for verb in ["UPDATE", "DELETE"] {
-            assert!(!schema.contains(&format!("GRANT SELECT, INSERT, {verb} ON tcb_watch_reports")), "{verb}");
-        }
+        use occam_shared::schema_fixture::{granted, grantees, set};
+        let schema = occam_shared::schema_fixture::SCHEMA;
+        assert_eq!(grantees(schema, "tcb_watch_reports"), set(&["occam_api_gw"]));
+        assert_eq!(granted(schema, "occam_api_gw", "tcb_watch_reports"), set(&["SELECT", "INSERT"]));
     }
 }

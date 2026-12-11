@@ -11,18 +11,18 @@
 //! engine or audit-svc as api-gw. Now:
 //!
 //! - each service logs in as a role of its own ([`Service::db_role`]),
-//!   granted only what that service's SQL runs, in ONE block of
-//!   `control-plane/database/occam_database.sql` (`-- >>> service-roles`),
-//!   which `tools/check-db-roles.py` holds to the code both ways;
+//!   granted only what that service's SQL runs, by the GRANTs of
+//!   `control-plane/database/migrations/` (created NOLOGIN by
+//!   `admin/v0001.sql`), which `tools/check-db-roles.py` holds to the code
+//!   both ways;
 //! - each calling service sends a token of its own, and each callee accepts
 //!   only its callers' ([`Service::callers`], `crate::internal_auth`).
 //!
 //! # What it does not do
 //!
-//! The role `occam` still owns the database and keeps its grants: the
-//! decision-plane guests built before this change log in as it until
-//! `after-deploy` rebuilds them, and the schema replay's ownership handover
-//! is written for it. Retiring it is a residual of the row. A role does not
+//! The role `occam` of before is retired by the deploy
+//! (`retire_legacy_db_role`, S-DBROLES): dropped, the database
+//! owned by `postgres`; the migrations grant it nothing. A role does not
 //! narrow a statement to a tenant: tenant isolation is still the `WHERE
 //! tenant_id` of each query.
 
@@ -141,18 +141,19 @@ pub fn url_for(service: Service, host: &str, password: &str) -> String {
 mod tests {
     use super::{url_for, Service};
 
-    /// The roles and names are those the schema's block, the deploy script,
-    /// the chart and `tools/check-db-roles.py` write: read in each.
+    /// The roles and names are those the admin migration creates, the
+    /// schema's migration grants, the deploy script and
+    /// `tools/check-db-roles.py` write: read in each.
     #[test]
     fn the_roles_are_the_ones_the_schema_and_the_deploy_write() {
-        let schema = include_str!("../../database/occam_database.sql");
+        let admin = crate::schema_fixture::statements(crate::schema_fixture::ADMIN);
+        let schema = crate::schema_fixture::statements(crate::schema_fixture::SCHEMA);
         let deploy = include_str!("../../../deployment/control-plane/lib/deploy-database.sh");
         let tool = include_str!("../../../tools/check-db-roles.py");
-        let block = &schema[schema.find("-- >>> service-roles").expect("the block")
-            ..schema.find("-- <<< service-roles").expect("its end")];
         for s in Service::ALL {
             let role = s.db_role();
-            assert!(block.contains(&format!("'{role}'")), "the schema's block does not create {role}");
+            assert!(admin.contains(&format!("CREATE ROLE {role} NOLOGIN NOINHERIT;")), "the admin migration does not create {role}");
+            assert!(schema.iter().any(|g| g.starts_with("GRANT ") && g.ends_with(&format!(" TO {role};"))), "the schema grants {role} nothing");
             assert!(deploy.contains(&format!("{}:{role}", s.name())), "deployment/control-plane/lib/deploy-database.sh does not name {role}");
             assert!(tool.contains(&format!("\"{}\": (\"control-plane/{}/src\", \"{role}\")", s.name(), s.name())));
             assert_eq!(Service::from_name(s.name()), Some(s));

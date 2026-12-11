@@ -235,7 +235,7 @@ pub mod x509;
 // schema their own way and broke the same way.
 #[cfg(any(test, feature = "test-mocks"))]
 pub mod schema_fixture;
-// A scratch database with the reference schema replayed and a pool as one
+// A scratch database with the migrations applied and a pool as one
 // service's own role (S-DBROLES, 2026-11-13): test-only.
 #[cfg(any(test, feature = "test-mocks"))]
 pub mod service_roles_fixture;

@@ -1029,8 +1029,8 @@ impl PgPolicyStore {
 // under that tenant, before any of its rows is rewritten; a tenant whose entry
 // is refused keeps its rows for the next start. Safe across replicas and
 // against a concurrent update: the UPDATE matches only a row still in format 1
-// still holding the bytes that were read. `occam` holds UPDATE on `policies`
-// (`GRANT SELECT, INSERT, UPDATE, DELETE ON policies TO occam;`).
+// still holding the bytes that were read. policy-engine's role holds UPDATE
+// on `policies` (the schema's migration; `policy_engine_may_update_policies`).
 
 /// Rows selected per batch.
 const RESEAL_BATCH: i64 = 100;
@@ -2189,9 +2189,9 @@ mod tests {
     /// The job's UPDATE of `policies`, read from the GRANT line: a test run
     /// as the superuser cannot see a missing grant.
     #[test]
-    fn occam_may_update_policies() {
-        let schema = include_str!("../../database/occam_database.sql");
-        assert!(schema.contains("GRANT SELECT, INSERT, UPDATE, DELETE ON policies TO occam;"));
+    fn policy_engine_may_update_policies() {
+        let schema = occam_shared::schema_fixture::SCHEMA;
+        assert!(occam_shared::schema_fixture::granted(schema, "occam_policy", "policies").contains("UPDATE"));
     }
 
     /// Lot B300-07/08: the three columns a spec stores, a constrained part
@@ -2312,7 +2312,7 @@ mod pg_integration {
     use sqlx::postgres::PgPoolOptions;
 
     const ENV_URL: &str = "OCCAM_TEST_DATABASE_URL";
-    const SCHEMA: &str = include_str!("../../database/occam_database.sql");
+    const SCHEMA: &str = occam_shared::schema_fixture::SCHEMA;
     /// The tenants' home region in these tests, and so their key region.
     const REGION: &str = "GRA";
 
@@ -2712,16 +2712,10 @@ mod pg_integration {
 
     /// The tenant registers a key (the mock KMS's, under `key`) and signs
     /// its stored set at epoch 1, put in force as `POST /policies/signature`
-    /// puts it. First the two columns a signed set is read through, which
-    /// only the schema's convergence block adds (as occam-shared's own tests
-    /// of the loader add them).
+    /// puts it. (The two columns a signed set is read through are in the
+    /// migration's CREATE TABLE since 2026-12-11; the convergent schema of
+    /// before added them in a block the fixture did not run.)
     async fn sign_the_stored_set(pool: &PgPool, kms: &Arc<dyn KmsClient>, tenant_id: Uuid) {
-        for alter in [
-            "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS policy_set_epoch BIGINT NOT NULL DEFAULT 0",
-            "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS whitelist_pubkey BYTEA",
-        ] {
-            sqlx::query(alter).execute(pool).await.expect("the convergence block's column");
-        }
         let key = occam_shared::types::KeyRef::jwt_signing("b300-13b-tenant-policy-key");
         let public = kms.get_public_key(&key).await.expect("the mock's public key");
         sqlx::query("INSERT INTO whitelist_keys (tenant_id, key_epoch, pubkey) VALUES ($1, 1, $2)")
@@ -3073,7 +3067,7 @@ mod pg_integration {
 }
 
 /// S-DBROLES (2026-11-13): the policy engine's own database role,
-/// `occam_policy`, runs the store on the reference schema replayed in a
+/// `occam_policy`, runs the store on the schema's migrations applied in a
 /// scratch database, and is refused what it is not granted: no policy is
 /// written by this service (its role holds no INSERT or DELETE on
 /// `policies`), and no other service's table is read.

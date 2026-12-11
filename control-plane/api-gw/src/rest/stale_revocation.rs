@@ -392,22 +392,15 @@ mod pg_integration {
     use occam_shared::audit_client::AuditClient;
     use sqlx::postgres::PgPoolOptions;
 
-    const SCHEMA_SQL: &str = include_str!("../../../database/occam_database.sql");
+    const SCHEMA_SQL: &str = occam_shared::schema_fixture::SCHEMA;
 
-    /// The GRANT lines of the three tables, exactly as the schema writes them.
-    const GRANTS: [&str; 3] = [
-        "GRANT SELECT, INSERT, UPDATE, DELETE ON tenants TO occam;",
-        "GRANT SELECT, INSERT, UPDATE, DELETE ON policies TO occam;",
-        "GRANT SELECT, INSERT, UPDATE, DELETE ON enclaves TO occam;",
-    ];
+    /// The three tables, whose grants to api-gw's role the role under test
+    /// holds.
+    const TABLES: [&str; 3] = ["tenants", "policies", "enclaves"];
 
-    /// A table's CREATE TABLE, as the schema file writes it.
-    fn create_table(name: &str) -> String {
-        let start = SCHEMA_SQL
-            .find(&format!("CREATE TABLE IF NOT EXISTS {name} ("))
-            .unwrap_or_else(|| panic!("{name} is in the schema"));
-        let end = SCHEMA_SQL[start..].find("\n);").expect("the statement is closed") + start + 3;
-        SCHEMA_SQL[start..end].to_owned()
+    /// A table, its keys and its indexes, as the migration writes them.
+    fn create_table(name: &str) -> Vec<String> {
+        occam_shared::schema_fixture::table_ddl(SCHEMA_SQL, name)
     }
 
     async fn run(pool: &sqlx::PgPool, statement: &str) {
@@ -484,14 +477,15 @@ mod pg_integration {
             .await
             .expect("current_schema()");
         assert_eq!(current, scratch, "search_path did not take; refusing to apply DDL");
-        for table in ["tenants", "policies", "enclaves"] {
-            run(&admin, &create_table(table)).await;
+        for table in TABLES {
+            for statement in create_table(table) {
+                run(&admin, &statement).await;
+            }
         }
         run(&admin, &format!("CREATE ROLE {scratch} NOLOGIN")).await;
         run(&admin, &format!("GRANT USAGE ON SCHEMA {scratch} TO {scratch}")).await;
-        for grant in GRANTS {
-            assert!(SCHEMA_SQL.contains(grant), "the schema lacks {grant}");
-            run(&admin, &grant.replace("TO occam;", &format!("TO {scratch}"))).await;
+        for grant in occam_shared::schema_fixture::grant_statements(SCHEMA_SQL, "occam_api_gw", &TABLES, scratch) {
+            run(&admin, &grant).await;
         }
         run(&admin, &format!(
             "INSERT INTO {scratch}.tenants (id, name, home_region, encryption_key_ref, pki_ca_key_ref) \

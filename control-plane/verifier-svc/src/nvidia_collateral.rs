@@ -1030,26 +1030,34 @@ mod tests {
     }
 
     /// The upsert and the eviction need UPDATE and DELETE (CLAUDE.md, "A test
-    /// run as the superuser cannot see a grant"): the schema grants them, in
-    /// both copies.
+    /// run as the superuser cannot see a grant"): the migration grants them
+    /// to verifier-svc's role. (Until 2026-12-11 the chart carried a second
+    /// copy of the schema, held here to the same grant.)
     #[test]
     fn the_upsert_has_the_grant_it_needs() {
-        let schema = include_str!("../../database/occam_database.sql");
-        let chart = include_str!("../../../charts/occam/templates/storage/configmap-schema.yaml");
-        let grant = "GRANT SELECT, INSERT, UPDATE, DELETE ON nvidia_collateral_cache TO occam;";
-        assert_eq!(schema.matches(grant).count(), 1, "{grant}");
-        assert_eq!(chart.matches(grant).count(), 1, "the chart's copy");
+        use occam_shared::schema_fixture::{granted, set};
+        let schema = occam_shared::schema_fixture::SCHEMA;
+        assert_eq!(
+            granted(schema, "occam_verifier", "nvidia_collateral_cache"),
+            set(&["SELECT", "INSERT", "UPDATE", "DELETE"])
+        );
         assert!(UPSERT_ROW.contains("ON CONFLICT (kind, cache_key) DO UPDATE"));
         assert!(EVICT_EXPIRED.starts_with("DELETE FROM nvidia_collateral_cache"));
-        assert!(schema.contains("PRIMARY KEY (kind, cache_key)"), "the conflict target is the key");
-        assert!(schema.contains("TEXT NOT NULL CHECK (kind IN ('rim', 'ocsp'))"), "the kinds the table admits");
+        assert!(
+            schema.contains("ADD CONSTRAINT nvidia_collateral_cache_pkey PRIMARY KEY (kind, cache_key);"),
+            "the conflict target is the key"
+        );
+        assert!(
+            schema.contains("CONSTRAINT nvidia_collateral_cache_kind_check CHECK ((kind = ANY (ARRAY['rim'::text, 'ocsp'::text])))"),
+            "the kinds the table admits"
+        );
         for kind in [Kind::Rim, Kind::Ocsp] {
             assert!(schema.contains(&format!("'{}'", kind.as_str())), "{kind:?}");
         }
     }
 
-    /// The round trip under the application's role with only the schema's
-    /// grants, against a throwaway PostgreSQL: insert, upsert, read, the
+    /// The round trip under a role holding only verifier-svc's grants,
+    /// against a throwaway PostgreSQL: insert, upsert, read, the
     /// expired row not read and evicted, two writers racing on one key.
     #[tokio::test]
     #[ignore = "pg_integration: needs OCCAM_TEST_DATABASE_URL"]
@@ -1066,18 +1074,28 @@ mod tests {
         ] {
             sqlx::query(sqlx::AssertSqlSafe(&*statement)).execute(&admin).await.expect("setup");
         }
-        let create = include_str!("../../database/occam_database.sql");
-        let start = create.find("CREATE TABLE IF NOT EXISTS nvidia_collateral_cache").expect("the table");
-        let end = create[start..].find("DO $$").expect("its grant") + start;
-        // The table and its index qualified, never the index's own name.
-        let ddl = create[start..end]
-            .replace("EXISTS nvidia_collateral_cache (", &format!("EXISTS {schema}.nvidia_collateral_cache ("))
-            .replace("ON nvidia_collateral_cache(", &format!("ON {schema}.nvidia_collateral_cache("));
-        sqlx::raw_sql(sqlx::AssertSqlSafe(&*ddl)).execute(&admin).await.expect("the table and its index");
+        let create = occam_shared::schema_fixture::SCHEMA;
+        // The table, its key and its index, qualified (the pool may run each
+        // statement on another connection), never the index's own name.
+        let qualified = format!("{schema}.nvidia_collateral_cache");
+        let ddl = occam_shared::schema_fixture::table_ddl(create, "nvidia_collateral_cache")
+            .iter()
+            .map(|s| {
+                s.replace("CREATE TABLE nvidia_collateral_cache (", &format!("CREATE TABLE {qualified} ("))
+                    .replace("ALTER TABLE ONLY nvidia_collateral_cache\n", &format!("ALTER TABLE ONLY {qualified}\n"))
+                    .replace(" ON nvidia_collateral_cache USING ", &format!(" ON {qualified} USING "))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(&*ddl)).execute(&admin).await.expect("the table, its key and its index");
+        let privileges = occam_shared::schema_fixture::granted(create, "occam_verifier", "nvidia_collateral_cache")
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join(", ");
         for statement in [
             format!("CREATE ROLE {role} LOGIN PASSWORD 'p'"),
             format!("GRANT USAGE ON SCHEMA {schema} TO {role}"),
-            format!("GRANT SELECT, INSERT, UPDATE, DELETE ON {schema}.nvidia_collateral_cache TO {role}"),
+            format!("GRANT {privileges} ON {qualified} TO {role}"),
             format!("ALTER ROLE {role} SET search_path = {schema}"),
         ] {
             sqlx::query(sqlx::AssertSqlSafe(&*statement)).execute(&admin).await.expect("the role");

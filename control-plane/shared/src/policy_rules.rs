@@ -263,7 +263,7 @@ pub const ATTESTATION_TTL_SECS: std::ops::RangeInclusive<u32> = 60..=86_400;
 /// at issuance (api-gw's `result_ttl_secs`), and what a policy written without
 /// `attestation_ttl_secs` is given - by `POST` and `PUT /policies` (api-gw's
 /// `default_attestation_ttl`) and by the column default of both policy tables
-/// in `occam_database.sql`, two literals that a test in api-gw's
+/// in the schema's migration, two literals that a test in api-gw's
 /// `rest::well_known` holds to this value. The discovery document and the EAT
 /// profile publish it beside [`ATTESTATION_TTL_SECS`] as `result_lifetime`
 /// (written 2026-10-06, not built since); until then the profile said
@@ -607,13 +607,13 @@ mod tests {
         assert!(validate_policy_spec(&spec_with(None)).is_ok());
     }
 
-    /// The bound is the evidence bound, and the schema states it in both of
-    /// its places, the CREATE TABLE and the convergence block.
+    /// The bound is the evidence bound, and the schema's CHECK on
+    /// `policies.gpu_min_count` states it.
     #[test]
     fn the_minimum_count_bound_is_the_evidence_bound_and_the_schema_says_it() {
         assert_eq!(usize::from(GPU_MIN_COUNT_MAX), crate::gpu_evidence::MAX_EVIDENCES);
-        let schema = include_str!("../../database/occam_database.sql");
-        let check = format!("CHECK (gpu_min_count BETWEEN 0 AND {GPU_MIN_COUNT_MAX})");
-        assert_eq!(schema.matches(&check).count(), 2, "{check}");
+        let schema = crate::schema_fixture::SCHEMA;
+        let check = format!("CHECK (((gpu_min_count >= 0) AND (gpu_min_count <= {GPU_MIN_COUNT_MAX})))");
+        assert_eq!(schema.matches(&check).count(), 1, "{check}");
     }
 }

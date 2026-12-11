@@ -372,27 +372,22 @@ mod tests {
         assert_eq!(RotationMode::Compromise.superseded_reason(), "ca_compromise");
     }
 
-    /// The schema's CHECK on `superseded_reason` admits both spellings, in
-    /// the CREATE TABLE and in the convergence block that adds it to a live
-    /// table.
+    /// The schema's CHECK on `superseded_reason` admits both spellings (the
+    /// migration's `pki_certificates_superseded_reason_allowed`).
     ///
     /// A spelling the CHECK refuses would make every rotation of that mode
     /// fail inside its transaction, which no unit test without a database
     /// would show.
     #[test]
     fn the_schema_admits_both_superseded_reasons() {
-        let schema = include_str!("../../database/occam_database.sql");
+        let schema = crate::schema_fixture::create_table(crate::schema_fixture::SCHEMA, "pki_certificates");
         // The root rotation's two reasons first (S-ROOTROT, 2026-11-12).
         let listed = format!(
-            "('root_rotation', 'root_compromise', '{}', '{}')",
+            "ARRAY['root_rotation'::text, 'root_compromise'::text, '{}'::text, '{}'::text]",
             RotationMode::Planned.superseded_reason(),
             RotationMode::Compromise.superseded_reason()
         );
-        assert_eq!(
-            schema.matches(listed.as_str()).count(),
-            2,
-            "the CREATE TABLE and the convergence block must both list {listed}"
-        );
+        assert_eq!(schema.matches(listed.as_str()).count(), 1, "the CHECK must list {listed}");
     }
 
     /// A body is two fields, named: the mode and the epoch rotated from
@@ -592,8 +587,8 @@ mod tests {
     /// To watch it fail: change the prefix in `revoked_by` alone.
     #[test]
     fn the_compromise_index_is_over_the_prefix_revoked_by_writes() {
-        let schema = include_str!("../../database/occam_database.sql");
-        let predicate = format!("WHERE revoked_by LIKE '{COMPROMISE_REVOKED_BY_PREFIX}%';");
+        let schema = crate::schema_fixture::SCHEMA;
+        let predicate = format!("WHERE (revoked_by ~~ '{COMPROMISE_REVOKED_BY_PREFIX}%'::text);");
         assert_eq!(schema.matches(predicate.as_str()).count(), 1, "the index predicate is not {predicate}");
         assert!(revoked_by("ops-1").starts_with(COMPROMISE_REVOKED_BY_PREFIX));
         assert!(

@@ -683,46 +683,22 @@ mod tests {
         assert_eq!(gate.in_force(), EpochInForce { epoch: 5, floor: Some(9) });
     }
 
-    const SCHEMA: &str = include_str!("../../database/occam_database.sql");
+    const SCHEMA: &str = crate::schema_fixture::SCHEMA;
 
-    /// The table is append-only for the application's role: exactly these
-    /// grant lines, the REVOKE that converges a database where more was ever
-    /// granted, granted after it is created (a fresh initdb stops on a GRANT
-    /// before its table), and the one statement that writes it needs INSERT
-    /// alone - an upsert would need UPDATE and be refused live.
+    /// The table is append-only for the services' roles: the two that raise
+    /// it hold SELECT and INSERT on it and nothing else, nobody else holds
+    /// anything, and the one statement that writes it needs INSERT alone - an
+    /// upsert would need UPDATE and be refused live.
     ///
-    /// To watch it fail: grant UPDATE on the table in the schema, or make the
-    /// statement `DO UPDATE`.
+    /// To watch it fail: grant UPDATE on the table in a migration, or make
+    /// the statement `DO UPDATE`.
     #[test]
     fn the_whitelist_floor_is_append_only_and_its_statement_needs_no_more() {
-        let lines: Vec<&str> = SCHEMA
-            .lines()
-            .map(str::trim)
-            .filter(|l| (l.starts_with("GRANT") || l.starts_with("REVOKE")) && l.contains(" whitelist_epoch_floor "))
-            .collect();
-        assert_eq!(
-            lines,
-            [
-                "GRANT SELECT, INSERT ON whitelist_epoch_floor TO occam;",
-                "REVOKE UPDATE, DELETE, TRUNCATE ON whitelist_epoch_floor FROM occam;",
-                // S-DBROLES: the two services that raise it, the same two
-                // privileges each; the block revokes everything first.
-                "GRANT SELECT, INSERT ON whitelist_epoch_floor TO occam_api_gw;",
-                "GRANT SELECT, INSERT ON whitelist_epoch_floor TO occam_enrollment;",
-            ]
-        );
-        let created = SCHEMA
-            .find("CREATE TABLE IF NOT EXISTS whitelist_epoch_floor (")
-            .expect("the table is created");
-        let granted = SCHEMA
-            .find("GRANT SELECT, INSERT ON whitelist_epoch_floor TO occam;")
-            .expect("the table is granted");
-        assert!(created < granted, "granted before it is created");
-        // After the column it seeds from, which a convergence block adds.
-        let column = SCHEMA
-            .find("ADD COLUMN IF NOT EXISTS whitelist_epoch BIGINT NOT NULL DEFAULT 0;")
-            .expect("the column the seed reads");
-        assert!(column < created, "the seed would read a column not added yet");
+        use crate::schema_fixture::{granted, grantees, set};
+        assert_eq!(grantees(SCHEMA, "whitelist_epoch_floor"), set(&["occam_api_gw", "occam_enrollment"]));
+        for role in ["occam_api_gw", "occam_enrollment"] {
+            assert_eq!(granted(SCHEMA, role, "whitelist_epoch_floor"), set(&["SELECT", "INSERT"]), "{role}");
+        }
         assert!(EPOCH_FLOOR_INSERT.starts_with("INSERT INTO whitelist_epoch_floor (tenant_id, epoch) VALUES"));
         assert!(EPOCH_FLOOR_INSERT.contains("DO NOTHING"), "{EPOCH_FLOOR_INSERT}");
         assert!(!EPOCH_FLOOR_INSERT.contains("UPDATE"), "{EPOCH_FLOOR_INSERT}");
@@ -737,9 +713,8 @@ mod tests {
     fn a_whitelist_signature_is_inserted_never_upserted_or_dropped() {
         assert!(!WHITELIST_SIGNATURE_INSERT.contains("ON CONFLICT"), "{WHITELIST_SIGNATURE_INSERT}");
         assert!(WHITELIST_SIGNATURE_INSERT.starts_with("INSERT INTO whitelist_signatures "));
-        // The schema aligns this GRANT with spaces; compared word for word.
-        let flat = SCHEMA.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(flat.contains("GRANT SELECT, INSERT ON whitelist_signatures TO occam;"));
+        let held = crate::schema_fixture::granted(SCHEMA, "occam_api_gw", "whitelist_signatures");
+        assert_eq!(held, crate::schema_fixture::set(&["SELECT", "INSERT"]));
     }
 
     /// The submission moves the epoch only forward, in the statement that
@@ -812,20 +787,20 @@ mod pg_integration {
     use uuid::Uuid;
 
     const ENV_URL: &str = "OCCAM_TEST_DATABASE_URL";
-    const SCHEMA: &str = include_str!("../../database/occam_database.sql");
+    const SCHEMA: &str = crate::schema_fixture::SCHEMA;
     const REGION: &str = "eu-west-gra";
-    /// The columns of `tenants` gate 2 reads, which only a convergence
-    /// block adds: the one schema split replays them (`schema_fixture`,
-    /// b462af5), and [`the_fixture_is_the_schemas_own_text`] holds it to
-    /// these four.
+    /// The columns of `tenants` gate 2 reads, as the migration's CREATE
+    /// TABLE writes them: [`the_fixture_is_the_schemas_own_text`] holds the
+    /// fixture to these four.
     const COLUMNS: [&str; 4] = [
-        "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS whitelist_pubkey BYTEA",
-        "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS whitelist_epoch BIGINT NOT NULL DEFAULT 0",
-        "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS require_signed_whitelist BOOLEAN NOT NULL DEFAULT false",
-        "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS whitelist_key_epoch BIGINT NOT NULL DEFAULT 0",
+        "    whitelist_pubkey bytea,",
+        "    whitelist_epoch bigint DEFAULT 0 NOT NULL,",
+        "    require_signed_whitelist boolean DEFAULT false NOT NULL,",
+        "    whitelist_key_epoch bigint DEFAULT 0 NOT NULL,",
     ];
     /// The tables a verification and a submission touch: the role under test
-    /// holds the schema's GRANT lines on these, and nothing else.
+    /// holds the grants of api-gw's and enrollment-svc's roles on these (the
+    /// submission is api-gw's, the verification both), and nothing else.
     const GRANTED_TABLES: [&str; 5] =
         ["tenants", "mrenclave_whitelist", "whitelist_keys", "whitelist_signatures", "whitelist_epoch_floor"];
 
@@ -839,9 +814,9 @@ mod pg_integration {
         }
     }
 
-    /// The reference schema as every database test applies it
-    /// (`crate::schema_fixture`): its tables, indexes and the columns its
-    /// convergence blocks add, [`COLUMNS`] among them.
+    /// The migration's structure as every database test applies it
+    /// (`crate::schema_fixture::ddl`): its tables, constraints and indexes,
+    /// [`COLUMNS`] among them.
     fn ddl() -> Vec<String> {
         crate::schema_fixture::ddl(SCHEMA)
     }
@@ -1060,40 +1035,28 @@ mod pg_integration {
     }
 
     /// The fixture applies the four `tenants` columns gate 2 reads, as the
-    /// schema's convergence block writes them, and its seed reads the epoch
-    /// in force. Runs without a database.
+    /// migration writes them, and the role of the tests under the grants
+    /// holds the floor's two privileges. Runs without a database.
     #[test]
     fn the_fixture_is_the_schemas_own_text() {
         let applied = ddl();
-        for alter in COLUMNS {
-            assert!(applied.iter().any(|s| s == alter), "the fixture does not apply {alter}");
+        let tenants = applied.iter().find(|s| s.starts_with("CREATE TABLE tenants (")).expect("the tenants table");
+        for column in COLUMNS {
+            assert!(tenants.lines().any(|l| l == column), "the fixture does not apply {column}");
         }
-        assert!(seed_statement().contains("SELECT t.id, t.whitelist_epoch"), "{}", seed_statement());
-        assert!(grant_lines().contains(&"GRANT SELECT, INSERT ON whitelist_epoch_floor TO occam;"));
+        assert!(grant_lines("r").contains(&"GRANT INSERT,SELECT ON TABLE whitelist_epoch_floor TO r".to_owned()), "{:?}", grant_lines("r"));
     }
 
-    /// The schema's seed of the floor, as the replay runs it.
-    fn seed_statement() -> String {
-        let start = SCHEMA
-            .find("INSERT INTO whitelist_epoch_floor (tenant_id, epoch)")
-            .expect("the schema seeds the floor");
-        let end = SCHEMA[start..].find(';').expect("the seed is one statement") + start;
-        SCHEMA[start..end].to_owned()
-    }
-
-    /// The schema's GRANT lines on [`GRANTED_TABLES`], as written for `occam`.
-    fn grant_lines() -> Vec<&'static str> {
+    /// The GRANT statements that give `role` what api-gw's and
+    /// enrollment-svc's roles hold on [`GRANTED_TABLES`], their union.
+    fn grant_lines(role: &str) -> Vec<String> {
         GRANTED_TABLES
             .iter()
-            .flat_map(|table| {
-                let suffix = format!(" ON {table} TO occam;");
-                let lines: Vec<&'static str> = SCHEMA
-                    .lines()
-                    .map(str::trim)
-                    .filter(|l| l.starts_with("GRANT") && l.ends_with(&suffix))
-                    .collect();
-                assert!(!lines.is_empty(), "the schema grants nothing on {table}");
-                lines
+            .map(|table| {
+                let mut held = crate::schema_fixture::granted(SCHEMA, "occam_api_gw", table);
+                held.extend(crate::schema_fixture::granted(SCHEMA, "occam_enrollment", table));
+                assert!(!held.is_empty(), "the migration grants nothing on {table}");
+                format!("GRANT {} ON TABLE {table} TO {role}", held.into_iter().collect::<Vec<_>>().join(","))
             })
             .collect()
     }
@@ -1165,15 +1128,15 @@ mod pg_integration {
         teardown(pool, &schema).await;
     }
 
-    /// A role holding the schema's grants on [`GRANTED_TABLES`] and nothing
-    /// else.
+    /// A role holding the services' grants on [`GRANTED_TABLES`] and
+    /// nothing else.
     async fn a_role_with_the_grants(pool: &PgPool, schema: &str) -> String {
         let role = format!("{schema}_app");
         let mut statements = vec![
             format!("CREATE ROLE {role} NOLOGIN"),
             format!("GRANT USAGE ON SCHEMA {schema} TO {role}"),
         ];
-        statements.extend(grant_lines().into_iter().map(|g| g.replace("TO occam;", &format!("TO {role}"))));
+        statements.extend(grant_lines(&role));
         for statement in &statements {
             sqlx::query(sqlx::AssertSqlSafe(statement.as_str()))
                 .execute(pool)
@@ -1286,44 +1249,5 @@ mod pg_integration {
             SetVerdict::Rollback { floor: 2, epoch: 1 } => Ok(()),
             other => Err(format!("the whitelist put back at 1 was judged {other:?}")),
         }
-    }
-
-    /// A signature stored at an epoch never put in force is no floor. Epoch 1
-    /// is in force, put there before the floor existed, and a stray signature
-    /// sits at 2. The schema's seed, run as the replay runs it, records the
-    /// epoch in force and never the stray one, twice over, and the tenant's
-    /// own set still verifies.
-    ///
-    /// To watch it fail: make the seed record the epoch above the one in
-    /// force.
-    #[tokio::test]
-    #[ignore = "needs a PostgreSQL: set OCCAM_TEST_DATABASE_URL, see the module docs"]
-    async fn a_whitelist_signature_never_put_in_force_is_no_floor() {
-        let Some(url) = url() else { return };
-        let (pool, schema) = fixture(&url).await;
-        let key = signing_key();
-        let tenant = a_signing_tenant(&pool, &key).await;
-        add_measurement(&pool, tenant, 0xf6).await.expect("a measurement");
-        put_in_force_as_before(&pool, &key, tenant, 1).await.expect("epoch 1, as an older build left it");
-        let (stray, count) = signed_at(&pool, &key, tenant, 2).await.expect("a signature at 2");
-        sqlx::query(WHITELIST_SIGNATURE_INSERT)
-            .bind(tenant)
-            .bind(2_i64)
-            .bind(&stray)
-            .bind(count)
-            .execute(&pool)
-            .await
-            .expect("the signature never put in force");
-
-        for run in ["first", "second"] {
-            sqlx::query(sqlx::AssertSqlSafe(&*seed_statement()))
-                .execute(&pool)
-                .await
-                .unwrap_or_else(|e| panic!("the {run} seed: {e}"));
-            assert_eq!(floor_of(&pool, tenant).await.expect("floor"), Some(1), "the {run} seed");
-        }
-        assert!(gate_two(&pool, tenant).await.expect("verified").admits(&measurement(0xf6)), "the set in force was refused");
-
-        teardown(pool, &schema).await;
     }
 }

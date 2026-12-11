@@ -13,10 +13,11 @@
 //! owner, `ALTER DATABASE occam SET …`). PostgreSQL's default path is
 //! `"$user", public`, so `CREATE SCHEMA occam` alone put a schema of the
 //! role's own ahead of `public` in every session it opened. A table there of
-//! the same name shadowed the one the schema replay owns, and with it every
+//! the same name shadowed the one the schema owns, and with it every
 //! protection that rests on a grant alone: the append-only tables, the two
 //! epoch floors, gate 2's key chain (review of lot S-FLOOR by Fable,
-//! 2026-10-06, finding 2; `occam_database.sql`, *WHO THE REPLAY TRUSTS*).
+//! 2026-10-06, finding 2; the convergent schema of then, *WHO THE REPLAY
+//! TRUSTS*, in git history).
 //!
 //! # What [`connect_options`] does
 //!
@@ -44,9 +45,9 @@
 //!   (`src/backend/utils/misc/guc.c`). A role's own defaults therefore
 //!   cannot move a pinned session.
 //!
-//! `public` alone, as the replay's own sessions: PostgreSQL searches
-//! `pg_catalog` first when it is not listed, and `public` belongs to the
-//! superuser running the replay, with CREATE taken from PUBLIC, so nothing
+//! `public` alone: PostgreSQL searches `pg_catalog` first when it is not
+//! listed, and `public` belongs to the superuser that ran the migrations
+//! (`admin/v0001.sql`), with CREATE taken from PUBLIC, so nothing
 //! the application role can create is on the path of a service's statement.
 //!
 //! # What it does not cover
@@ -56,8 +57,8 @@
 //! it, or change another database-wide setting (a statement timeout, a
 //! connection limit) - a denial of service, not a substitution of tables; a
 //! session opened anywhere but here (`psql`, a tool, a test). Nothing here
-//! takes the database's ownership from the role: that is the replay's to do,
-//! and it does not do it yet.
+//! takes the database's ownership from a role: the deploy's
+//! `retire_legacy_db_role` makes `postgres` its owner.
 //!
 //! Written on 2026-10-07 on the workstation; not built, not deployed.
 //!

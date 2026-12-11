@@ -221,11 +221,12 @@ async fn create_tenant(
     // on 2026-09-22 this produced `T_EU-WEST-GRA_6b416169_PKI` beside a signing
     // key named `T_eu-west-gra_6b416169_PKI`.
     //
-    // The schema's convergence block is what settles it, by READING
-    // `pki_certificates.key_ref` - written by the code that owns the name - and
-    // copying it here. So the column is right from the first CA onward, and a
-    // guess only in the window before one exists. Computing it in two places
-    // and hoping is what this file did for two years.
+    // The convergent schema settled it at each deploy until 2026-12-11, by
+    // READING `pki_certificates.key_ref` - written by the code that owns the
+    // name - and copying it here; that repair went with it, every database
+    // being at the target. What keeps the two equal since: the region is
+    // lowercased below, `KeyRef::pki_ca` is the one spelling, and a rotation
+    // writes the column itself (enrollment-svc's `ROTATION_TENANT_KEY`).
     // La region en minuscules des l'entree. `KeyRef::region` normalise deja les
     // noms de cle, mais laisser la colonne porter `EU-WEST-GRA` garderait deux
     // orthographes d'un meme identifiant dans la base - et c'est de la que sont
@@ -1186,8 +1187,9 @@ const LATEST_TENANT_CA_EPOCH: &str = "SELECT max(epoch) FROM pki_certificates \
 ///
 /// It was `KeyRef::pki_ca` -- epoch 1's -- until 2026-10-06. After a
 /// rotation (`POST /pki/rotate`) that pointed the column back at the key
-/// the rotation retired, until the next deploy's schema replay put it back,
-/// and re-created that key in OKMS if it had been deleted.
+/// the rotation retired, until the next deploy's schema replay (the
+/// convergent schema of then) put it back, and re-created that key in OKMS
+/// if it had been deleted.
 fn provisioned_ca_key(tenant_id: Uuid, region: &str, latest_epoch: Option<i32>) -> KeyRef {
     let epoch = latest_epoch.and_then(|e| u32::try_from(e).ok()).unwrap_or(1);
     KeyRef::pki_ca_at(tenant_id, region, epoch)
@@ -1641,7 +1643,7 @@ mod insert_refusal_tests {
     use sqlx::postgres::PgPoolOptions;
     use uuid::Uuid;
 
-    const SCHEMA: &str = include_str!("../../../database/occam_database.sql");
+    const SCHEMA: &str = occam_shared::schema_fixture::SCHEMA;
 
     #[tokio::test]
     async fn a_database_that_does_not_answer_is_a_503() {

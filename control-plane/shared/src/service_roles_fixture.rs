@@ -1,5 +1,5 @@
-//! A scratch database with the reference schema replayed, and a pool as one
-//! service's own role (S-DBROLES).
+//! A scratch database built by the migrations, and a pool as one service's
+//! own role (S-DBROLES).
 //!
 //! What a service's `pg_integration` tests run their real queries through,
 //! so that a grant the service lacks fails a test and not a request. A test
@@ -9,20 +9,24 @@
 //! superuser on a throwaway PostgreSQL (16; no extension since
 //! 2026-12-11); see CLAUDE.md, *The database round-trip tests*.
 //!
-//! The replay is the file as `deployment/control-plane/06-deploy.sh` sends it to `psql`, run as
-//! one simple-query batch (`sqlx::raw_sql`) on a database created for the
-//! test and owned by `occam`, as CNPG creates it: the roles, the grants,
-//! the triggers and the ownership handover are the real ones, not a copy.
-//! The roles are cluster-wide; each test gives them LOGIN and a password of
-//! its own, so tests running at once only race on the same values.
+//! The build is the Up sections of `control-plane/database/migrations/`
+//! (`admin/v0001.sql`, then `v0001.sql`) as the deploy's migrator runs them,
+//! in one simple-query batch (`sqlx::raw_sql`, one implicit transaction) on
+//! a database created for the test and owned by `occam`, as CNPG creates
+//! it: the roles, the grants, the triggers and the ownership of `public` are
+//! the real ones, not a copy. The roles are cluster-wide: the admin
+//! migration's `CREATE ROLE` lines run first, each tolerating a role another
+//! test made, and each test gives the five service roles LOGIN and a
+//! password of its own, so tests running at once only race on the same
+//! values.
 
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::PgPool;
 
 use crate::service_identity::Service;
 
-/// The reference schema.
-pub const SCHEMA: &str = include_str!("../../database/occam_database.sql");
+/// The schema's migration (`crate::schema_fixture::SCHEMA`).
+pub const SCHEMA: &str = crate::schema_fixture::SCHEMA;
 
 /// The password every test gives the five roles. Not a secret: a
 /// throwaway database, reachable only by the test's superuser URL.
@@ -62,8 +66,8 @@ async fn tolerate_race(pool: &PgPool, sql: &str) {
 }
 
 impl ScratchDb {
-    /// A new database owned by `occam`, the reference schema replayed on it
-    /// as the superuser, and the five service roles given LOGIN.
+    /// A new database owned by `occam`, the migrations run on it as the
+    /// superuser, and the five service roles given LOGIN.
     ///
     /// # Panics
     ///
@@ -84,41 +88,51 @@ impl ScratchDb {
         let base = url.rsplit_once('/').map_or(url, |(b, _)| b);
         let db_url = format!("{base}/{name}");
         let admin = PgPoolOptions::new().max_connections(2).connect(&db_url).await.expect("the scratch database");
-        // The schema creates the five roles when they do not exist: two
-        // tests replaying at once race there (the loser's CREATE ROLE is a
-        // duplicate), so they are made first, under the race tolerance, and
-        // the replay then finds them.
-        for s in Service::ALL {
+        // The admin migration's roles, made first under the race tolerance:
+        // they are cluster-wide, and two tests building at once race there.
+        let admin_statements = crate::schema_fixture::statements(crate::schema_fixture::ADMIN);
+        for create in admin_statements.iter().filter(|s| s.starts_with("CREATE ROLE ")) {
+            let role = create.split_whitespace().nth(2).expect("CREATE ROLE <name>");
             tolerate_race(
                 &admin,
                 &format!(
-                    "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{r}') THEN CREATE ROLE {r} NOLOGIN NOINHERIT; END IF; END $$",
-                    r = s.db_role()
+                    "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{role}') THEN {}; END IF; END $$",
+                    create.trim_end_matches(';')
                 ),
             )
             .await;
         }
+        // The rest of the admin migration, then the schema's: one batch, one
+        // implicit transaction, so a batch that fails leaves nothing.
+        let batch = admin_statements
+            .iter()
+            .filter(|s| !s.starts_with("CREATE ROLE "))
+            .cloned()
+            .chain(crate::schema_fixture::statements(SCHEMA))
+            .collect::<Vec<_>>()
+            .join("\n");
         let mut last = None;
         // Ten tries, waiting a little longer each time: five back to back
         // lost to "tuple concurrently updated" (XX000, a GRANT to a role
-        // every replay names) when the whole workspace's database tests ran
+        // every build names) when the whole workspace's database tests ran
         // at once in WSL on 2026-12-11, one test in 120, twice in a row.
         for attempt in 1..=10_u64 {
-            match sqlx::raw_sql(SCHEMA).execute(&admin).await {
+            match sqlx::raw_sql(sqlx::AssertSqlSafe(batch.as_str())).execute(&admin).await {
                 Ok(_) => {
                     last = None;
                     break;
                 }
-                // Cluster-wide catalogs (roles, their memberships) touched by
-                // two replays at once: retried, the replay being idempotent.
+                // Cluster-wide catalogs (roles, their grants) touched by two
+                // builds at once: retried, the failed batch having rolled
+                // back whole.
                 Err(e) if e.as_database_error().and_then(sqlx::error::DatabaseError::code).as_deref().is_some_and(|c| matches!(c, "XX000" | "40P01" | "23505" | "42710")) => {
                     last = Some(e.to_string());
                     tokio::time::sleep(std::time::Duration::from_millis(37 * attempt)).await;
                 }
-                Err(e) => panic!("the reference schema did not replay: {e}"),
+                Err(e) => panic!("the migrations did not run: {e}"),
             }
         }
-        assert!(last.is_none(), "the reference schema did not replay after retries: {last:?}");
+        assert!(last.is_none(), "the migrations did not run after retries: {last:?}");
         for s in Service::ALL {
             tolerate_race(
                 &admin,

@@ -213,11 +213,11 @@ pub fn csr_refusal(csr: &[u8]) -> Option<String> {
 ///
 /// Since 2026-09-28. Until then it was `admin_revoked`, because the CHECK on
 /// `agent_certificates.revoke_reason` admitted only the five older spellings
-/// and an UPDATE writing anything else failed. The schema now admits it on a
-/// live database too - `agent_certificates_revoke_reason_allowed` is dropped
-/// and re-added by the convergence block, not only declared in the CREATE
-/// TABLE - and `deployment/control-plane/06-deploy.sh` replays the schema before the workloads
-/// restart, so no pod of this build writes it to a database that refuses it.
+/// and an UPDATE writing anything else failed. The schema admits it
+/// (`agent_certificates_revoke_reason_allowed`, in the migration's CREATE
+/// TABLE), and `deployment/control-plane/06-deploy.sh` migrates the database
+/// before the workloads restart, so no pod of this build writes it to a
+/// database that refuses it.
 /// A pod that did would log a failed revocation and keep renewing: the
 /// revocation is not what the enrolment waits on (see `supersession`).
 ///
@@ -1223,7 +1223,7 @@ impl InMemoryTenantStore {
     }
 
     /// Mark `tenant_id` as a tenant that existed before 2026-10-05: the
-    /// convergence added its column `DEFAULT false`.
+    /// column was added `DEFAULT false` on the databases of then.
     pub async fn existed_before_credentials(&self, tenant_id: Uuid) {
         self.credential_not_required.write().await.insert(tenant_id);
     }

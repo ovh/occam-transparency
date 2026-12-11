@@ -741,7 +741,7 @@ pub struct PolicySpec {
 ///
 /// `false`, and in one place, on the model of [`default_require_split_secret`]:
 /// api-gw's `POST /policies`, policy-engine's own API (through
-/// [`PolicySpec`]), the column default in `occam_database.sql`, the
+/// [`PolicySpec`]), the column default in the schema's migration, the
 /// dashboard's editor and the SDK's
 /// `tenant_signing.DEFAULT_REQUIRE_MEASURED_ROOT` follow it. `false` is also
 /// what keeps the signed policy-set encoding of every existing policy
@@ -758,7 +758,7 @@ pub const fn default_require_measured_root() -> bool {
 /// `devtools` mode is refused unless the policy says otherwise. In a signed
 /// policy set the field is the trailer `0xFE 0x03`, written only when it is
 /// `false` (`occam_shared::policy_set`, D4), so no existing digest moved.
-/// api-gw's `POST /policies`, the column default in `occam_database.sql`, the
+/// api-gw's `POST /policies`, the column default in the schema's migration, the
 /// dashboard's editor and the SDK follow it; the OpenAPI conformance suite
 /// reads the documented default from this function.
 #[must_use]
@@ -792,7 +792,7 @@ pub const fn default_gpu_min_count() -> u8 {
 ///
 /// `true` since 2026-09-24, and in one place: api-gw's `POST /policies`,
 /// policy-engine's own API (through [`PolicySpec`]) and the column default in
-/// `occam_database.sql` all follow it. Until that day api-gw said `true` while
+/// the schema's migration all follow it. Until that day api-gw said `true` while
 /// policy-engine did not even write the field, so the same silence meant a
 /// split secret on one path and a whole one on the other. The OpenAPI
 /// conformance suite in api-gw's `rest/mod.rs` reads the documented default
@@ -2515,7 +2515,7 @@ mod tests {
     /// constraint transcribed, so the two can be compared by eye.
     #[test]
     fn a_revocation_reason_spells_itself_the_way_the_check_constraint_does() {
-        // occam_database.sql: the two named CHECKs,
+        // the schema's migration: the two named CHECKs,
         // `revocation_list_reason_allowed` and
         // `agent_certificates_revoke_reason_allowed`, which list the same six.
         let allowed = [
@@ -2568,8 +2568,7 @@ mod tests {
     }
 
     /// The schema admits every `RevocationReason` and nothing else, in both
-    /// tables that store one, in the CREATE TABLE and in the convergence block
-    /// that re-adds the constraint on a live database. `superseded` was added
+    /// tables that store one (their CREATE TABLE in the migration). `superseded` was added
     /// to the enum and the two CHECKs on 2026-09-28; a CHECK that lagged the
     /// enum would fail the revocation that writes the new value.
     #[test]
@@ -2585,7 +2584,7 @@ mod tests {
         .iter()
         .map(ToString::to_string)
         .collect();
-        let schema = include_str!("../../database/occam_database.sql");
+        let schema = crate::schema_fixture::SCHEMA;
         for name in [
             "revocation_list_reason_allowed",
             "agent_certificates_revoke_reason_allowed",
@@ -2618,7 +2617,7 @@ mod tests {
                 assert_eq!(check.matches('\'').count(), 2 * allowed.len(), "{name}: {check}");
                 checks += 1;
             }
-            assert_eq!(checks, 2, "{name}: one in CREATE TABLE, one in its convergence block");
+            assert_eq!(checks, 1, "{name}: one, in its CREATE TABLE");
         }
     }
 
@@ -2709,8 +2708,8 @@ mod tests {
     }
 
     /// `audit_log.actor_type` admits every `ActorType` and nothing else, in
-    /// the CREATE TABLE and in the convergence block that re-adds it on a live
-    /// database. `user` and `client` were added on 2026-10-05: a CHECK lagging
+    /// its CREATE TABLE in the migration. `user` and `client` were added on
+    /// 2026-10-05: a CHECK lagging
     /// the enum would refuse the entry, and an audit entry being mandatory,
     /// the action of every tenant user and client with it.
     #[test]
@@ -2723,7 +2722,7 @@ mod tests {
             ActorType::System,
         ];
         // Exhaustive, so a sixth variant fails to compile here until it is in
-        // the list above and in both CHECKs.
+        // the list above and in the CHECK.
         for a in &every {
             match a {
                 ActorType::Admin
@@ -2740,21 +2739,14 @@ mod tests {
                 serde_json::json!(a.to_string())
             );
         }
-        let schema = include_str!("../../database/occam_database.sql");
+        let schema = crate::schema_fixture::SCHEMA;
         let checks = named_checks(schema, "audit_log_actor_type_allowed");
-        assert_eq!(checks.len(), 2, "one in CREATE TABLE, one in its convergence block");
+        assert_eq!(checks.len(), 1, "one, in its CREATE TABLE");
         for check in checks {
             for a in &every {
                 assert!(check.contains(&format!("'{a}'")), "the CHECK lacks {a}: {check}");
             }
             assert_eq!(check.matches('\'').count(), 2 * every.len(), "{check}");
-        }
-        // The convergence block re-adds the CHECK only when the live one does
-        // not name every value (review of 2026-10-05): a value missing from
-        // its probe would leave a live database's CHECK narrower for ever.
-        for a in &every {
-            let probe = format!("pg_get_constraintdef(oid) LIKE '%''{a}''%'");
-            assert_eq!(schema.matches(&probe).count(), 1, "the convergence probe lacks {a}");
         }
     }
 

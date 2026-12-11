@@ -1768,7 +1768,7 @@ mod tests {
 
     #[test]
     fn the_column_default_names_the_unauthenticated_scheme() {
-        // `mac_scheme SMALLINT NOT NULL DEFAULT 0` dans occam_database.sql :
+        // `mac_scheme SMALLINT NOT NULL DEFAULT 0` dans la migration du schema :
         // une ligne ecrite par du code qui ignore ce module se declare non
         // authentifiee plutot que de se declarer verifiee.
         assert_eq!(RowMacScheme::Unauthenticated.as_i16(), 0);

@@ -65,7 +65,7 @@ use axum::Router;
 
 /// The spelling of a TEE type on the wire.
 ///
-/// The database stores `SEV_SNP`, `NVIDIA_B300_CC` and friends - `occam_database.sql`
+/// The database stores `SEV_SNP`, `NVIDIA_B300_CC` and friends - the schema
 /// CHECK-constrains the column to the underscore form - and every client is
 /// keyed on the hyphen form.
 ///
@@ -2295,12 +2295,10 @@ pub mod tests {
     /// a measurement's provenance is spelled.
     ///
     /// Three copies of one vocabulary: this enum, the `enum` in the spec, and
-    /// `mrenclave_whitelist_source` in occam_database.sql. A divergence here
-    /// is not a validation error - the INSERT fails on a constraint naming a
-    /// value the API believed was legal, which reads as a database fault.
-    /// The first two are compared automatically; the third is compared by
-    /// `tools/check-schema-drift.py` between the schema and the ConfigMap,
-    /// and by the assertion below against the literals this file ships.
+    /// `mrenclave_whitelist_source` in the schema's migration. A divergence
+    /// here is not a validation error - the INSERT fails on a constraint
+    /// naming a value the API believed was legal, which reads as a database
+    /// fault. All three are compared below.
     #[test]
     fn the_spec_and_serde_spell_a_measurement_source_the_same_way() {
         use super::mrenclaves::MeasurementSource;
@@ -2323,6 +2321,15 @@ pub mod tests {
             schema_enum("MeasurementSource"),
             sources.iter().map(wire).collect::<Vec<_>>()
         );
+        let table = occam_shared::schema_fixture::create_table(occam_shared::schema_fixture::SCHEMA, "mrenclave_whitelist");
+        let check = table
+            .lines()
+            .find(|l| l.trim_start().starts_with("CONSTRAINT mrenclave_whitelist_source "))
+            .expect("the CHECK on the source");
+        assert_eq!(check.matches("::text").count(), sources.len(), "{check}");
+        for s in &sources {
+            assert!(check.contains(&format!("'{}'::text", wire(s))), "{check} lacks {}", wire(s));
+        }
 
         // And the default the document advertises is the one the code applies.
         // `observed` is the weaker claim on purpose; a default of `build`

@@ -71,7 +71,7 @@ pub const KEPT_BY_PURGE: [AuditAction; 2] =
 ///
 /// A call to `audit_log_purge()`, not a statement of this crate's: since
 /// 2026-10-05 the `occam` role holds no DELETE on `audit_log`, and that
-/// SECURITY DEFINER function (occam_database.sql) is the only way it can
+/// SECURITY DEFINER function (the schema's migration) is the only way it can
 /// remove an entry. It spares the records of purges itself, from a list
 /// [`KEPT_BY_PURGE`] is held to; passing the list from here, as this did
 /// until then, let any holder of the role's password choose what a purge
@@ -1674,16 +1674,11 @@ impl AuditExporter for PgAuditLogEngine {
 mod purge_tests {
     use super::{KEPT_BY_PURGE, PURGE_AUDIT_SQL};
 
-    const SCHEMA: &str = include_str!("../../database/occam_database.sql");
+    const SCHEMA: &str = occam_shared::schema_fixture::SCHEMA;
 
-    /// The definition of `audit_log_purge()` in the schema, up to its end.
-    fn purge_function() -> &'static str {
-        let start = SCHEMA
-            .find("CREATE OR REPLACE FUNCTION audit_log_purge(p_tenant UUID)")
-            .expect("the schema defines audit_log_purge()");
-        let body = &SCHEMA[start..];
-        let end = body.find("$$;").expect("the function body ends");
-        &body[..end]
+    /// The definition of `audit_log_purge()` in the migration.
+    fn purge_function() -> String {
+        occam_shared::schema_fixture::function(SCHEMA, "audit_log_purge")
     }
 
     /// A purge must spare the records of purges, or clearing the attestation
@@ -1712,7 +1707,7 @@ mod purge_tests {
         let f = purge_function();
         for pinned in [
             "SECURITY DEFINER",
-            "SET search_path = pg_catalog, public",
+            "SET search_path TO 'pg_catalog', 'public', 'pg_temp'",
             "DELETE FROM public.audit_log",
             "(p_tenant IS NULL OR tenant_id = p_tenant)",
         ] {
@@ -1720,111 +1715,49 @@ mod purge_tests {
         }
     }
 
-    /// `occam` may not delete an audit entry, nor a revocation, except
-    /// through that function - read from the schema, because a test run as
-    /// the superuser cannot see a grant. The REVOKEs are what converge a
-    /// live database that still holds the privileges.
+    /// No service role may delete an audit entry, nor a revocation, except
+    /// through that function, which only the audit purge role runs - read
+    /// from the migration, because a test run as the superuser cannot see a
+    /// grant.
     #[test]
-    fn occam_holds_no_delete_on_the_audit_log_or_the_revocation_list() {
-        for line in [
-            "GRANT SELECT, INSERT, UPDATE ON audit_log TO occam;",
-            "REVOKE DELETE, TRUNCATE ON audit_log FROM occam;",
-            "GRANT SELECT, INSERT ON revocation_list TO occam;",
-            "REVOKE UPDATE, DELETE, TRUNCATE ON revocation_list FROM occam;",
-            "REVOKE ALL ON FUNCTION audit_log_purge(UUID) FROM PUBLIC;",
-            "REVOKE EXECUTE ON FUNCTION audit_log_purge(UUID) FROM occam;",
-            "GRANT EXECUTE ON FUNCTION audit_log_purge(UUID) TO occam_audit_purge;",
-        ] {
-            assert!(SCHEMA.contains(line), "the schema lacks `{line}`");
-        }
-        // S-DBROLES (2026-11-07): `occam` no longer runs the purge.
-        assert!(
-            !SCHEMA.contains("GRANT EXECUTE ON FUNCTION audit_log_purge(UUID) TO occam;"),
-            "occam runs audit_log_purge() again"
-        );
+    fn no_service_role_deletes_from_the_audit_log_or_the_revocation_list() {
+        use occam_shared::schema_fixture::{granted, grantees, statements};
         for table in ["audit_log", "revocation_list"] {
-            let suffix = format!(" ON {table} TO occam;");
-            let granted: Vec<&str> = SCHEMA
-                .lines()
-                .map(str::trim)
-                .filter(|l| l.starts_with("GRANT ") && l.ends_with(suffix.as_str()))
-                .collect();
-            assert_eq!(granted.len(), 1, "{table}: {granted:?}");
-            assert!(!granted[0].contains("DELETE"), "{table}: {}", granted[0]);
+            for role in grantees(SCHEMA, table) {
+                let held = granted(SCHEMA, &role, table);
+                assert!(!held.iter().any(|p| p == "DELETE" || p.starts_with("UPDATE")), "{role} on {table}: {held:?}");
+            }
         }
-        let created = SCHEMA
-            .find("CREATE TABLE IF NOT EXISTS audit_log (")
-            .expect("audit_log is created");
-        let function = SCHEMA
-            .find("CREATE OR REPLACE FUNCTION audit_log_purge")
-            .expect("audit_log_purge() is created");
-        assert!(created < function, "a SQL function's body is checked when it is created");
-    }
-
-    /// The replay, run as a superuser, resolves no name in a schema the
-    /// database's owner chose, and takes `public` away from that owner.
-    #[test]
-    fn the_replay_does_not_trust_the_owner_of_public() {
-        let first_create = SCHEMA
-            .find("CREATE SCHEMA IF NOT EXISTS keycloak")
-            .expect("the keycloak schema is created");
-        // `public` alone since 0511078: listed first, pg_catalog made itself
-        // the schema every unqualified CREATE went to, and the replay died on
-        // its first table; unlisted, it is still searched first.
-        let set = SCHEMA
-            .find("\nSET search_path = public;\n")
-            .expect("the replay sets its search_path");
-        assert!(set < first_create, "set before the first object the replay creates");
-        for pinned in [
-            "EXECUTE format('ALTER SCHEMA public OWNER TO %I', me);",
-            "REVOKE CREATE ON SCHEMA public FROM PUBLIC;",
-            "refusing to replay the schema as %: functions in schema public",
-            "refusing to replay the schema as %: triggers in schema public",
-            "EXECUTE format('ALTER TABLE %s OWNER TO %I', rel.name, me);",
-            "SET search_path = public',",
-        ] {
-            assert!(SCHEMA.contains(pinned), "the replay preflight lacks `{pinned}`");
-        }
-    }
-
-    /// `ALTER TABLE … OWNER TO` leaves the old owner nothing on the table
-    /// until the GRANTs further down run, so the replay lends it DML through
-    /// `occam_owner_handover` right after the transfer and takes the loan
-    /// back only after the last GRANT of the file (adversarial review of
-    /// 2026-10-05): a replay that dies in between leaves the application
-    /// running, and one that completes leaves exactly the file's GRANTs.
-    #[test]
-    fn the_ownership_handover_lends_dml_until_every_grant_has_run() {
-        let transfer = SCHEMA
-            .find("EXECUTE format('ALTER TABLE %s OWNER TO %I', rel.name, me);")
-            .expect("the replay transfers the tables");
-        let lend = SCHEMA
-            .find("EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE %s TO occam_owner_handover', rel.name);")
-            .expect("the replay lends DML to the old owner");
-        let member = SCHEMA
-            .find("EXECUTE format('GRANT occam_owner_handover TO %I', rel.owner);")
-            .expect("the old owner is a member of the loan");
-        assert!(member < transfer && transfer < lend, "the loan follows each transfer");
-        assert!(
-            SCHEMA.contains("GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA public TO occam_owner_handover;"),
-            "the sequences that moved with their tables are lent too"
+        let on_it: Vec<String> = statements(SCHEMA)
+            .into_iter()
+            .filter(|s| (s.starts_with("GRANT ") || s.starts_with("REVOKE ")) && s.contains(" ON FUNCTION audit_log_purge("))
+            .collect();
+        assert_eq!(
+            on_it,
+            [
+                "REVOKE ALL ON FUNCTION audit_log_purge(p_tenant uuid) FROM PUBLIC;",
+                "GRANT ALL ON FUNCTION audit_log_purge(p_tenant uuid) TO occam_audit_purge;",
+            ]
         );
-        let taken_back = SCHEMA
-            .rfind("DROP OWNED BY occam_owner_handover;")
-            .expect("the loan is taken back");
-        let last_grant = SCHEMA.rfind(" TO occam;").expect("the schema grants to occam");
-        assert!(last_grant < taken_back, "the loan is taken back after the last GRANT to occam");
-        let after = &SCHEMA[taken_back..];
-        assert!(after.contains("DROP ROLE occam_owner_handover;"), "the role goes with the loan");
-        for statement in ["CREATE TABLE", "ALTER TABLE", "GRANT ", "CREATE INDEX"] {
-            assert!(!after.contains(statement), "`{statement}` after the handover ends");
+    }
+
+    /// The admin migration takes `public` from whoever owned it and takes
+    /// CREATE on it from PUBLIC, so that no application role can drop a
+    /// table or plant an object there (audit of 2026-10-03). The convergent
+    /// schema's preflight (a function or trigger planted in `public`
+    /// refused, the tables' ownership handed over) went with it on
+    /// 2026-12-11: the migrations run on a new database, and a database
+    /// adopted is compared whole, functions and triggers included, with one
+    /// the migrations built.
+    #[test]
+    fn the_admin_migration_does_not_leave_public_to_its_owner() {
+        let admin = occam_shared::schema_fixture::statements(occam_shared::schema_fixture::ADMIN);
+        for pinned in ["ALTER SCHEMA public OWNER TO CURRENT_USER;", "REVOKE CREATE ON SCHEMA public FROM PUBLIC;"] {
+            assert!(admin.iter().any(|s| s == pinned), "the admin migration lacks `{pinned}`");
         }
     }
 }
 
-/// The format-1 path hands OKMS's refusal on as `destroyed_keys` reads it
-/// (2026-10-14): a key not found asks for a verdict, an unavailable OKMS
-/// does not.
 #[cfg(test)]
 mod destroyed_key_tests {
     use super::DetailsRow;
@@ -2098,10 +2031,10 @@ mod pg_integration {
 
     const ENV_URL: &str = "OCCAM_TEST_DATABASE_URL";
 
-    /// The columns the listing reads, as `occam_database.sql` declares them.
-    /// The two details columns are last and defaulted, as the convergence
-    /// block adds them, so the positional INSERT below still fills the first
-    /// nine.
+    /// The columns the listing reads, as the schema's migration declares them.
+    /// The two details columns are last and defaulted (they were added
+    /// last, and the migration keeps the order), so the positional INSERT
+    /// below still fills the first nine.
     const TEMP_TABLE: &str = "CREATE TEMPORARY TABLE audit_log ( \
          seq BIGINT PRIMARY KEY, timestamp TIMESTAMPTZ NOT NULL, tenant_id UUID NOT NULL, \
          actor_type TEXT NOT NULL, actor_id TEXT NOT NULL, action TEXT NOT NULL, \
@@ -2832,10 +2765,11 @@ mod pg_integration {
 }
 
 /// S-DBROLES (the review of 2026-11-07) on a real PostgreSQL: the audit
-/// purge runs for a member of `occam_audit_purge` alone. The application role
-/// (`occam`, played by a role of this test holding exactly the schema's
-/// grants on the function) is refused, through the engine itself; the purge
-/// role's session deletes the tenant's entries and spares the purge records.
+/// purge runs for a member of `occam_audit_purge` alone. A role of this test
+/// holding nothing on the function (as every service role: the migration
+/// revokes PUBLIC's EXECUTE and grants it to the purge role alone) is
+/// refused, through the engine itself; the purge role's session deletes the
+/// tenant's entries and spares the purge records.
 #[cfg(test)]
 mod audit_purge_role_pg {
     use super::PgAuditLogEngine;
@@ -2844,16 +2778,37 @@ mod audit_purge_role_pg {
     use std::sync::Arc;
     use uuid::Uuid;
 
-    const SCHEMA: &str = include_str!("../../database/occam_database.sql");
+    const SCHEMA: &str = occam_shared::schema_fixture::SCHEMA;
 
-    /// The statement of the schema that starts with `start`, up to and
-    /// including the first `end` after it.
-    fn piece(start: &str, end: &str) -> String {
-        let schema = SCHEMA.replace("\r\n", "\n");
-        let at = schema.find(start).unwrap_or_else(|| panic!("the schema lacks `{start}`"));
-        let rest = &schema[at..];
-        let stop = rest.find(end).unwrap_or_else(|| panic!("no `{end}` after `{start}`")) + end.len();
-        rest[..stop].to_owned()
+    /// The migration's statement that starts with `head`.
+    fn piece(head: &str) -> String {
+        occam_shared::schema_fixture::statements(SCHEMA)
+            .into_iter()
+            .find(|s| s.starts_with(head))
+            .unwrap_or_else(|| panic!("the migration lacks `{head}`"))
+    }
+
+    /// The audit purge role, as the admin migration creates it, inside a
+    /// block that tolerates its existing: it is cluster-wide, and tests
+    /// running at once race on its creation.
+    async fn the_audit_purge_role(pool: &sqlx::PgPool) {
+        let role = occam_shared::schema_fixture::statements(occam_shared::schema_fixture::ADMIN)
+            .into_iter()
+            .find(|s| s.starts_with("CREATE ROLE occam_audit_purge "))
+            .expect("the admin migration creates the audit purge role");
+        let block = format!(
+            "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'occam_audit_purge') THEN {role} END IF; END $$"
+        );
+        if let Err(e) = sqlx::raw_sql(sqlx::AssertSqlSafe(&*block)).execute(pool).await {
+            let code = e.as_database_error().and_then(|d| d.code().map(std::borrow::Cow::into_owned));
+            assert!(matches!(code.as_deref(), Some("42710" | "23505")), "the role: {e}");
+        }
+    }
+
+    /// The function's grants, as the migration writes them: PUBLIC's
+    /// EXECUTE revoked, the audit purge role's granted.
+    fn function_grants(name: &str) -> String {
+        [piece(&format!("REVOKE ALL ON FUNCTION {name}(")), piece(&format!("GRANT ALL ON FUNCTION {name}("))].join("\n")
     }
 
     /// A pool on `url` whose sessions run as `role`.
@@ -2891,15 +2846,8 @@ mod audit_purge_role_pg {
         for stmt in occam_shared::schema_fixture::ddl(SCHEMA) {
             sqlx::query(sqlx::AssertSqlSafe(&*stmt)).execute(&pool).await.unwrap_or_else(|e| panic!("{e}: {stmt}"));
         }
-        let role_block = piece(
-            "DO $$\nBEGIN\n    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'occam_audit_purge')",
-            "END $$;",
-        );
-        if let Err(e) = sqlx::raw_sql(sqlx::AssertSqlSafe(&*role_block)).execute(&pool).await {
-            let code = e.as_database_error().and_then(|d| d.code().map(std::borrow::Cow::into_owned));
-            assert!(matches!(code.as_deref(), Some("42710" | "23505")), "the role: {e}");
-        }
-        sqlx::raw_sql(sqlx::AssertSqlSafe(&*piece("CREATE OR REPLACE FUNCTION audit_keys_lost_purge(p_tenant UUID)", "$$;")))
+        the_audit_purge_role(&pool).await;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(&*piece("CREATE FUNCTION audit_keys_lost_purge(")))
             .execute(&pool)
             .await
             .expect("the function");
@@ -2912,7 +2860,7 @@ mod audit_purge_role_pg {
         ] {
             sqlx::query(sqlx::AssertSqlSafe(&*stmt)).execute(&pool).await.unwrap_or_else(|e| panic!("{e}: {stmt}"));
         }
-        let grants = piece("REVOKE ALL ON FUNCTION audit_keys_lost_purge(UUID) FROM PUBLIC;", "END $$;");
+        let grants = function_grants("audit_keys_lost_purge");
         sqlx::raw_sql(sqlx::AssertSqlSafe(&*grants)).execute(&pool).await.expect("the function's grants");
 
         let tenant = Uuid::new_v4();
@@ -3026,20 +2974,11 @@ mod audit_purge_role_pg {
         for stmt in occam_shared::schema_fixture::ddl(SCHEMA) {
             sqlx::query(sqlx::AssertSqlSafe(&*stmt)).execute(&pool).await.unwrap_or_else(|e| panic!("{e}: {stmt}"));
         }
-        sqlx::raw_sql(sqlx::AssertSqlSafe(&*piece("CREATE OR REPLACE FUNCTION audit_log_purge(p_tenant UUID)", "$$;")))
+        sqlx::raw_sql(sqlx::AssertSqlSafe(&*piece("CREATE FUNCTION audit_log_purge(")))
             .execute(&pool)
             .await
             .expect("the function");
-        // The role is cluster-wide: tests running at once race on its
-        // creation, and the loser's duplicate is the role existing.
-        let role_block = piece(
-            "DO $$\nBEGIN\n    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'occam_audit_purge')",
-            "END $$;",
-        );
-        if let Err(e) = sqlx::raw_sql(sqlx::AssertSqlSafe(&*role_block)).execute(&pool).await {
-            let code = e.as_database_error().and_then(|d| d.code().map(std::borrow::Cow::into_owned));
-            assert!(matches!(code.as_deref(), Some("42710" | "23505")), "the role: {e}");
-        }
+        the_audit_purge_role(&pool).await;
         let app = format!("{name}_app");
         let purger = format!("{name}_purge");
         for stmt in [
@@ -3048,9 +2987,7 @@ mod audit_purge_role_pg {
         ] {
             sqlx::query(sqlx::AssertSqlSafe(&*stmt)).execute(&pool).await.unwrap_or_else(|e| panic!("{e}: {stmt}"));
         }
-        let grants = piece("REVOKE ALL ON FUNCTION audit_log_purge(UUID) FROM PUBLIC;", "END $$;")
-            .replace("'occam'", &format!("'{app}'"))
-            .replace(" occam;", &format!(" {app};"));
+        let grants = function_grants("audit_log_purge");
         sqlx::raw_sql(sqlx::AssertSqlSafe(&*grants)).execute(&pool).await.expect("the function's grants");
 
         let tenant = Uuid::new_v4();

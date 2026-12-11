@@ -301,7 +301,7 @@ mod pg_integration {
     use tower::ServiceExt as _;
     use uuid::Uuid;
 
-    const SCHEMA: &str = include_str!("../../../database/occam_database.sql");
+    const SCHEMA: &str = occam_shared::schema_fixture::SCHEMA;
     const REGION: &str = "eu-west-gra";
 
     async fn fixture() -> sqlx::PgPool {

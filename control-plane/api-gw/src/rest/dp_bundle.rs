@@ -177,12 +177,13 @@ const LIVE_SQL: &str = concat!(
     "ORDER BY 1"
 );
 
-/// The schema's grant on the table, as the tests hold it.
+/// The schema's grant on the table to api-gw's role, as the migration writes
+/// it and the tests hold it.
 #[cfg(test)]
-const GRANTS: [&str; 1] = ["GRANT SELECT, INSERT ON decision_plane_bundles TO occam;"];
+const GRANTS: [&str; 1] = ["GRANT SELECT,INSERT ON TABLE decision_plane_bundles TO occam_api_gw;"];
 /// The supersessions' grant, as the tests hold it.
 #[cfg(test)]
-const SUPERSESSION_GRANTS: [&str; 1] = ["GRANT SELECT, INSERT ON decision_plane_bundle_supersessions TO occam;"];
+const SUPERSESSION_GRANTS: [&str; 1] = ["GRANT SELECT,INSERT ON TABLE decision_plane_bundle_supersessions TO occam_api_gw;"];
 
 /// One recorded bundle.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1323,18 +1324,14 @@ mod tests {
     fn the_statements_need_no_more_than_the_grant() {
         assert!(INSERT_SQL.contains("ON CONFLICT DO NOTHING"));
         assert!(!INSERT_SQL.contains("DO UPDATE"));
-        let schema = include_str!("../../../database/occam_database.sql");
+        let schema = occam_shared::schema_fixture::SCHEMA;
         let granted: Vec<&str> = schema
             .lines()
             .map(str::trim)
-            .filter(|l| l.starts_with("GRANT") && l.contains(" ON decision_plane_bundles "))
+            .filter(|l| l.starts_with("GRANT") && l.contains(" ON TABLE decision_plane_bundles "))
             .collect();
-        // S-DBROLES: and api-gw's own role, the same privileges, no more.
-        assert_eq!(
-            granted,
-            [GRANTS[0], "GRANT SELECT, INSERT ON decision_plane_bundles TO occam_api_gw;"],
-            "exactly this grant: no UPDATE, no DELETE"
-        );
+        // S-DBROLES: api-gw's own role alone, SELECT and INSERT, no more.
+        assert_eq!(granted, GRANTS, "exactly this grant: no UPDATE, no DELETE");
         assert!(LIVE_SQL.contains("last_seen_at > NOW()"));
         // The supersessions: appended, never updated or deleted (2026-11-01).
         assert!(SUPERSEDE_SQL.starts_with("INSERT INTO decision_plane_bundle_supersessions"));
@@ -1342,14 +1339,9 @@ mod tests {
         let superseding: Vec<&str> = schema
             .lines()
             .map(str::trim)
-            .filter(|l| l.starts_with("GRANT") && l.contains(" ON decision_plane_bundle_supersessions "))
+            .filter(|l| l.starts_with("GRANT") && l.contains(" ON TABLE decision_plane_bundle_supersessions "))
             .collect();
-        // S-DBROLES: and api-gw's own role, the same privileges, no more.
-        assert_eq!(
-            superseding,
-            [SUPERSESSION_GRANTS[0], "GRANT SELECT, INSERT ON decision_plane_bundle_supersessions TO occam_api_gw;"],
-            "exactly this grant: no UPDATE, no DELETE"
-        );
+        assert_eq!(superseding, SUPERSESSION_GRANTS, "exactly this grant: no UPDATE, no DELETE");
         // The record in force is the newest supersession, else the record.
         for sql in [ONE_SQL, LIST_SQL] {
             assert!(sql.contains("ORDER BY x.superseded_at DESC LIMIT 1) s ON TRUE"), "{sql}");
@@ -1577,14 +1569,11 @@ mod pg_integration {
     use super::*;
     use sqlx::postgres::PgPoolOptions;
 
-    const SCHEMA_SQL: &str = include_str!("../../../database/occam_database.sql");
+    const SCHEMA_SQL: &str = occam_shared::schema_fixture::SCHEMA;
 
-    fn create_table(name: &str) -> String {
-        let start = SCHEMA_SQL
-            .find(&format!("CREATE TABLE IF NOT EXISTS {name} ("))
-            .expect("the table is in the schema");
-        let end = SCHEMA_SQL[start..].find(");").expect("closed") + start + 2;
-        SCHEMA_SQL[start..end].to_owned()
+    /// The table, its keys and its indexes as the migration builds them.
+    fn create_table(name: &str) -> Vec<String> {
+        occam_shared::schema_fixture::table_ddl(SCHEMA_SQL, name)
     }
 
     async fn run(conn: &mut sqlx::PgConnection, statement: &str) {
@@ -1602,13 +1591,15 @@ mod pg_integration {
         let mut conn = pool.acquire().await.expect("a connection");
         run(&mut conn, &format!("CREATE SCHEMA {scratch}")).await;
         run(&mut conn, &format!("SET search_path TO {scratch}")).await;
-        run(&mut conn, &create_table("decision_plane_bundles")).await;
-        run(&mut conn, &create_table("decision_plane_bundle_supersessions")).await;
-        run(&mut conn, &create_table("decision_plane_signers")).await;
+        for table in ["decision_plane_bundles", "decision_plane_bundle_supersessions", "decision_plane_signers"] {
+            for statement in create_table(table) {
+                run(&mut conn, &statement).await;
+            }
+        }
         run(&mut conn, &format!("CREATE ROLE {scratch} NOLOGIN")).await;
         run(&mut conn, &format!("GRANT USAGE ON SCHEMA {scratch} TO {scratch}")).await;
         for grant in GRANTS.iter().chain(SUPERSESSION_GRANTS.iter()) {
-            run(&mut conn, &grant.replace("TO occam;", &format!("TO {scratch}"))).await;
+            run(&mut conn, &grant.replace("TO occam_api_gw;", &format!("TO {scratch}"))).await;
         }
         run(&mut conn, &format!("GRANT SELECT ON decision_plane_signers TO {scratch}")).await;
         let m = "ab".repeat(48);

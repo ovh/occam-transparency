@@ -3196,24 +3196,27 @@ mod ca_rotation_tests {
             "{flat}"
         );
         assert!(!flat.contains("root_rotation"), "{flat}");
-        let schema = include_str!("../../database/occam_database.sql");
-        assert!(schema.contains("GRANT SELECT, INSERT, UPDATE, DELETE ON kms_keys TO occam;"));
+        let schema = occam_shared::schema_fixture::SCHEMA;
+        assert!(occam_shared::schema_fixture::granted(schema, "occam_enrollment", "kms_keys").contains("SELECT"));
     }
 
-    /// The rotation's statements need only what `occam` holds, and a
+    /// The rotation's statements need only what enrollment-svc's role holds, and a
     /// compromise revokes expired certificates too. Read off the statements
     /// and the schema, without a database: a test run as the superuser
     /// cannot see a missing grant (CLAUDE.md, 2026-09-27), and the
     /// `pg_integration` tests run as one.
     #[test]
-    fn the_rotation_statements_need_only_what_occam_holds() {
-        let schema = include_str!("../../database/occam_database.sql");
-        for table in ["pki_certificates", "agent_certificates", "tenants", "kms_keys"] {
+    fn the_rotation_statements_need_only_what_enrollment_svc_holds() {
+        let schema = occam_shared::schema_fixture::SCHEMA;
+        let held = |table: &str| occam_shared::schema_fixture::granted(schema, "occam_enrollment", table);
+        for table in ["pki_certificates", "agent_certificates", "tenants"] {
             assert!(
-                schema.contains(&format!("GRANT SELECT, INSERT, UPDATE, DELETE ON {table} TO occam;")),
+                held(table).contains("UPDATE") && held(table).contains("SELECT"),
                 "the rotation writes {table}, and `FOR UPDATE` needs UPDATE"
             );
         }
+        // The inventory is appended to, `DO NOTHING`: INSERT is enough.
+        assert!(held("kms_keys").contains("INSERT"), "the rotation lists its new key");
         let flat = |sql: &str| sql.split_whitespace().collect::<Vec<_>>().join(" ");
         for sql in [
             super::ROTATION_LOCK_LIVE,

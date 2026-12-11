@@ -492,10 +492,12 @@ mod tests {
 
     /// The tenant row is read by a role that may read it.
     #[test]
-    fn the_tenant_status_is_readable_by_occam() {
-        let schema = include_str!("../../database/occam_database.sql");
-        assert!(schema.contains("GRANT SELECT, INSERT, UPDATE, DELETE ON tenants TO occam;"));
-        assert!(schema.contains("CHECK (status IN ('active', 'suspended', 'pending_deletion', 'deleted'))"));
+    fn the_tenant_status_is_readable_by_audit_svc() {
+        let schema = occam_shared::schema_fixture::SCHEMA;
+        assert!(occam_shared::schema_fixture::granted(schema, "occam_audit", "tenants").contains("SELECT"));
+        assert!(schema.contains(
+            "CHECK ((status = ANY (ARRAY['active'::text, 'suspended'::text, 'pending_deletion'::text, 'deleted'::text])))"
+        ));
         assert!(TENANT_STATUS_SQL.contains("FROM tenants WHERE id = $1"));
     }
 }

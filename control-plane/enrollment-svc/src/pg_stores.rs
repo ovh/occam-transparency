@@ -69,8 +69,8 @@ const fn tee_type_to_db(t: TeeType) -> &'static str {
 /// SGX - attributing the enclave to a TEE nobody had named. SGX was removed
 /// that day (the user's decision), so a row that still says `SGX` is now
 /// itself an unknown value: refused, never read as another TEE. The column
-/// is CHECK-constrained and the convergence block re-adds the CHECK without
-/// SGX, so this is reached only if the schema and this table have drifted.
+/// is CHECK-constrained without SGX, so this is reached only if the schema
+/// and this table have drifted.
 /// `NVIDIA_H100_CC`, `NVIDIA_H200_CC`, `NVIDIA_B100_CC` and `NVIDIA_B200_CC`
 /// are such values since lot B300-07/08 (the user's decision of 2026-10-13).
 fn db_to_tee_type(s: &str) -> Result<TeeType, EnrollmentError> {
@@ -393,8 +393,8 @@ impl PgEnclaveStore {
 // Safe across replicas and against a concurrent writer: the UPDATE matches
 // only a row still in format 1 and still holding the bytes that were read, so
 // two replicas re-seal a row once and a row changed in between is left alone.
-// `occam` holds UPDATE on `enclaves` (`GRANT SELECT, INSERT, UPDATE, DELETE
-// ON enclaves TO occam;`, held by the `grants` tests below).
+// enrollment-svc's role holds UPDATE on `enclaves` (the schema's migration,
+// held by the `grants` tests below).
 
 /// Rows selected per batch.
 const RESEAL_BATCH: i64 = 100;
@@ -1073,9 +1073,9 @@ impl EnclaveStore for PgEnclaveStore {
         nonce: &[u8; occam_shared::enrolment_nonce::NONCE_LEN],
         expires_at: chrono::DateTime<Utc>,
     ) -> Result<bool, EnrollmentError> {
-        // `DO NOTHING`, never `DO UPDATE`: `occam` holds SELECT, INSERT and
-        // DELETE on `enrolment_nonces_spent` (read the GRANT after its CREATE
-        // TABLE), and PostgreSQL requires UPDATE for any upsert. One
+        // `DO NOTHING`, never `DO UPDATE`: enrollment-svc's role holds
+        // SELECT, INSERT and DELETE on `enrolment_nonces_spent` (the
+        // migration's GRANT), and PostgreSQL requires UPDATE for any upsert. One
         // statement, so the first presentation wins across replicas.
         let done = sqlx::query(ENROLMENT_NONCE_SPEND)
             .bind(nonce.as_slice())
@@ -1409,9 +1409,9 @@ impl TenantStore for PgTenantStore {
         jti: &str,
         expires_at: chrono::DateTime<Utc>,
     ) -> Result<bool, EnrollmentError> {
-        // `DO NOTHING`, never `DO UPDATE`: `occam` holds SELECT and INSERT on
-        // `bootstrap_tokens_spent` and nothing else (read the GRANT after its
-        // CREATE TABLE), and PostgreSQL requires UPDATE for any upsert. One
+        // `DO NOTHING`, never `DO UPDATE`: enrollment-svc's role holds SELECT
+        // and INSERT on `bootstrap_tokens_spent` and nothing else (the
+        // migration's GRANT), and PostgreSQL requires UPDATE for any upsert. One
         // statement, so the first presentation wins across replicas: the row
         // count is 1 for it and 0 for every later one.
         let done = sqlx::query(
@@ -1491,7 +1491,7 @@ impl TenantStore for PgTenantStore {
 /// Uses a dedicated `mrenclave_whitelist` table for fast lookups.
 ///
 /// **Ne cree pas la table.** Elle etait declaree ici en dur jusqu'au
-/// 2026-09-21 ; `occam_database.sql` la decrit et `deployment/control-plane/06-deploy.sh`
+/// 2026-09-21 ; la migration du schema la decrit et `deployment/control-plane/06-deploy.sh`
 /// l'applique avant que les charges redemarrent dessus.
 ///
 /// Pas de `Debug` derive : la structure porte un `Arc<dyn KmsClient>`, que le
@@ -1517,8 +1517,8 @@ impl PgMrenclaveRegistry {
     ///
     /// **Ne cree plus la table.** Elle etait redeclaree ici en dur, sans
     /// `source`, `source_ref`, `mac` ni `mac_scheme` - une seconde source de
-    /// verite pour la forme d'une table que `occam_database.sql` decrit deja,
-    /// et que `check-schema-drift.py` ne voyait pas. Le schema a un seul
+    /// verite pour la forme d'une table que la migration du schema decrit deja,
+    /// et que l'outil de derive de schema d'alors ne voyait pas. Le schema a un seul
     /// endroit, applique par `deployment/control-plane/06-deploy.sh` avant que les charges
     /// redemarrent dessus.
     ///
@@ -2206,7 +2206,7 @@ mod pg_integration {
 
     /// The reference DDL, embedded so the test applies what the repository
     /// says rather than whatever the target database happens to hold.
-    const SCHEMA: &str = include_str!("../../database/occam_database.sql");
+    const SCHEMA: &str = occam_shared::schema_fixture::SCHEMA;
 
     fn url() -> Option<String> {
         match std::env::var(ENV_URL) {
@@ -2221,15 +2221,15 @@ mod pg_integration {
         }
     }
 
-    /// The schema lists the TEE types four times - the inline CHECK of
-    /// `policy_templates.tee_type` and of `enclaves.tee_type`, and the two
-    /// named constraints the convergence blocks re-add on a live database -
-    /// and each list must be exactly what `tee_type_to_db` writes, in the
-    /// enum's order. Written when SGX was removed (2026-10-02): until then
-    /// the lists and the enum agreed only because nobody had changed either.
-    /// A fifth list is a subset on purpose: `published_firmware.tee_type`
-    /// (2026-10-05, F-FW), since a firmware is published only for the TEE
-    /// types whose launch measurement starts with an OVMF.
+    /// The schema lists the TEE types twice - the CHECKs of
+    /// `policy_templates.tee_type` and of `enclaves.tee_type` - and each list
+    /// must be exactly what `tee_type_to_db` writes, in the enum's order.
+    /// Written when SGX was removed (2026-10-02): until then the lists and
+    /// the enum agreed only because nobody had changed either. A third list
+    /// is a subset on purpose: `published_firmware.tee_type` (2026-10-05,
+    /// F-FW), since a firmware is published only for the TEE types whose
+    /// launch measurement starts with an OVMF. (Four lists until 2026-12-11:
+    /// the convergent schema re-added the two CHECKs on a live database.)
     /// Runs without a database.
     #[test]
     fn the_schema_lists_the_tee_types_the_enum_writes() {
@@ -2241,37 +2241,17 @@ mod pg_integration {
             TeeType::SevSnpWithNvidiaGpu,
             TeeType::TdxWithNvidiaGpu,
         ]
-        .map(|t| format!("'{}'", tee_type_to_db(t)))
+        .map(|t| format!("'{}'::text", tee_type_to_db(t)))
         .join(", ");
-        let expected = format!("CHECK (tee_type IN ({listed}))");
-        let normalised = SCHEMA
-            .lines()
-            .filter(|l| !l.trim_start().starts_with("--"))
-            .collect::<Vec<_>>()
-            .join("\n")
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
+        let expected = format!("CHECK ((tee_type = ANY (ARRAY[{listed}])))");
         let firmware = format!(
-            "CHECK (tee_type IN ('{}', '{}'))",
+            "CHECK ((tee_type = ANY (ARRAY['{}'::text, '{}'::text])))",
             tee_type_to_db(TeeType::SevSnp),
             tee_type_to_db(TeeType::Tdx)
         );
-        assert_eq!(
-            normalised.matches("CHECK (tee_type IN (").count(),
-            5,
-            "four lists of every type, and the firmware's"
-        );
-        assert_eq!(
-            normalised.matches(expected.as_str()).count(),
-            4,
-            "every list must be {expected}"
-        );
-        assert_eq!(
-            normalised.matches(firmware.as_str()).count(),
-            1,
-            "the firmware's list is {firmware}"
-        );
+        assert_eq!(SCHEMA.matches("CHECK ((tee_type = ANY (ARRAY[").count(), 3, "two lists of every type, and the firmware's");
+        assert_eq!(SCHEMA.matches(expected.as_str()).count(), 2, "every list must be {expected}");
+        assert_eq!(SCHEMA.matches(firmware.as_str()).count(), 1, "the firmware's list is {firmware}");
         assert!(!expected.contains("SGX"));
     }
 
@@ -2331,7 +2311,7 @@ mod pg_integration {
         let statements = ddl();
         assert!(
             statements.len() > 30,
-            "the allow-list found only {} statements in occam_database.sql, which \
+            "the allow-list found only {} statements in the schema's migration, which \
              means the reference changed shape and this module is no longer \
              applying it",
             statements.len()
@@ -2487,18 +2467,12 @@ mod pg_integration {
     }
 
     /// The statement text of one trigger function and its trigger, out of the
-    /// schema: `ddl()` applies only CREATE TABLE and CREATE INDEX, and a
-    /// function body holds `;`, which its splitter would cut.
+    /// migration: `ddl()` applies tables, constraints and indexes only.
     fn trigger_sql(function: &str, trigger: &str) -> (String, String) {
-        let start = SCHEMA
-            .find(&format!("CREATE OR REPLACE FUNCTION {function}()"))
-            .unwrap_or_else(|| panic!("{function} is in the schema"));
-        let body_end = SCHEMA[start..].find("$$;").expect("the body ends") + start + 3;
-        let t = SCHEMA
-            .find(&format!("CREATE TRIGGER {trigger}"))
-            .unwrap_or_else(|| panic!("{trigger} is in the schema"));
-        let t_end = SCHEMA[t..].find(';').expect("the trigger ends") + t;
-        (SCHEMA[start..body_end].to_owned(), SCHEMA[t..t_end].to_owned())
+        (
+            occam_shared::schema_fixture::function(SCHEMA, function),
+            schema_statement(&format!("CREATE TRIGGER {trigger} ")),
+        )
     }
 
     /// Consumption against the real tables and the real one-way trigger
@@ -4070,25 +4044,22 @@ mod pg_integration {
         teardown(pool, &schema).await;
     }
 
-    /// One statement of the reference schema, from `start` to the first
-    /// `end` after it, as written - for the function and trigger bodies the
-    /// allow-listed `ddl()` cannot split on `;`. Taken from the file rather
-    /// than restated, so the test runs the trigger the deployment runs.
-    fn schema_statement(start: &str, end: &str) -> String {
-        let at = SCHEMA
-            .find(start)
-            .unwrap_or_else(|| panic!("occam_database.sql has `{start}`"));
-        let len = SCHEMA[at..]
-            .find(end)
-            .unwrap_or_else(|| panic!("`{start}` ends with `{end}`"));
-        SCHEMA[at..at + len + end.len()].to_owned()
+    /// The migration's statement that starts with `head`, as written - for
+    /// the function and trigger bodies the allow-listed `ddl()` leaves out.
+    /// Taken from the file rather than restated, so the test runs the
+    /// trigger the deployment runs.
+    fn schema_statement(head: &str) -> String {
+        occam_shared::schema_fixture::statements(SCHEMA)
+            .into_iter()
+            .find(|s| s.starts_with(head))
+            .unwrap_or_else(|| panic!("the migration has no `{head}`"))
     }
 
     /// The trigger that records a revoked node, applied into the fixture.
     async fn apply_node_revocation_trigger(pool: &sqlx::PgPool) {
         for stmt in [
-            schema_statement("CREATE OR REPLACE FUNCTION record_node_revocation()", "$$;"),
-            schema_statement("CREATE TRIGGER trg_enclaves_node_revocation", ";"),
+            occam_shared::schema_fixture::function(SCHEMA, "record_node_revocation"),
+            schema_statement("CREATE TRIGGER trg_enclaves_node_revocation "),
         ] {
             sqlx::query(sqlx::AssertSqlSafe(&*stmt))
                 .execute(pool)
@@ -4209,16 +4180,12 @@ mod pg_integration {
         teardown(pool, &schema).await;
     }
 
-    /// The GRANT lines the stale revocation sweep runs under, exactly as the
-    /// schema writes them: its SELECTs, its UPDATE, the blacklist's INSERT and
-    /// the two triggers' INSERTs (2026-10-06).
-    const STALE_SWEEP_GRANTS: [&str; 5] = [
-        "GRANT SELECT, INSERT, UPDATE, DELETE ON tenants TO occam;",
-        "GRANT SELECT, INSERT, UPDATE, DELETE ON enclaves TO occam;",
-        "GRANT SELECT, INSERT, UPDATE, DELETE ON attestation_records TO occam;",
-        "GRANT SELECT, INSERT ON revocation_list TO occam;",
-        "GRANT SELECT, INSERT, UPDATE ON node_revocations TO occam;",
-    ];
+    /// The tables the stale revocation sweep touches: its SELECTs, its
+    /// UPDATE, the blacklist's INSERT and the two triggers' INSERTs
+    /// (2026-10-06). The role under test holds enrollment-svc's grants on
+    /// them, as the migration writes them.
+    const STALE_SWEEP_TABLES: [&str; 5] =
+        ["tenants", "enclaves", "attestation_records", "revocation_list", "node_revocations"];
 
     /// The two revocation triggers, a role holding the sweep's grants alone,
     /// and a pool of two connections that runs as it: a test run as the
@@ -4233,9 +4200,7 @@ mod pg_integration {
         for stmt in [format!("CREATE ROLE {role} NOLOGIN"), format!("GRANT USAGE ON SCHEMA {schema} TO {role}")] {
             sqlx::query(sqlx::AssertSqlSafe(&*stmt)).execute(pool).await.unwrap_or_else(|e| panic!("{stmt}: {e}"));
         }
-        for grant in STALE_SWEEP_GRANTS {
-            assert!(SCHEMA.contains(grant), "the schema lacks {grant}");
-            let stmt = grant.replace("TO occam;", &format!("TO {role}"));
+        for stmt in occam_shared::schema_fixture::grant_statements(SCHEMA, "occam_enrollment", &STALE_SWEEP_TABLES, &role) {
             sqlx::query(sqlx::AssertSqlSafe(&*stmt)).execute(pool).await.unwrap_or_else(|e| panic!("{stmt}: {e}"));
         }
         let (on_schema, on_role) = (schema.to_owned(), role.clone());
@@ -4833,45 +4798,31 @@ mod measurement_format {
 /// is asserted against the GRANT line itself.
 #[cfg(test)]
 mod grants {
-    const SCHEMA: &str = include_str!("../../database/occam_database.sql");
+    const SCHEMA: &str = occam_shared::schema_fixture::SCHEMA;
+
+    /// The privileges enrollment-svc's role holds on `table`.
+    fn held(table: &str) -> std::collections::BTreeSet<String> {
+        occam_shared::schema_fixture::granted(SCHEMA, "occam_enrollment", table)
+    }
+
+    /// Whether the migration's CREATE TABLE `table` declares `line`, a
+    /// column line as pg_dump writes it.
+    fn declares(table: &str, line: &str) -> bool {
+        occam_shared::schema_fixture::create_table(SCHEMA, table).lines().any(|l| l == line)
+    }
 
     /// The supersession sweep reads `agent_certificates` and `enclaves` and
-    /// revokes with an UPDATE (2026-10-05): all in `occam`'s grants; the
-    /// column it waits on is declared in the CREATE TABLE (fresh installs)
-    /// **and** added by its convergence ALTER (live databases, where
-    /// `CREATE TABLE IF NOT EXISTS` does nothing). A word in a comment is
-    /// neither, so the two are matched as statements, comments removed.
+    /// revokes with an UPDATE (2026-10-05): all in enrollment-svc's grants;
+    /// the column it waits on is declared in the CREATE TABLE.
     #[test]
     fn the_supersession_sweep_is_granted_and_its_column_exists() {
-        assert!(SCHEMA.contains("GRANT SELECT, INSERT, UPDATE, DELETE ON agent_certificates TO occam;"));
-        assert!(SCHEMA.contains("GRANT SELECT, INSERT, UPDATE, DELETE ON enclaves TO occam;"));
-        let code: String = SCHEMA
-            .lines()
-            .map(|l| l.split("--").next().unwrap_or(""))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let created = code
-            .find("CREATE TABLE IF NOT EXISTS agent_certificates (")
-            .expect("agent_certificates is created");
-        let body_end = created + code[created..].find(");").expect("its CREATE ends");
+        for needed in ["SELECT", "UPDATE"] {
+            assert!(held("agent_certificates").contains(needed), "{needed}");
+            assert!(held("enclaves").contains(needed), "{needed}");
+        }
         assert!(
-            code[created..body_end]
-                .lines()
-                .any(|l| {
-                    // `first_presented_at TIMESTAMPTZ,`: the type carries the
-                    // column list's comma.
-                    let words: Vec<&str> =
-                        l.split_whitespace().map(|w| w.trim_end_matches(',')).collect();
-                    words.starts_with(&["first_presented_at", "TIMESTAMPTZ"])
-                }),
-            "agent_certificates.first_presented_at TIMESTAMPTZ must be a column of the CREATE TABLE"
-        );
-        let normalised = code.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(
-            normalised.contains(
-                "ALTER TABLE agent_certificates ADD COLUMN IF NOT EXISTS first_presented_at TIMESTAMPTZ;"
-            ),
-            "and the convergence block must add it to a live database"
+            declares("agent_certificates", "    first_presented_at timestamp with time zone,"),
+            "agent_certificates.first_presented_at must be a column of the CREATE TABLE"
         );
     }
 
@@ -4879,11 +4830,11 @@ mod grants {
     /// certificate INSERT takes the CA row `FOR SHARE` - which PostgreSQL
     /// grants only to a role holding UPDATE on `pki_certificates` - keeps it
     /// only while it is live, and writes `issuer_ca_id`, a column the CREATE
-    /// TABLE declares and the convergence block adds to a live table.
+    /// TABLE declares.
     #[test]
     fn the_recording_fence_is_granted_and_its_column_exists() {
-        assert!(SCHEMA.contains("GRANT SELECT, INSERT, UPDATE, DELETE ON pki_certificates TO occam;"));
-        assert!(SCHEMA.contains("GRANT SELECT, INSERT, UPDATE, DELETE ON agent_certificates TO occam;"));
+        assert!(held("pki_certificates").contains("UPDATE"));
+        assert!(held("agent_certificates").contains("INSERT"));
         let sql = super::AGENT_CERTIFICATE_INSERT
             .split_whitespace()
             .collect::<Vec<_>>()
@@ -4895,58 +4846,34 @@ mod grants {
             "{sql}"
         );
         assert!(sql.ends_with(", issuer_ca_id) SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, issuer.id FROM issuer"), "{sql}");
-        let code: String = SCHEMA
-            .lines()
-            .map(|l| l.split("--").next().unwrap_or(""))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let normalised = code.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(normalised.contains("ALTER TABLE agent_certificates ADD COLUMN IF NOT EXISTS issuer_ca_id UUID;"));
-        let created = code
-            .find("CREATE TABLE IF NOT EXISTS agent_certificates (")
-            .expect("agent_certificates is created");
-        let body_end = created + code[created..].find(");").expect("its CREATE ends");
         assert!(
-            code[created..body_end]
-                .lines()
-                .any(|l| l.split_whitespace().collect::<Vec<_>>() == ["issuer_ca_id", "UUID,"]),
+            declares("agent_certificates", "    issuer_ca_id uuid,"),
             "agent_certificates.issuer_ca_id must be a column of the CREATE TABLE"
         );
     }
 
     /// The re-seal job's UPDATE of `enclaves` (known gap 06).
     #[test]
-    fn occam_may_update_enclaves() {
-        assert!(SCHEMA.contains("GRANT SELECT, INSERT, UPDATE, DELETE ON enclaves TO occam;"));
+    fn enrollment_svc_may_update_enclaves() {
+        assert!(held("enclaves").contains("UPDATE"));
     }
 
     #[test]
     fn node_revocations_and_bootstrap_tokens_are_granted() {
-        // SELECT for `outstanding_node_revocation`, INSERT for the trigger an
-        // api-gw revocation fires, UPDATE for the reinstatement.
-        assert!(SCHEMA.contains("GRANT SELECT, INSERT, UPDATE ON node_revocations TO occam;"));
+        use occam_shared::schema_fixture::set;
+        // SELECT for `outstanding_node_revocation`, INSERT for the trigger
+        // an enclave's revocation fires; the reinstatement is api-gw's.
+        assert_eq!(held("node_revocations"), set(&["SELECT", "INSERT"]));
         // `spend_bootstrap_token` is `INSERT … ON CONFLICT DO NOTHING`: no
         // UPDATE needed, and none granted.
-        assert!(SCHEMA.contains("GRANT SELECT, INSERT ON bootstrap_tokens_spent TO occam;"));
+        assert_eq!(held("bootstrap_tokens_spent"), set(&["SELECT", "INSERT"]));
         // The nonce spend is `INSERT … ON CONFLICT DO NOTHING` too; DELETE is
         // for the retention sweep of expired rows (2026-09-29). No UPDATE.
-        assert!(SCHEMA.contains("GRANT SELECT, INSERT, DELETE ON enrolment_nonces_spent TO occam;"));
+        assert_eq!(held("enrolment_nonces_spent"), set(&["SELECT", "INSERT", "DELETE"]));
         assert!(
             super::ENROLMENT_NONCE_SPEND.contains("ON CONFLICT (nonce) DO NOTHING"),
-            "an upsert needs UPDATE, which occam does not hold"
+            "an upsert needs UPDATE, which enrollment-svc's role does not hold"
         );
-        // Each grant after its CREATE TABLE: the grant block at the top runs
-        // before either table exists, and a GRANT on a missing table stops a
-        // fresh install's initdb (2026-09-23).
-        for table in ["node_revocations", "bootstrap_tokens_spent", "enrolment_nonces_spent"] {
-            let created = SCHEMA
-                .find(&format!("CREATE TABLE IF NOT EXISTS {table} ("))
-                .unwrap_or_else(|| panic!("{table} is created"));
-            let granted = SCHEMA
-                .find(&format!(" ON {table} TO occam;"))
-                .unwrap_or_else(|| panic!("{table} is granted"));
-            assert!(created < granted, "{table} is granted before it is created");
-        }
     }
 }
 
@@ -5105,7 +5032,7 @@ mod presented_successors_sql {
 mod credential_grants {
     use super::*;
 
-    const SCHEMA: &str = include_str!("../../database/occam_database.sql");
+    const SCHEMA: &str = occam_shared::schema_fixture::SCHEMA;
 
     /// The columns a statement's `SET` assigns.
     fn assigned(statement: &str) -> Vec<String> {
@@ -5121,11 +5048,13 @@ mod credential_grants {
 
     #[test]
     fn the_credential_statements_need_only_what_the_schema_grants() {
-        assert!(SCHEMA.contains("GRANT SELECT, INSERT ON enrolment_credential_nodes TO occam;"));
-        assert!(SCHEMA.contains("GRANT SELECT, INSERT ON enrolment_credentials TO occam;"));
-        let updatable = "GRANT UPDATE (nodes_admitted, last_used_at, revoked_at, revoked_by, tenant_signature) \
-                         ON enrolment_credentials TO occam;";
-        assert!(SCHEMA.contains(updatable), "the column grant changed: read it again");
+        use occam_shared::schema_fixture::{granted, grantees, set};
+        assert_eq!(granted(SCHEMA, "occam_enrollment", "enrolment_credential_nodes"), set(&["SELECT", "INSERT"]));
+        assert_eq!(
+            granted(SCHEMA, "occam_enrollment", "enrolment_credentials"),
+            set(&["SELECT", "UPDATE(last_used_at)", "UPDATE(nodes_admitted)"]),
+            "the grant changed: read it again"
+        );
         // The expiry is read as the shared module says, never rounded, and
         // the row is the one api-gw reads.
         assert!(
@@ -5143,14 +5072,16 @@ mod credential_grants {
             for column in assigned(statement) {
                 assert!(
                     ["nodes_admitted", "last_used_at"].contains(&column.as_str()),
-                    "{column} is assigned and `occam` holds no UPDATE on it"
+                    "{column} is assigned and enrollment-svc's role holds no UPDATE on it"
                 );
             }
         }
         // No DELETE on either: a credential stays, revoked, as the record of
         // what it admitted, and an admitted node is never un-admitted.
         for table in ["enrolment_credentials", "enrolment_credential_nodes"] {
-            assert!(!SCHEMA.contains(&format!("DELETE ON {table} TO occam")), "{table}");
+            for role in grantees(SCHEMA, table) {
+                assert!(!granted(SCHEMA, &role, table).contains("DELETE"), "{role} may delete from {table}");
+            }
         }
     }
 

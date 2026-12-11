@@ -333,15 +333,15 @@ mod tests {
             NONCE_GRACE_SECS >= i64::try_from(occam_shared::enrolment_nonce::CLOCK_SKEW_SECS).unwrap(),
             "the grace covers the skew replicas tolerate"
         );
-        let schema = include_str!("../../database/occam_database.sql");
-        assert!(schema.contains("GRANT SELECT, INSERT, DELETE ON enrolment_nonces_spent TO occam;"));
+        let schema = occam_shared::schema_fixture::SCHEMA;
+        assert!(occam_shared::schema_fixture::granted(schema, "occam_enrollment", "enrolment_nonces_spent").contains("DELETE"));
     }
 
     /// The grant the sweep needs, read from the schema: a test run as the
     /// superuser cannot see a missing one.
     #[test]
-    fn occam_may_delete_agent_certificates() {
-        let schema = include_str!("../../database/occam_database.sql");
-        assert!(schema.contains("GRANT SELECT, INSERT, UPDATE, DELETE ON agent_certificates TO occam;"));
+    fn enrollment_svc_may_delete_agent_certificates() {
+        let schema = occam_shared::schema_fixture::SCHEMA;
+        assert!(occam_shared::schema_fixture::granted(schema, "occam_enrollment", "agent_certificates").contains("DELETE"));
     }
 }

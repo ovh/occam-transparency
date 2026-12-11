@@ -132,8 +132,8 @@ const SUPERSEDE_SQL: &str = concat!(
 /// The schema's grants on the two tables, as the tests hold them.
 #[cfg(test)]
 const GRANTS: [&str; 2] = [
-    "GRANT SELECT, INSERT ON policy_key_modes TO occam;",
-    "GRANT SELECT, INSERT ON policy_key_mode_supersessions TO occam;",
+    "GRANT SELECT,INSERT ON TABLE policy_key_modes TO occam_api_gw;",
+    "GRANT SELECT,INSERT ON TABLE policy_key_mode_supersessions TO occam_api_gw;",
 ];
 
 /// The answer of both routes.
@@ -544,8 +544,8 @@ mod tests {
     fn the_modes_are_the_sdks() {
         let sdk = include_str!("../../../../clients/occam-sdk-python/occam/image.py");
         assert!(sdk.contains("KEY_MODES = (\"whole\", \"split\", \"customer\")"));
-        let schema = include_str!("../../../database/occam_database.sql");
-        assert!(schema.contains("CHECK (key_mode IN ('whole', 'split', 'customer'))"));
+        let schema = occam_shared::schema_fixture::SCHEMA;
+        assert!(schema.contains("CHECK ((key_mode = ANY (ARRAY['whole'::text, 'split'::text, 'customer'::text])))"));
     }
 
     /// TRANSPARENCY: one mode, once; customer only over no secret.
@@ -654,27 +654,19 @@ mod tests {
     #[test]
     fn the_statements_need_no_more_than_the_grant() {
         assert!(INSERT_SQL.contains("ON CONFLICT DO NOTHING") && !INSERT_SQL.contains("DO UPDATE"));
-        let schema = include_str!("../../../database/occam_database.sql");
+        let schema = occam_shared::schema_fixture::SCHEMA;
         let granted: Vec<&str> = schema
             .lines()
             .map(str::trim)
-            .filter(|l| l.starts_with("GRANT") && l.contains(" ON policy_key_modes "))
+            .filter(|l| l.starts_with("GRANT") && l.contains(" ON TABLE policy_key_modes "))
             .collect();
         let supersessions: Vec<&str> = schema
             .lines()
             .map(str::trim)
-            .filter(|l| l.starts_with("GRANT") && l.contains(" ON policy_key_mode_supersessions "))
+            .filter(|l| l.starts_with("GRANT") && l.contains(" ON TABLE policy_key_mode_supersessions "))
             .collect();
-        // S-DBROLES: and api-gw's own role, the same privileges, no more.
-        assert_eq!(
-            [granted, supersessions].concat(),
-            [
-                GRANTS[0],
-                "GRANT SELECT, INSERT ON policy_key_modes TO occam_api_gw;",
-                GRANTS[1],
-                "GRANT SELECT, INSERT ON policy_key_mode_supersessions TO occam_api_gw;",
-            ]
-        );
+        // S-DBROLES: api-gw's own role alone, SELECT and INSERT, no more.
+        assert_eq!([granted, supersessions].concat(), GRANTS);
         assert!(IS_CUSTOMER_SQL.ends_with("= 'customer'"));
         assert!(!SUPERSEDE_SQL.contains("ON CONFLICT"), "a supersession is appended, never merged");
     }
@@ -852,7 +844,7 @@ mod pg_integration {
     use occam_shared::audit_client::AuditClient;
     use sqlx::postgres::PgPoolOptions;
 
-    const SCHEMA: &str = include_str!("../../../database/occam_database.sql");
+    const SCHEMA: &str = occam_shared::schema_fixture::SCHEMA;
 
     async fn fixture() -> sqlx::PgPool {
         let url = std::env::var("OCCAM_TEST_DATABASE_URL")
