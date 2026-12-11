@@ -660,10 +660,18 @@ const LIVE_CREDENTIALS_SQL: &str =
 /// cleared, so a restore does not bring them back. Returns how many were
 /// revoked and how many could not be, or `None` when they could not be
 /// listed.
+///
+/// `keys_lost`: a purge whose tenant's OKMS keys are gone (the job's
+/// `acknowledge_keys_lost`) files each entry under the system tenant, the
+/// tenant named in its details, as every other step of such a purge does
+/// (`tenant_purge::tenant_entry`): audit-svc cannot write under a tenant
+/// whose keys are gone, and the mandatory entry refused every revocation
+/// (seen in production on 2026-12-11, 25 credentials of one tenant).
 pub async fn revoke_tenant_credentials(
     state: &AppState,
     tenant_id: Uuid,
     actor: &AuditActor,
+    keys_lost: bool,
 ) -> Option<(u64, u64)> {
     let ids: Vec<Uuid> = match sqlx::query_scalar(LIVE_CREDENTIALS_SQL).bind(tenant_id).fetch_all(&state.db).await {
         Ok(ids) => ids,
@@ -675,12 +683,16 @@ pub async fn revoke_tenant_credentials(
     let (mut revoked, mut failed) = (0_u64, 0_u64);
     for id in ids {
         let entry = AuditEntry {
-            tenant_id,
+            tenant_id: if keys_lost { occam_shared::types::SYSTEM_TENANT_ID } else { tenant_id },
             actor: actor.kind.clone(),
             actor_id: actor.id.clone(),
             action: AuditAction::EnrolmentCredentialRevoked,
             enclave_id: None,
-            details_plaintext: format!("id={id} revoke_enclaves=false tenant_deleted=true").into_bytes(),
+            details_plaintext: if keys_lost {
+                format!("id={id} revoke_enclaves=false tenant_deleted=true tenant={tenant_id} keys_lost=true").into_bytes()
+            } else {
+                format!("id={id} revoke_enclaves=false tenant_deleted=true").into_bytes()
+            },
         };
         if state.audit_client.require(entry).await.is_err() {
             failed += 1;
@@ -752,7 +764,7 @@ async fn delete_tenant(
             // secrets after the tenant was deleted.
             let actor = crate::middleware::auth::audit_actor(Some(&identity), identity.tenant_id);
             let outcome = revoke_tenant_enclaves(&state, tenant_id, &actor).await;
-            let credentials = revoke_tenant_credentials(&state, tenant_id, &actor).await;
+            let credentials = revoke_tenant_credentials(&state, tenant_id, &actor, false).await;
             (
                 StatusCode::OK,
                 Json(serde_json::json!({
@@ -1078,7 +1090,7 @@ mod restore_tests {
             .and_then(|rest| rest.split("\n}\n").next())
             .expect("delete_tenant is in the file");
         let enclaves = delete.find("revoke_tenant_enclaves(&state, tenant_id, &actor)").expect("enclaves revoked");
-        let credentials = delete.find("revoke_tenant_credentials(&state, tenant_id, &actor)").expect("credentials revoked");
+        let credentials = delete.find("revoke_tenant_credentials(&state, tenant_id, &actor, false)").expect("credentials revoked");
         assert!(enclaves < credentials);
         let helper = source
             .split("\npub async fn revoke_tenant_credentials(")

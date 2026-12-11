@@ -192,14 +192,18 @@ fn opened() -> &'static std::sync::Mutex<Opened> {
 }
 
 /// The cache key of a ciphertext: bound to the tenant and region whose key
-/// opens it, so one tenant's bytes copied into another's row are a miss and
-/// go to OKMS - where they do not open.
-fn opened_key(tenant_id: Uuid, region: &str, stored: &[u8]) -> [u8; 32] {
-    let mut input = Vec::with_capacity(64 + region.len() + stored.len());
-    input.extend_from_slice(b"occam/policy-whitelist-opened/v1\0");
+/// opens it, and to the column and row it is read from (its S-DBAD
+/// associated data), so bytes copied into another tenant's row, another
+/// policy or the other column are a miss and go to OKMS and the envelope -
+/// where they do not open.
+fn opened_key(tenant_id: Uuid, region: &str, associated_data: &[u8], stored: &[u8]) -> [u8; 32] {
+    let mut input = Vec::with_capacity(72 + region.len() + associated_data.len() + stored.len());
+    input.extend_from_slice(b"occam/policy-whitelist-opened/v2\0");
     input.extend_from_slice(tenant_id.as_bytes());
-    input.extend_from_slice(&u32::try_from(region.len()).unwrap_or(u32::MAX).to_be_bytes());
-    input.extend_from_slice(region.as_bytes());
+    for part in [region.as_bytes(), associated_data] {
+        input.extend_from_slice(&u32::try_from(part.len()).unwrap_or(u32::MAX).to_be_bytes());
+        input.extend_from_slice(part);
+    }
     input.extend_from_slice(stored);
     crate::crypto::sha256(&input)
 }
@@ -400,7 +404,7 @@ async fn signable_of_row<K: KmsClient + ?Sized>(
 
     let mrenclave = open_whitelist(
         kms,
-        tenant_id,
+        (tenant_id, id, crate::column_binding::POLICIES_MRENCLAVE_WHITELIST),
         region,
         row.get("mrenclave_whitelist_enc"),
         shape.mrenclave_encrypted,
@@ -410,7 +414,7 @@ async fn signable_of_row<K: KmsClient + ?Sized>(
     .await?;
     let mrsigner = open_whitelist(
         kms,
-        tenant_id,
+        (tenant_id, id, crate::column_binding::POLICIES_MRSIGNER_WHITELIST),
         region,
         row.get("mrsigner_whitelist_enc"),
         shape.mrsigner_encrypted,
@@ -529,9 +533,12 @@ fn signable_gpu_of(columns: &crate::policy_rules::GpuColumns) -> Result<Option<S
     }))
 }
 
+/// One whitelist `column` of the policy `(tenant_id, policy_id)`, opened
+/// bound to that row and column (S-DBAD) when the row's shape says it is
+/// sealed.
 async fn open_whitelist<K: KmsClient + ?Sized>(
     kms: &K,
-    tenant_id: Uuid,
+    (tenant_id, policy_id, column): (Uuid, Uuid, crate::column_binding::Column),
     region: &str,
     stored: Vec<u8>,
     encrypted: bool,
@@ -542,11 +549,12 @@ async fn open_whitelist<K: KmsClient + ?Sized>(
         return Ok(Vec::new());
     }
     let plain = if encrypted {
-        let key = opened_key(tenant_id, region, &stored);
+        let row = crate::column_binding::tenant_row(tenant_id, policy_id);
+        let key = opened_key(tenant_id, region, &crate::column_binding::associated_data(column, &row), &stored);
         if let Some(plain) = opened_get(&key, std::time::Instant::now()) {
             plain
         } else {
-            let plain = crate::tenant_crypto::open(kms, tenant_id, region, &stored)
+            let plain = crate::column_binding::open_for_tenant(kms, tenant_id, region, column, &row, &stored)
                 .await
                 .map_err(|e| match e {
                     crate::errors::KmsError::Unavailable => LoadError::Storage(format!(
@@ -1150,7 +1158,7 @@ mod opened_whitelist_tests {
         let tenant = Uuid::new_v4();
         let (blob, list) = sealed(&kms, tenant, 0xa1).await;
         for _ in 0..3 {
-            let got = open_whitelist(&kms, tenant, REGION, blob.clone(), true, FORMAT_LENGTH_PREFIXED, "p")
+            let got = open_whitelist(&kms, (tenant, POLICY, MRENCLAVE), REGION, blob.clone(), true, FORMAT_LENGTH_PREFIXED, "p")
                 .await
                 .unwrap();
             assert_eq!(got, list);
@@ -1159,9 +1167,36 @@ mod opened_whitelist_tests {
 
         // Another tenant presenting the same bytes is not served from it.
         let other = Uuid::new_v4();
-        let refused = open_whitelist(&kms, other, REGION, blob, true, FORMAT_LENGTH_PREFIXED, "p").await;
+        let refused = open_whitelist(&kms, (other, POLICY, MRENCLAVE), REGION, blob, true, FORMAT_LENGTH_PREFIXED, "p").await;
         assert!(refused.is_err(), "another tenant's ciphertext opened");
         assert_eq!(kms.decrypts.load(Ordering::SeqCst), 3, "a miss, then the historical name");
+    }
+
+    const POLICY: Uuid = Uuid::from_u128(0x5db1_0001);
+    const MRENCLAVE: crate::column_binding::Column = crate::column_binding::POLICIES_MRENCLAVE_WHITELIST;
+
+    /// S-DBAD: a bound list opened (and cached) for its policy, copied into
+    /// another policy of the same tenant or into the other column, is a
+    /// cache miss and does not open.
+    #[tokio::test]
+    async fn a_bound_whitelist_moved_to_another_policy_misses_the_cache_and_does_not_open() {
+        let kms = Counting::default();
+        let tenant = Uuid::new_v4();
+        let list = vec![Measurement::from_bytes(&[0xc3; 48]).unwrap()];
+        let row = crate::column_binding::tenant_row(tenant, POLICY);
+        let blob = crate::column_binding::seal_for_tenant(&kms, tenant, REGION, MRENCLAVE, &row, &serialize(&list))
+            .await
+            .unwrap();
+        let got = open_whitelist(&kms, (tenant, POLICY, MRENCLAVE), REGION, blob.clone(), true, FORMAT_LENGTH_PREFIXED, "p")
+            .await
+            .unwrap();
+        assert_eq!(got, list);
+        let other_policy = Uuid::from_u128(0x5db1_0002);
+        let moved = open_whitelist(&kms, (tenant, other_policy, MRENCLAVE), REGION, blob.clone(), true, FORMAT_LENGTH_PREFIXED, "p").await;
+        assert!(moved.is_err(), "a list moved to another policy opened");
+        let mrsigner = crate::column_binding::POLICIES_MRSIGNER_WHITELIST;
+        let moved = open_whitelist(&kms, (tenant, POLICY, mrsigner), REGION, blob, true, FORMAT_LENGTH_PREFIXED, "p").await;
+        assert!(moved.is_err(), "a list moved to the other column opened");
     }
 
     /// An OKMS that does not answer is a transient fault the caller can
@@ -1172,13 +1207,21 @@ mod opened_whitelist_tests {
         let tenant = Uuid::new_v4();
         let (blob, _) = sealed(&kms, tenant, 0xb2).await;
         kms.down.store(true, Ordering::SeqCst);
-        let err = open_whitelist(&kms, tenant, REGION, blob, true, FORMAT_LENGTH_PREFIXED, "p")
+        let err = open_whitelist(&kms, (tenant, POLICY, MRENCLAVE), REGION, blob, true, FORMAT_LENGTH_PREFIXED, "p")
             .await
             .unwrap_err();
         assert!(err.is_kms_unavailable(), "{err}");
 
         kms.down.store(false, Ordering::SeqCst);
-        let err = open_whitelist(&kms, tenant, REGION, b"not a ciphertext".to_vec(), true, FORMAT_LENGTH_PREFIXED, "p")
+        let err = open_whitelist(
+            &kms,
+            (tenant, POLICY, MRENCLAVE),
+            REGION,
+            b"not a ciphertext".to_vec(),
+            true,
+            FORMAT_LENGTH_PREFIXED,
+            "p",
+        )
             .await
             .unwrap_err();
         assert!(!err.is_kms_unavailable(), "{err}");

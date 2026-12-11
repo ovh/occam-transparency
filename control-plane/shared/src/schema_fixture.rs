@@ -4,9 +4,10 @@
 //! the `test-mocks` feature, for the crates that enable it from their
 //! `[dev-dependencies]`. Since 2026-12-11 the schema is
 //! `control-plane/database/migrations/` (sql-migrate files, `admin/v0001.sql`
-//! then `v0001.sql`), the convergent `occam_database.sql` it replaced being
-//! in git history: [`SCHEMA`] and [`ADMIN`] are those files, [`statements`]
-//! their Up section cut into statements as sql-migrate cuts it (a
+//! then `v0001.sql`, `v0002.sql`, ...), the convergent `occam_database.sql`
+//! it replaced being in git history: [`SCHEMA`] is every schema migration in
+//! order and [`ADMIN`] the admin one, [`statements`] their Up sections cut
+//! into statements as sql-migrate cuts them (a
 //! `StatementBegin`/`StatementEnd` block whole, any other statement at the
 //! `;` that ends a line), and [`ddl`] the part a database test builds its
 //! tables from. The readers below ([`create_table`], [`function`],
@@ -17,26 +18,64 @@
 
 use std::collections::BTreeSet;
 
-/// The schema's migration, `v0001.sql`: every table, constraint, index,
-/// function, trigger, grant and seed row of a new deployment.
-pub const SCHEMA: &str = include_str!("../../database/migrations/v0001.sql");
+/// The schema's migrations, in the order sql-migrate applies them.
+///
+/// `v0001.sql` (every table, constraint, index, function, trigger, grant and
+/// seed row of a new deployment) then `v0002.sql` (lot G: comments, bounds,
+/// forms, storage, BRIN). A new migration is added here; the test
+/// `every_migration_of_the_directory_is_in_the_schema` refuses one left out.
+pub const SCHEMA: &str = concat!(
+    include_str!("../../database/migrations/v0001.sql"),
+    "\n",
+    include_str!("../../database/migrations/v0002.sql"),
+);
+
+/// How many schema migrations [`SCHEMA`] holds.
+pub const SCHEMA_MIGRATIONS: usize = 2;
 
 /// The superuser's migration, `admin/v0001.sql`: the roles, the schema
 /// `keycloak`, `public` owned by the superuser.
 pub const ADMIN: &str = include_str!("../../database/migrations/admin/v0001.sql");
 
-/// The Up section of a migration: after `-- +migrate Up`, before
-/// `-- +migrate Down`.
+/// The Up sections of one migration or of several in a row: each after its
+/// `-- +migrate Up`, before its `-- +migrate Down`, in order.
 ///
 /// # Panics
 ///
-/// When the migration has no Up marker.
+/// When the text has no Up marker.
 #[must_use]
-pub fn up(migration: &str) -> String {
-    let text = migration.replace("\r\n", "\n");
-    let start = text.find("-- +migrate Up").expect("a migration has an Up section");
-    let body = &text[start + "-- +migrate Up".len()..];
-    body.split("-- +migrate Down").next().unwrap_or_default().to_owned()
+pub fn up(migrations: &str) -> String {
+    const UP: &str = "-- +migrate Up";
+    let text = migrations.replace("\r\n", "\n");
+    assert!(text.contains(UP), "a migration has an Up section");
+    let mut out = String::new();
+    let mut rest = text.as_str();
+    while let Some(start) = rest.find(UP) {
+        let body = &rest[start + UP.len()..];
+        let end = body.find("-- +migrate Down").unwrap_or(body.len());
+        out.push_str(&body[..end]);
+        out.push('\n');
+        rest = &body[end..];
+    }
+    out
+}
+
+/// The functions a table's CHECK calls (lot G: `text_elements_at_most`),
+/// each as `CREATE OR REPLACE FUNCTION`, so that the tables of [`ddl`] and
+/// [`table_ddl`] can be built, once or table by table, in any schema.
+fn check_functions(migration: &str, checks: &[String]) -> Vec<String> {
+    statements(migration)
+        .into_iter()
+        .filter_map(|s| {
+            let rest = s.strip_prefix("CREATE FUNCTION ")?;
+            let name = rest.split('(').next()?;
+            let called = format!("{name}(");
+            checks
+                .iter()
+                .any(|c| c.contains(" CHECK (") && c.contains(&called))
+                .then(|| format!("CREATE OR REPLACE FUNCTION {rest}"))
+        })
+        .collect()
 }
 
 /// The statements of a migration's Up section, in order, as sql-migrate runs
@@ -77,15 +116,16 @@ pub fn statements(migration: &str) -> Vec<String> {
 
 /// The statements a database test builds its tables from, in file order.
 ///
-/// The tables, their constraints and identity columns (`ALTER TABLE`) and
-/// their indexes. Not the functions, triggers, rule, comments, grants or
-/// seed rows: a test that needs one of them applies it itself (or uses
+/// The functions a CHECK calls first (as `CREATE OR REPLACE`), then the
+/// tables, their constraints and identity columns (`ALTER TABLE`) and their
+/// indexes. Not the other functions, the triggers, rule, comments, grants
+/// or seed rows: a test that needs one of them applies it itself (or uses
 /// `service_roles_fixture`, which runs the migrations whole). Unqualified,
 /// as the migration writes them, so they land in the first schema of the
 /// session's `search_path`.
 #[must_use]
 pub fn ddl(migration: &str) -> Vec<String> {
-    statements(migration)
+    let tables: Vec<String> = statements(migration)
         .into_iter()
         .filter(|s| {
             s.starts_with("CREATE TABLE ")
@@ -93,7 +133,10 @@ pub fn ddl(migration: &str) -> Vec<String> {
                 || s.starts_with("CREATE INDEX ")
                 || s.starts_with("CREATE UNIQUE INDEX ")
         })
-        .collect()
+        .collect();
+    let mut out = check_functions(migration, &tables);
+    out.extend(tables);
+    out
 }
 
 /// The `CREATE TABLE name (...)` statement of the migration, as written.
@@ -127,8 +170,9 @@ pub fn table_statements(migration: &str, table: &str) -> Vec<String> {
 /// The statements that build `table` alone, for a test that creates it in
 /// a scratch schema of its own.
 ///
-/// Its `CREATE TABLE`, its constraints but the foreign keys (whose tables
-/// the test does not create) and its indexes.
+/// The functions its CHECKs call (as `CREATE OR REPLACE`), its `CREATE
+/// TABLE`, its constraints but the foreign keys (whose tables the test does
+/// not create) and its indexes.
 ///
 /// # Panics
 ///
@@ -138,7 +182,7 @@ pub fn table_ddl(migration: &str, table: &str) -> Vec<String> {
     let create = format!("CREATE TABLE {table} (");
     let alter = format!("ALTER TABLE ONLY {table}\n");
     let index = format!(" ON {table} USING ");
-    let out: Vec<String> = statements(migration)
+    let table_statements: Vec<String> = statements(migration)
         .into_iter()
         .filter(|s| {
             s.starts_with(&create)
@@ -146,7 +190,9 @@ pub fn table_ddl(migration: &str, table: &str) -> Vec<String> {
                 || ((s.starts_with("CREATE INDEX ") || s.starts_with("CREATE UNIQUE INDEX ")) && s.contains(&index))
         })
         .collect();
-    assert!(out.first().is_some_and(|s| s.starts_with(&create)), "no CREATE TABLE {table} in the migration");
+    assert!(table_statements.first().is_some_and(|s| s.starts_with(&create)), "no CREATE TABLE {table} in the migration");
+    let mut out = check_functions(migration, &table_statements);
+    out.extend(table_statements);
     out
 }
 
@@ -214,7 +260,7 @@ pub fn set(privileges: &[&str]) -> BTreeSet<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{create_table, ddl, function, granted, grantees, set, statements, up, ADMIN, SCHEMA};
+    use super::{create_table, ddl, function, granted, grantees, set, statements, table_ddl, up, ADMIN, SCHEMA, SCHEMA_MIGRATIONS};
 
     /// A block between StatementBegin and StatementEnd stays whole, a `;`
     /// inside a line or a string literal does not cut a statement, and the
@@ -246,9 +292,40 @@ mod tests {
             assert!(s.ends_with(';'), "{s}");
             assert!(!s.contains("GRANT ") && !s.starts_with("CREATE FUNCTION") && !s.starts_with("INSERT"), "{s}");
         }
+        // The one function a CHECK calls comes first, replaceable.
+        let functions: Vec<&String> = ddl.iter().filter(|s| s.starts_with("CREATE OR REPLACE FUNCTION")).collect();
+        assert_eq!(functions.len(), 1, "{functions:#?}");
+        assert!(functions[0].starts_with("CREATE OR REPLACE FUNCTION text_elements_at_most("), "{}", functions[0]);
+        assert!(ddl[0].starts_with("CREATE OR REPLACE FUNCTION"), "{}", ddl[0]);
         assert!(ddl.iter().any(|s| s.contains("ADD GENERATED BY DEFAULT AS IDENTITY")), "audit_log's identity");
         assert!(create_table(SCHEMA, "collateral_endpoints").ends_with("\n);"));
         assert!(create_table(SCHEMA, "mrenclave_whitelist").contains("\n    mac bytea,\n"), "the whitelist's row MAC");
+    }
+
+    /// [`SCHEMA`] is every schema migration of the directory, in order: a
+    /// file added without its `include_str!` is refused here, and the Up
+    /// sections of both are read (v0001's tables, v0002's bounds).
+    #[test]
+    fn every_migration_of_the_directory_is_in_the_schema() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../database/migrations");
+        let files = std::fs::read_dir(&dir)
+            .expect("the migrations directory")
+            .filter_map(Result::ok)
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let path = std::path::Path::new(&name);
+                name.starts_with('v') && path.extension().is_some_and(|x| x.eq_ignore_ascii_case("sql"))
+            })
+            .count();
+        assert_eq!(files, SCHEMA_MIGRATIONS, "a migration of {} is not in SCHEMA", dir.display());
+        assert_eq!(SCHEMA.matches("\n-- +migrate Up\n").count(), SCHEMA_MIGRATIONS);
+        let all = statements(SCHEMA);
+        assert!(all.iter().any(|s| s.starts_with("CREATE TABLE tenants (")));
+        assert!(all.iter().any(|s| s.contains("ADD CONSTRAINT released_secrets_ciphertext_length CHECK")));
+        assert!(!up(SCHEMA).contains("DROP CONSTRAINT"), "no Down section is read");
+        let secrets = table_ddl(SCHEMA, "policies");
+        assert!(secrets[0].starts_with("CREATE OR REPLACE FUNCTION text_elements_at_most("), "{}", secrets[0]);
+        assert!(secrets.iter().any(|s| s.contains("policies_tee_types_elements")));
     }
 
     /// The readers find what the migration grants, column grants included,

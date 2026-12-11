@@ -12,6 +12,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use occam_shared::audit_client::{AuditClient, AuditEntry};
+use occam_shared::column_binding;
 use occam_shared::kms_client::KmsClient;
 use occam_shared::types::{ActorType, AuditAction};
 use occam_shared::{GpuPolicySpec, Measurement, PolicyError, PolicyResult, TcbPolicy, TeeType};
@@ -124,11 +125,15 @@ impl PgPolicyStore {
             .await
             .map_err(|_| crate::refusals::database_unavailable())?
             .unwrap_or_default();
+        // The id first: each list is sealed bound to this row (S-DBAD).
+        let id = Uuid::new_v4();
         let plaintext = occam_shared::policy_whitelist::serialize(&request.spec.mrenclave_whitelist);
-        let encrypted = occam_shared::tenant_crypto::seal(
+        let encrypted = column_binding::seal_for_tenant(
             &*self.kms,
             tenant_id,
             &region,
+            column_binding::POLICIES_MRENCLAVE_WHITELIST,
+            &column_binding::tenant_row(tenant_id, id),
             &plaintext,
         )
         .await
@@ -143,7 +148,13 @@ impl PgPolicyStore {
         // column called `_enc`, next to a neighbour that is encrypted. The
         // write and the read agreed, so it worked; the name did not.
         let mrsigner_bytes = self
-            .encrypt_whitelist(tenant_id, &region, &request.spec.mrsigner_whitelist)
+            .encrypt_whitelist(
+                tenant_id,
+                id,
+                column_binding::POLICIES_MRSIGNER_WHITELIST,
+                &region,
+                &request.spec.mrsigner_whitelist,
+            )
             .await?;
 
         let tee_types_str: Vec<String> = request
@@ -178,7 +189,6 @@ impl PgPolicyStore {
             .and_then(|g| g.min_driver_version.clone());
 
         let now = Utc::now();
-        let id = Uuid::new_v4();
 
         sqlx::query(
             "INSERT INTO policies \
@@ -333,10 +343,24 @@ impl PgPolicyStore {
             .map_err(|_| crate::refusals::database_unavailable())?
             .unwrap_or_default();
         let mrenclave_whitelist = self
-            .decrypt_mrenclave_whitelist(tenant_id, &region, &enc_mrenclave, whitelist_format)
+            .decrypt_mrenclave_whitelist(
+                tenant_id,
+                policy_id,
+                column_binding::POLICIES_MRENCLAVE_WHITELIST,
+                &region,
+                &enc_mrenclave,
+                whitelist_format,
+            )
             .await?;
         let mrsigner_whitelist = self
-            .read_whitelist(tenant_id, &region, &enc_mrsigner, whitelist_format)
+            .read_whitelist(
+                tenant_id,
+                policy_id,
+                column_binding::POLICIES_MRSIGNER_WHITELIST,
+                &region,
+                &enc_mrsigner,
+                whitelist_format,
+            )
             .await?;
 
         let gpu_policy = gpu_policy_of_row(&row)?;
@@ -404,12 +428,25 @@ impl PgPolicyStore {
             .map_err(|_| crate::refusals::database_unavailable())?
             .unwrap_or_default();
         let plaintext = occam_shared::policy_whitelist::serialize(&request.spec.mrenclave_whitelist);
-        let encrypted = occam_shared::tenant_crypto::seal(&*self.kms, tenant_id, &region, &plaintext)
-            .await
-            .map_err(|e| crate::refusals::from_kms(&e, "encrypt a MRENCLAVE whitelist"))?;
+        let encrypted = column_binding::seal_for_tenant(
+            &*self.kms,
+            tenant_id,
+            &region,
+            column_binding::POLICIES_MRENCLAVE_WHITELIST,
+            &column_binding::tenant_row(tenant_id, policy_id),
+            &plaintext,
+        )
+        .await
+        .map_err(|e| crate::refusals::from_kms(&e, "encrypt a MRENCLAVE whitelist"))?;
 
         let mrsigner_bytes = self
-            .encrypt_whitelist(tenant_id, &region, &request.spec.mrsigner_whitelist)
+            .encrypt_whitelist(
+                tenant_id,
+                policy_id,
+                column_binding::POLICIES_MRSIGNER_WHITELIST,
+                &region,
+                &request.spec.mrsigner_whitelist,
+            )
             .await?;
         let tee_types_str: Vec<String> = request
             .spec
@@ -641,11 +678,25 @@ impl PgPolicyStore {
         let enc_mrenclave: Vec<u8> = row.get("mrenclave_whitelist_enc");
         let whitelist_format: i16 = row.get("whitelist_format");
         let mrenclave = self
-            .decrypt_mrenclave_whitelist(tenant_id, &region, &enc_mrenclave, whitelist_format)
+            .decrypt_mrenclave_whitelist(
+                tenant_id,
+                policy_id,
+                column_binding::POLICIES_MRENCLAVE_WHITELIST,
+                &region,
+                &enc_mrenclave,
+                whitelist_format,
+            )
             .await?;
         let enc_mrsigner: Vec<u8> = row.get("mrsigner_whitelist_enc");
         let mrsigner = self
-            .read_whitelist(tenant_id, &region, &enc_mrsigner, whitelist_format)
+            .read_whitelist(
+                tenant_id,
+                policy_id,
+                column_binding::POLICIES_MRSIGNER_WHITELIST,
+                &region,
+                &enc_mrsigner,
+                whitelist_format,
+            )
             .await?;
 
         let tee_types_str: Vec<String> = row.get("tee_types");
@@ -909,6 +960,8 @@ impl PgPolicyStore {
     async fn encrypt_whitelist(
         &self,
         tenant_id: Uuid,
+        policy_id: Uuid,
+        column: column_binding::Column,
         region: &str,
         whitelist: &[Measurement],
     ) -> Result<Vec<u8>, PolicyError> {
@@ -916,7 +969,8 @@ impl PgPolicyStore {
         if plaintext.is_empty() {
             return Ok(Vec::new());
         }
-        occam_shared::tenant_crypto::seal(&*self.kms, tenant_id, region, &plaintext)
+        let row = column_binding::tenant_row(tenant_id, policy_id);
+        column_binding::seal_for_tenant(&*self.kms, tenant_id, region, column, &row, &plaintext)
             .await
             .map_err(|e| crate::refusals::from_kms(&e, "encrypt a whitelist"))
     }
@@ -942,6 +996,8 @@ impl PgPolicyStore {
     async fn read_whitelist(
         &self,
         tenant_id: Uuid,
+        policy_id: Uuid,
+        column: column_binding::Column,
         region: &str,
         stored: &[u8],
         format: i16,
@@ -951,7 +1007,8 @@ impl PgPolicyStore {
         }
         match occam_shared::policy_whitelist::stored_shape(format) {
             Some(shape) if shape.mrsigner_encrypted => {
-                self.decrypt_mrenclave_whitelist(tenant_id, region, stored, format).await
+                self.decrypt_mrenclave_whitelist(tenant_id, policy_id, column, region, stored, format)
+                    .await
             }
             Some(_) => occam_shared::policy_whitelist::deserialize(stored, format)
                 .map_err(|e| PolicyError::Internal(e.into())),
@@ -974,6 +1031,8 @@ impl PgPolicyStore {
     async fn decrypt_mrenclave_whitelist(
         &self,
         tenant_id: Uuid,
+        policy_id: Uuid,
+        column: column_binding::Column,
         region: &str,
         ciphertext: &[u8],
         format: i16,
@@ -981,7 +1040,11 @@ impl PgPolicyStore {
         if ciphertext.is_empty() {
             return Ok(Vec::new());
         }
-        let secret = occam_shared::tenant_crypto::open(&*self.kms, tenant_id, region, ciphertext)
+        // Bound to this row and column (S-DBAD): a list moved from another
+        // policy does not open; an unbound one opens while
+        // `LEGACY_UNBOUND_ACCEPTED`.
+        let row = column_binding::tenant_row(tenant_id, policy_id);
+        let secret = column_binding::open_for_tenant(&*self.kms, tenant_id, region, column, &row, ciphertext)
             .await
             // An outage is a 503 the caller retries, not a failed
             // evaluation (2026-10-05): api-gw no longer marks the enclave
@@ -1094,20 +1157,23 @@ impl PgPolicyStore {
     async fn resealed_whitelists(
         &self,
         tenant_id: Uuid,
+        policy_id: Uuid,
         region: &str,
         mrenclave_stored: &[u8],
         mrsigner_stored: &[u8],
     ) -> Result<(Vec<u8>, Vec<u8>), PolicyError> {
         const FROM: i16 = occam_shared::policy_whitelist::FORMAT_MRSIGNER_PLAINTEXT;
+        const MRENCLAVE: column_binding::Column = column_binding::POLICIES_MRENCLAVE_WHITELIST;
+        const MRSIGNER: column_binding::Column = column_binding::POLICIES_MRSIGNER_WHITELIST;
         let mrenclave = self
-            .decrypt_mrenclave_whitelist(tenant_id, region, mrenclave_stored, FROM)
+            .decrypt_mrenclave_whitelist(tenant_id, policy_id, MRENCLAVE, region, mrenclave_stored, FROM)
             .await?;
         let mrsigner = self
-            .read_whitelist(tenant_id, region, mrsigner_stored, FROM)
+            .read_whitelist(tenant_id, policy_id, MRSIGNER, region, mrsigner_stored, FROM)
             .await?;
         Ok((
-            self.encrypt_whitelist(tenant_id, region, &mrenclave).await?,
-            self.encrypt_whitelist(tenant_id, region, &mrsigner).await?,
+            self.encrypt_whitelist(tenant_id, policy_id, MRENCLAVE, region, &mrenclave).await?,
+            self.encrypt_whitelist(tenant_id, policy_id, MRSIGNER, region, &mrsigner).await?,
         ))
     }
 
@@ -1128,7 +1194,7 @@ impl PgPolicyStore {
             return Ok(false);
         };
         let (mrenclave_new, mrsigner_new) = match self
-            .resealed_whitelists(tenant_id, region, &mrenclave, &mrsigner)
+            .resealed_whitelists(tenant_id, id, region, &mrenclave, &mrsigner)
             .await
         {
             Ok(pair) => pair,
@@ -2094,6 +2160,7 @@ mod tests {
         const REGION: &str = "eu-west-gra";
         let store = a_lazy_store();
         let tenant = Uuid::new_v4();
+        let policy = Uuid::new_v4();
         let mrenclave_plain = [[0x0A_u8; 32], [0x0B_u8; 32]].concat();
         let mrsigner_plain = [0x0C_u8; 32].to_vec();
         let mrenclave_stored =
@@ -2103,26 +2170,33 @@ mod tests {
         let legacy = occam_shared::policy_whitelist::FORMAT_MRSIGNER_PLAINTEXT;
 
         let before_mrenclave = store
-            .decrypt_mrenclave_whitelist(tenant, REGION, &mrenclave_stored, legacy)
+            .decrypt_mrenclave_whitelist(tenant, policy, MRENCLAVE_COLUMN, REGION, &mrenclave_stored, legacy)
             .await
             .expect("format 1 reads");
         let before_mrsigner = store
-            .read_whitelist(tenant, REGION, &mrsigner_plain, legacy)
+            .read_whitelist(tenant, policy, MRSIGNER_COLUMN, REGION, &mrsigner_plain, legacy)
             .await
             .expect("format 1 reads");
 
         let (mrenclave_new, mrsigner_new) = store
-            .resealed_whitelists(tenant, REGION, &mrenclave_stored, &mrsigner_plain)
+            .resealed_whitelists(tenant, policy, REGION, &mrenclave_stored, &mrsigner_plain)
             .await
             .expect("re-sealing succeeds");
         assert_ne!(mrsigner_new, mrsigner_plain, "the MRSIGNER list is still in the clear");
 
         let after_mrenclave = store
-            .decrypt_mrenclave_whitelist(tenant, REGION, &mrenclave_new, WHITELIST_FORMAT_ENCRYPTED)
+            .decrypt_mrenclave_whitelist(
+                tenant,
+                policy,
+                MRENCLAVE_COLUMN,
+                REGION,
+                &mrenclave_new,
+                WHITELIST_FORMAT_ENCRYPTED,
+            )
             .await
             .expect("the current format reads");
         let after_mrsigner = store
-            .read_whitelist(tenant, REGION, &mrsigner_new, WHITELIST_FORMAT_ENCRYPTED)
+            .read_whitelist(tenant, policy, MRSIGNER_COLUMN, REGION, &mrsigner_new, WHITELIST_FORMAT_ENCRYPTED)
             .await
             .expect("the current format reads");
         assert_eq!(after_mrenclave, before_mrenclave);
@@ -2149,10 +2223,50 @@ mod tests {
                 .await
                 .expect("sealing succeeds");
         let (_, mrsigner_new) = store
-            .resealed_whitelists(tenant, REGION, &mrenclave_stored, &[])
+            .resealed_whitelists(tenant, Uuid::new_v4(), REGION, &mrenclave_stored, &[])
             .await
             .expect("re-sealing succeeds");
         { let left = &mrsigner_new; assert!(left.is_empty(), "not empty: {left:?}"); }
+    }
+
+    const MRENCLAVE_COLUMN: column_binding::Column = column_binding::POLICIES_MRENCLAVE_WHITELIST;
+    const MRSIGNER_COLUMN: column_binding::Column = column_binding::POLICIES_MRSIGNER_WHITELIST;
+
+    /// S-DBAD: a list is sealed bound to its policy and its column. Moved to
+    /// another policy of the same tenant, or to the other column of the same
+    /// policy, it does not open; in its place it does.
+    #[tokio::test]
+    async fn a_whitelist_moved_to_another_policy_or_column_does_not_open() {
+        const REGION: &str = "eu-west-gra";
+        let store = a_lazy_store();
+        let tenant = Uuid::new_v4();
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let list = vec![Measurement::from_bytes(&[0x0E_u8; 48]).expect("a measurement")];
+        let format = WHITELIST_FORMAT_ENCRYPTED;
+        let sealed = store
+            .encrypt_whitelist(tenant, a, MRENCLAVE_COLUMN, REGION, &list)
+            .await
+            .expect("sealed");
+        assert!(occam_shared::kms_envelope::is_bound(&sealed), "sealed unbound");
+        let back = store
+            .decrypt_mrenclave_whitelist(tenant, a, MRENCLAVE_COLUMN, REGION, &sealed, format)
+            .await
+            .expect("opens in its place");
+        assert_eq!(back, list);
+        assert!(
+            store
+                .decrypt_mrenclave_whitelist(tenant, b, MRENCLAVE_COLUMN, REGION, &sealed, format)
+                .await
+                .is_err(),
+            "opened in another policy"
+        );
+        assert!(
+            store
+                .read_whitelist(tenant, a, MRSIGNER_COLUMN, REGION, &sealed, format)
+                .await
+                .is_err(),
+            "opened in the other column"
+        );
     }
 
     /// The statements say what the note above `RESEAL_BATCH` says.

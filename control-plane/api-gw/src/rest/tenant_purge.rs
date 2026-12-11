@@ -1322,7 +1322,7 @@ async fn run_step(
         }
         Step::RevokeCredentials => {
             require(state, step_entry(state, job, actor, "step=revoke_credentials")).await?;
-            match crate::rest::tenants::revoke_tenant_credentials(state, tenant, actor).await {
+            match crate::rest::tenants::revoke_tenant_credentials(state, tenant, actor, job.keys_lost_acknowledged).await {
                 Some((revoked, 0)) => Ok(StepOutcome { count: i64::try_from(revoked).unwrap_or(0), detail: "enrolment credentials revoked".to_owned() }),
                 Some((_, failed)) => Err(StepError::Failed(format!("{failed} enrolment credential(s) not revoked"))),
                 None => Err(StepError::Failed("the enrolment credentials could not be listed".to_owned())),
@@ -1659,6 +1659,10 @@ mod claim_tests {
         let body = source.split("\nmod claim_tests").next().unwrap_or_default();
         assert_eq!(body.matches("return Err(StepError::Wait(").count(), 2, "the steps that wait");
         assert!(CLAIM_SQL.contains("AND NOT (step = ANY($2))"));
+        // A purge whose keys are lost revokes the credentials with their
+        // entries under the system tenant (2026-12-11: 25 credentials
+        // refused, the entry impossible under the tenant itself).
+        assert!(body.contains("revoke_tenant_credentials(state, tenant, actor, job.keys_lost_acknowledged)"));
         // The claim returns what a job row is read with: a column of
         // `JOB_COLUMNS` missing from its RETURNING stopped every claim in
         // production on 2026-12-11 ("no column found for name:

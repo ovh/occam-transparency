@@ -169,6 +169,15 @@ pub enum Field<'a> {
     Int(i64),
 }
 
+/// The row key of a blob of `policies` or `enclaves`: `tenant_id`, `id`.
+///
+/// The id is chosen before the INSERT, so a new row is sealed under its
+/// own key.
+#[must_use]
+pub const fn tenant_row(tenant_id: Uuid, id: Uuid) -> [Field<'static>; 2] {
+    [Field::Uuid(tenant_id), Field::Uuid(id)]
+}
+
 /// The associated data of `column` for the row whose key is `row`.
 ///
 /// # Panics

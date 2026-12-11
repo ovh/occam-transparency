@@ -14,6 +14,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use occam_shared::audit_client::{AuditClient, AuditEntry};
+use occam_shared::column_binding;
 use occam_shared::errors::EnrollmentError;
 use occam_shared::kms_client::KmsClient;
 use occam_shared::types::{ActorType, AuditAction, EnclaveStatus, KeyRef, TeeType};
@@ -203,6 +204,10 @@ const ENCLAVE_COLUMNS: &str = "id, tenant_id, node_id, tee_type, status, created
      mrenclave_enc, mrsigner_enc, encryption_pubkey, measurement_format, \
      encryption_pubkey_xwing, encryption_pubkey_mlkem1024p384";
 
+/// Where one sealed measurement lives: its tenant, its enclave's id and its
+/// column, the three its S-DBAD binding names (`column_binding`).
+type MeasurementPlace = (Uuid, Uuid, column_binding::Column);
+
 /// PostgreSQL-backed enclave store.
 ///
 /// No `Debug`: it holds an `Arc<dyn KmsClient>`, which is not `Debug` -
@@ -233,11 +238,14 @@ impl PgEnclaveStore {
     /// one that never was, because the reader can no longer tell.
     async fn seal_measurement(
         &self,
-        tenant_id: Uuid,
+        (tenant_id, enclave_id, column): MeasurementPlace,
         region: &str,
         measurement: &Measurement,
     ) -> Result<Vec<u8>, EnrollmentError> {
-        occam_shared::tenant_crypto::seal(&*self.kms, tenant_id, region, measurement.as_bytes())
+        // Bound to its column of this enclave's row (S-DBAD): the id is the
+        // record's, chosen before the INSERT.
+        let row = column_binding::tenant_row(tenant_id, enclave_id);
+        column_binding::seal_for_tenant(&*self.kms, tenant_id, region, column, &row, measurement.as_bytes())
             .await
             .map_err(|e| {
                 tracing::error!(
@@ -268,7 +276,7 @@ impl PgEnclaveStore {
     /// regional se relit encore.
     async fn open_measurement(
         &self,
-        tenant_id: Uuid,
+        (tenant_id, enclave_id, column): MeasurementPlace,
         region: &str,
         stored: Option<Vec<u8>>,
         format: i16,
@@ -279,8 +287,12 @@ impl PgEnclaveStore {
                 let Some(ciphertext) = stored.filter(|c| !c.is_empty()) else {
                     return Ok(unavailable_measurement());
                 };
+                // Bound to this row and column (S-DBAD): a measurement moved
+                // from another enclave does not open; an unbound one opens
+                // while `LEGACY_UNBOUND_ACCEPTED`.
+                let row = column_binding::tenant_row(tenant_id, enclave_id);
                 let plaintext =
-                    occam_shared::tenant_crypto::open(&*self.kms, tenant_id, region, &ciphertext)
+                    column_binding::open_for_tenant(&*self.kms, tenant_id, region, column, &row, &ciphertext)
                         .await
                         .map_err(|e| {
                             tracing::error!(
@@ -355,8 +367,12 @@ impl PgEnclaveStore {
             status: db_to_status(&status),
             enrolled_at: created_at,
             cert_expires_at,
-            mrenclave: self.open_measurement(tenant_id, &region, me, format).await?,
-            mrsigner: self.open_measurement(tenant_id, &region, ms, format).await?,
+            mrenclave: self
+                .open_measurement((tenant_id, id, column_binding::ENCLAVES_MRENCLAVE), &region, me, format)
+                .await?,
+            mrsigner: self
+                .open_measurement((tenant_id, id, column_binding::ENCLAVES_MRSIGNER), &region, ms, format)
+                .await?,
             encryption_pubkey: epk,
             encryption_pubkey_xwing: epk_xwing,
             encryption_pubkey_mlkem1024p384: epk_mlkem1024p384,
@@ -466,14 +482,14 @@ impl PgEnclaveStore {
     /// A KMS failure, from [`Self::seal_measurement`].
     async fn reseal_column(
         &self,
-        tenant_id: Uuid,
+        place: MeasurementPlace,
         region: &str,
         stored: Option<&[u8]>,
     ) -> Result<Option<Vec<u8>>, EnrollmentError> {
         let Some(measurement) = reseal_input(stored) else {
             return Ok(stored.map(<[u8]>::to_vec));
         };
-        self.seal_measurement(tenant_id, region, &measurement)
+        self.seal_measurement(place, region, &measurement)
             .await
             .map(Some)
     }
@@ -496,8 +512,10 @@ impl PgEnclaveStore {
             return Ok(false);
         };
         let (Ok(mrenclave_sealed), Ok(mrsigner_sealed)) = (
-            self.reseal_column(tenant_id, region, mrenclave.as_deref()).await,
-            self.reseal_column(tenant_id, region, mrsigner.as_deref()).await,
+            self.reseal_column((tenant_id, id, column_binding::ENCLAVES_MRENCLAVE), region, mrenclave.as_deref())
+                .await,
+            self.reseal_column((tenant_id, id, column_binding::ENCLAVES_MRSIGNER), region, mrsigner.as_deref())
+                .await,
         ) else {
             tracing::error!(
                 tenant_id = %tenant_id,
@@ -602,9 +620,114 @@ impl PgEnclaveStore {
     }
 }
 
+// ── Binding the sealed measurements to their row (S-DBAD) ──────────────────
+//
+// Since 2026-12-11 every measurement this service seals is bound to its
+// column and its enclave's row (`column_binding`, `tenant_row(tenant_id,
+// id)`). The rows sealed before (formats 2 and 3) are not: they open the old
+// way while `column_binding::LEGACY_UNBOUND_ACCEPTED` holds. This pass
+// rewrites them, a batch at a time in id order (a row it cannot open never
+// holds back the ones after it), each column opened the old way and sealed
+// bound, the row written back only if it still holds what was read
+// (compare-and-set). Not audited, as api-gw's and audit-svc's rebind jobs:
+// it changes no measurement, only the form of its ciphertext. Format-1 rows
+// are the re-seal job's, above, which now seals them bound.
+
+/// The rows of formats 2 and 3 with an unbound sealed column, after `$1` by
+/// id: a non-empty blob not starting with `kms_envelope::MAGIC_BOUND`.
+const REBIND_SELECT_BATCH: &str = "SELECT id, tenant_id, mrenclave_enc, mrsigner_enc FROM enclaves \
+     WHERE measurement_format IN (2, 3) AND id > $1 \
+       AND ((octet_length(mrenclave_enc) > 0 AND substring(mrenclave_enc FROM 1 FOR 8) <> '\\x4f4343454e563200'::bytea) \
+         OR (octet_length(mrsigner_enc) > 0 AND substring(mrsigner_enc FROM 1 FOR 8) <> '\\x4f4343454e563200'::bytea)) \
+     ORDER BY id LIMIT $2";
+
+/// Compare-and-set on the two columns as read.
+const REBIND_UPDATE: &str = "UPDATE enclaves SET mrenclave_enc = $2, mrsigner_enc = $3 \
+     WHERE id = $1 AND mrenclave_enc IS NOT DISTINCT FROM $4 AND mrsigner_enc IS NOT DISTINCT FROM $5";
+
+/// How long between two rebind passes.
+const REBIND_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3600);
+
+impl PgEnclaveStore {
+    /// One column of a row as it is to be stored: bound, or as it was when
+    /// it is empty or already bound.
+    async fn rebound_column(
+        &self,
+        (tenant_id, enclave_id, column): MeasurementPlace,
+        region: &str,
+        stored: Option<&[u8]>,
+    ) -> Result<Option<Vec<u8>>, occam_shared::errors::KmsError> {
+        let blob = match stored {
+            Some(b) if !b.is_empty() => b,
+            // NULL or empty: nothing sealed, kept as it is.
+            _ => return Ok(stored.map(Vec::from)),
+        };
+        let row = column_binding::tenant_row(tenant_id, enclave_id);
+        Ok(Some(
+            column_binding::rebind_for_tenant(&*self.kms, tenant_id, region, column, &row, blob)
+                .await?
+                .unwrap_or_else(|| blob.to_vec()),
+        ))
+    }
+
+    /// One pass over the unbound rows: `(rebound, left)`.
+    ///
+    /// # Errors
+    ///
+    /// A database read or write that failed.
+    pub async fn rebind_sealed_measurements(&self) -> Result<(u64, u64), sqlx::Error> {
+        let (mut rebound, mut left) = (0_u64, 0_u64);
+        let mut after = Uuid::nil();
+        loop {
+            let rows: Vec<ResealRow> = sqlx::query_as(REBIND_SELECT_BATCH)
+                .bind(after)
+                .bind(RESEAL_BATCH)
+                .fetch_all(&self.pool)
+                .await?;
+            let Some(last) = rows.last() else {
+                return Ok((rebound, left));
+            };
+            after = last.0;
+            for (id, tenant_id, mrenclave, mrsigner) in rows {
+                let Ok(Some(region)) = occam_shared::tenant_region::lookup(&self.pool, tenant_id).await else {
+                    tracing::warn!(%tenant_id, enclave_id = %id, "S-DBAD: no region for the enclave's tenant, left unbound");
+                    left += 1;
+                    continue;
+                };
+                let (Ok(me), Ok(ms)) = (
+                    self.rebound_column((tenant_id, id, column_binding::ENCLAVES_MRENCLAVE), &region, mrenclave.as_deref())
+                        .await,
+                    self.rebound_column((tenant_id, id, column_binding::ENCLAVES_MRSIGNER), &region, mrsigner.as_deref())
+                        .await,
+                ) else {
+                    tracing::warn!(%tenant_id, enclave_id = %id, "S-DBAD: a measurement could not be opened, left unbound");
+                    left += 1;
+                    continue;
+                };
+                let done = sqlx::query(REBIND_UPDATE)
+                    .bind(id)
+                    .bind(me.as_deref())
+                    .bind(ms.as_deref())
+                    .bind(mrenclave.as_deref())
+                    .bind(mrsigner.as_deref())
+                    .execute(&self.pool)
+                    .await?
+                    .rows_affected();
+                if done == 1 {
+                    rebound += 1;
+                } else {
+                    left += 1;
+                }
+            }
+        }
+    }
+}
+
 /// Run [`PgEnclaveStore::reseal_plaintext_measurements`] once, at start-up,
-/// and log what it did. Never fatal: a failure leaves rows readable in the
-/// clear, as they were, and the next start tries again.
+/// and log what it did, then [`PgEnclaveStore::rebind_sealed_measurements`]
+/// at start-up and once an hour. Never fatal: a failure leaves rows readable
+/// as they were, and the next pass (the next start for the re-seal) tries
+/// again.
 pub async fn reseal_at_startup(store: Arc<PgEnclaveStore>, audit: AuditClient) {
     match store.reseal_plaintext_measurements(&audit).await {
         Ok(o) => tracing::info!(
@@ -618,6 +741,16 @@ pub async fn reseal_at_startup(store: Arc<PgEnclaveStore>, audit: AuditClient) {
             "enclave measurement re-seal failed; the rows not yet rewritten stay readable \
              in the clear, and the next start resumes"
         ),
+    }
+    // Then the rows sealed unbound (S-DBAD), at start and once an hour.
+    loop {
+        match store.rebind_sealed_measurements().await {
+            Ok((rebound, left)) => {
+                tracing::info!(rebound, left, "S-DBAD: enclaves.mrenclave_enc and mrsigner_enc rebound");
+            }
+            Err(e) => tracing::error!(error = %e, "S-DBAD: the measurements' rebind pass could not read the database"),
+        }
+        tokio::time::sleep(REBIND_INTERVAL).await;
     }
 }
 
@@ -639,10 +772,18 @@ impl EnclaveStore for PgEnclaveStore {
             )));
         };
         let mrenclave_enc = self
-            .seal_measurement(record.tenant_id, &region, &record.mrenclave)
+            .seal_measurement(
+                (record.tenant_id, record.enclave_id, column_binding::ENCLAVES_MRENCLAVE),
+                &region,
+                &record.mrenclave,
+            )
             .await?;
         let mrsigner_enc = self
-            .seal_measurement(record.tenant_id, &region, &record.mrsigner)
+            .seal_measurement(
+                (record.tenant_id, record.enclave_id, column_binding::ENCLAVES_MRSIGNER),
+                &region,
+                &record.mrsigner,
+            )
             .await?;
 
         // `measurement_format` is appended rather than slotted in beside the
@@ -2025,17 +2166,30 @@ impl DefaultPolicyCreator for PgDefaultPolicyCreator {
         let plaintext = occam_shared::policy_whitelist::serialize(std::slice::from_ref(mrenclave));
         let empty_list = occam_shared::policy_whitelist::serialize(&[]);
 
-        let sealed =
-            match occam_shared::tenant_crypto::seal(&*self.kms, tenant_id, &region, &plaintext)
-                .await
-            {
-                Ok(me) => {
-                    occam_shared::tenant_crypto::seal(&*self.kms, tenant_id, &region, &empty_list)
-                        .await
-                        .map(|ms| (me, ms))
-                }
-                Err(e) => Err(e),
-            };
+        // Both bound to this policy's row (S-DBAD): its id is chosen above.
+        let row = column_binding::tenant_row(tenant_id, policy_id);
+        let sealed = match column_binding::seal_for_tenant(
+            &*self.kms,
+            tenant_id,
+            &region,
+            column_binding::POLICIES_MRENCLAVE_WHITELIST,
+            &row,
+            &plaintext,
+        )
+        .await
+        {
+            Ok(me) => column_binding::seal_for_tenant(
+                &*self.kms,
+                tenant_id,
+                &region,
+                column_binding::POLICIES_MRSIGNER_WHITELIST,
+                &row,
+                &empty_list,
+            )
+            .await
+            .map(|ms| (me, ms)),
+            Err(e) => Err(e),
+        };
 
         match sealed {
             Ok((encrypted, mrsigner_bytes)) => {
@@ -4465,8 +4619,47 @@ mod measurement_format {
     const REGION: &str = "eu-west-gra";
     use super::*;
 
+    /// The enclave row every case seals and opens in (S-DBAD's row key).
+    const ENCLAVE: Uuid = Uuid::from_u128(0x5db1_e001);
+
     fn m(bytes: &[u8]) -> Measurement {
         Measurement::from_bytes(bytes).expect("32 or 48 bytes")
+    }
+
+    /// S-DBAD: a measurement is sealed bound to its enclave's row and its
+    /// column. Moved to another enclave of the same tenant, or to the other
+    /// column of the same enclave, it does not open; in its place it does.
+    #[tokio::test]
+    async fn a_measurement_moved_to_another_enclave_or_column_does_not_open() {
+        let store = a_store();
+        let tenant = Uuid::new_v4();
+        let here = (tenant, ENCLAVE, column_binding::ENCLAVES_MRENCLAVE);
+        let sealed = store
+            .seal_measurement(here, REGION, &m(&[0x6B_u8; 48]))
+            .await
+            .expect("sealed");
+        assert!(occam_shared::kms_envelope::is_bound(&sealed), "sealed unbound");
+        let back = store
+            .open_measurement(here, REGION, Some(sealed.clone()), MEASUREMENT_FORMAT_FULL)
+            .await
+            .expect("opens in its place");
+        assert_eq!(back, m(&[0x6B_u8; 48]));
+        let other_enclave = (tenant, Uuid::from_u128(0x5db1_e002), column_binding::ENCLAVES_MRENCLAVE);
+        assert!(
+            store
+                .open_measurement(other_enclave, REGION, Some(sealed.clone()), MEASUREMENT_FORMAT_FULL)
+                .await
+                .is_err(),
+            "opened in another enclave"
+        );
+        let other_column = (tenant, ENCLAVE, column_binding::ENCLAVES_MRSIGNER);
+        assert!(
+            store
+                .open_measurement(other_column, REGION, Some(sealed), MEASUREMENT_FORMAT_FULL)
+                .await
+                .is_err(),
+            "opened in the other column"
+        );
     }
 
     /// What the re-seal job seals is what format 1 reads: a NULL or empty
@@ -4496,11 +4689,11 @@ mod measurement_format {
             Some(vec![0x55_u8; 40]),
         ] {
             let before = store
-                .open_measurement(tenant, REGION, stored.clone(), MEASUREMENT_FORMAT_PLAINTEXT)
+                .open_measurement((tenant, ENCLAVE, column_binding::ENCLAVES_MRENCLAVE), REGION, stored.clone(), MEASUREMENT_FORMAT_PLAINTEXT)
                 .await
                 .expect("format 1 reads");
             let resealed = store
-                .reseal_column(tenant, REGION, stored.as_deref())
+                .reseal_column((tenant, ENCLAVE, column_binding::ENCLAVES_MRENCLAVE), REGION, stored.as_deref())
                 .await
                 .expect("sealing succeeds");
             if stored.as_ref().is_some_and(|v| !v.is_empty()) {
@@ -4509,7 +4702,7 @@ mod measurement_format {
                 assert_eq!(resealed, stored, "an absent column stays absent");
             }
             let after = store
-                .open_measurement(tenant, REGION, resealed, MEASUREMENT_FORMAT_ENCRYPTED)
+                .open_measurement((tenant, ENCLAVE, column_binding::ENCLAVES_MRENCLAVE), REGION, resealed, MEASUREMENT_FORMAT_ENCRYPTED)
                 .await
                 .expect("format 2 reads");
             assert_eq!(after, before);
@@ -4538,6 +4731,19 @@ mod measurement_format {
         assert!(RESEAL_UPDATE.contains("mrenclave_enc IS NOT DISTINCT FROM $4"));
         assert!(RESEAL_UPDATE.contains("mrsigner_enc IS NOT DISTINCT FROM $5"));
         assert_eq!(RESEAL_BATCH, 100);
+    }
+
+    /// S-DBAD's rebind pass: it selects the sealed formats only, a blob not
+    /// tagged `kms_envelope::MAGIC_BOUND` (byte for byte), goes on from the
+    /// last id, and writes compare-and-set on both columns as read.
+    #[test]
+    fn the_rebind_pass_reads_unbound_sealed_rows_and_writes_compare_and_set() {
+        let hex = occam_shared::policy_whitelist::to_hex(occam_shared::kms_envelope::MAGIC_BOUND);
+        assert_eq!(REBIND_SELECT_BATCH.matches(&format!("<> '\\x{hex}'::bytea")).count(), 2);
+        assert!(REBIND_SELECT_BATCH.contains("WHERE measurement_format IN (2, 3) AND id > $1"));
+        assert!(REBIND_SELECT_BATCH.ends_with("ORDER BY id LIMIT $2"));
+        assert!(REBIND_UPDATE.contains("mrenclave_enc IS NOT DISTINCT FROM $4"));
+        assert!(REBIND_UPDATE.contains("mrsigner_enc IS NOT DISTINCT FROM $5"));
     }
 
     /// An entry names a count and never a value.
@@ -4613,7 +4819,7 @@ mod measurement_format {
         let measurement = m(&[0xAB_u8; 32]);
 
         let sealed = store
-            .seal_measurement(tenant, REGION, &measurement)
+            .seal_measurement((tenant, ENCLAVE, column_binding::ENCLAVES_MRENCLAVE), REGION, &measurement)
             .await
             .expect("sealing succeeds");
         assert_ne!(
@@ -4626,7 +4832,7 @@ mod measurement_format {
         // both encrypted formats.
         for format in [MEASUREMENT_FORMAT_ENCRYPTED, MEASUREMENT_FORMAT_FULL] {
             let opened = store
-                .open_measurement(tenant, REGION, Some(sealed.clone()), format)
+                .open_measurement((tenant, ENCLAVE, column_binding::ENCLAVES_MRENCLAVE), REGION, Some(sealed.clone()), format)
                 .await
                 .expect("opening succeeds");
             assert_eq!(opened, measurement);
@@ -4645,18 +4851,18 @@ mod measurement_format {
         let measurement = m(&bytes);
 
         let sealed = store
-            .seal_measurement(tenant, REGION, &measurement)
+            .seal_measurement((tenant, ENCLAVE, column_binding::ENCLAVES_MRENCLAVE), REGION, &measurement)
             .await
             .expect("sealing succeeds");
         let opened = store
-            .open_measurement(tenant, REGION, Some(sealed.clone()), MEASUREMENT_FORMAT_CURRENT)
+            .open_measurement((tenant, ENCLAVE, column_binding::ENCLAVES_MRENCLAVE), REGION, Some(sealed.clone()), MEASUREMENT_FORMAT_CURRENT)
             .await
             .expect("opening succeeds");
         assert_eq!(opened.as_bytes(), &bytes[..], "all 48 bytes, not the first 32");
 
         assert!(
             store
-                .open_measurement(tenant, REGION, Some(sealed), MEASUREMENT_FORMAT_ENCRYPTED)
+                .open_measurement((tenant, ENCLAVE, column_binding::ENCLAVES_MRENCLAVE), REGION, Some(sealed), MEASUREMENT_FORMAT_ENCRYPTED)
                 .await
                 .is_err(),
             "a format-2 row holding 48 bytes is not a row this service wrote"
@@ -4673,7 +4879,7 @@ mod measurement_format {
         assert_eq!(
             store
                 .open_measurement(
-                    tenant,
+                    (tenant, ENCLAVE, column_binding::ENCLAVES_MRENCLAVE),
                     REGION,
                     Some(measurement.to_vec()),
                     MEASUREMENT_FORMAT_PLAINTEXT
@@ -4694,7 +4900,7 @@ mod measurement_format {
         for format in [MEASUREMENT_FORMAT_ENCRYPTED, MEASUREMENT_FORMAT_FULL] {
             assert!(
                 store
-                    .open_measurement(tenant, REGION, Some(attacker_chosen.to_vec()), format)
+                    .open_measurement((tenant, ENCLAVE, column_binding::ENCLAVES_MRENCLAVE), REGION, Some(attacker_chosen.to_vec()), format)
                     .await
                     .is_err(),
                 "corrupting a row must not make the reader accept its contents as \
@@ -4712,11 +4918,11 @@ mod measurement_format {
         let owner = Uuid::new_v4();
         let other = Uuid::new_v4();
         let sealed = store
-            .seal_measurement(owner, REGION, &m(&[0x5A_u8; 48]))
+            .seal_measurement((owner, ENCLAVE, column_binding::ENCLAVES_MRENCLAVE), REGION, &m(&[0x5A_u8; 48]))
             .await
             .expect("sealing succeeds");
         assert!(store
-            .open_measurement(other, REGION, Some(sealed), MEASUREMENT_FORMAT_FULL)
+            .open_measurement((other, ENCLAVE, column_binding::ENCLAVES_MRENCLAVE), REGION, Some(sealed), MEASUREMENT_FORMAT_FULL)
             .await
             .is_err());
     }
@@ -4732,7 +4938,7 @@ mod measurement_format {
         for format in [0_i16, 4, -1] {
             assert!(
                 store
-                    .open_measurement(tenant, REGION, Some(vec![0u8; 32]), format)
+                    .open_measurement((tenant, ENCLAVE, column_binding::ENCLAVES_MRENCLAVE), REGION, Some(vec![0u8; 32]), format)
                     .await
                     .is_err(),
                 "measurement_format {format} was read rather than refused"
@@ -4753,14 +4959,14 @@ mod measurement_format {
             MEASUREMENT_FORMAT_FULL,
         ] {
             assert_eq!(
-                store.open_measurement(tenant, REGION, None, format).await.unwrap(),
+                store.open_measurement((tenant, ENCLAVE, column_binding::ENCLAVES_MRENCLAVE), REGION, None, format).await.unwrap(),
                 zeros
             );
         }
         for format in [MEASUREMENT_FORMAT_ENCRYPTED, MEASUREMENT_FORMAT_FULL] {
             assert_eq!(
                 store
-                    .open_measurement(tenant, REGION, Some(Vec::new()), format)
+                    .open_measurement((tenant, ENCLAVE, column_binding::ENCLAVES_MRENCLAVE), REGION, Some(Vec::new()), format)
                     .await
                     .unwrap(),
                 zeros
@@ -4776,11 +4982,11 @@ mod measurement_format {
         let store = a_store();
         let tenant = Uuid::new_v4();
         let sealed = store
-            .seal_measurement(tenant, REGION, &m(&[0x01_u8; 48]))
+            .seal_measurement((tenant, ENCLAVE, column_binding::ENCLAVES_MRENCLAVE), REGION, &m(&[0x01_u8; 48]))
             .await
             .expect("sealing succeeds");
         assert!(store
-            .open_measurement(tenant, REGION, Some(sealed), MEASUREMENT_FORMAT_CURRENT)
+            .open_measurement((tenant, ENCLAVE, column_binding::ENCLAVES_MRENCLAVE), REGION, Some(sealed), MEASUREMENT_FORMAT_CURRENT)
             .await
             .is_ok());
     }

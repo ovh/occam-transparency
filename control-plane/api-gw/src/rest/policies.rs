@@ -533,10 +533,12 @@ async fn list_policies(
 }
 
 
-/// Encrypt one serialised whitelist with the tenant's key.
+/// Encrypt one serialised whitelist with the tenant's key, bound to its
+/// column of the policy `(tenant_id, policy_id)` (S-DBAD).
 async fn encrypt_whitelist(
     state: &AppState,
-    tenant_id: Uuid,
+    (tenant_id, policy_id): (Uuid, Uuid),
+    column: occam_shared::column_binding::Column,
     plaintext: &[u8],
 ) -> Result<Vec<u8>, (StatusCode, OccamErrorCode, String)> {
     if plaintext.is_empty() {
@@ -566,7 +568,8 @@ async fn encrypt_whitelist(
             ));
         }
     };
-    occam_shared::tenant_crypto::seal(&*state.kms, tenant_id, &region, plaintext)
+    let row = occam_shared::column_binding::tenant_row(tenant_id, policy_id);
+    occam_shared::column_binding::seal_for_tenant(&*state.kms, tenant_id, &region, column, &row, plaintext)
         .await
         .map_err(|e| {
             tracing::error!(error = %e, "KMS encrypt failed for a policy whitelist");
@@ -607,7 +610,7 @@ async fn decode_whitelists(
 
     let mrenclave = read_whitelist(
         state,
-        tenant_id,
+        (tenant_id, row.id, occam_shared::column_binding::POLICIES_MRENCLAVE_WHITELIST),
         &row.mrenclave_whitelist_enc,
         shape.mrenclave_encrypted,
         row.whitelist_format,
@@ -615,7 +618,7 @@ async fn decode_whitelists(
     .await?;
     let mrsigner = read_whitelist(
         state,
-        tenant_id,
+        (tenant_id, row.id, occam_shared::column_binding::POLICIES_MRSIGNER_WHITELIST),
         &row.mrsigner_whitelist_enc,
         shape.mrsigner_encrypted,
         row.whitelist_format,
@@ -631,7 +634,7 @@ async fn decode_whitelists(
 /// holds a 48-byte measurement.
 async fn read_whitelist(
     state: &AppState,
-    tenant_id: Uuid,
+    (tenant_id, policy_id, column): (Uuid, Uuid, occam_shared::column_binding::Column),
     stored: &[u8],
     encrypted: bool,
     format: i16,
@@ -657,7 +660,10 @@ async fn read_whitelist(
         // `unwrap_or_default` ici et pas un refus : `open` retombe de toute
         // facon sur le nom historique, donc une region vide degrade la lecture
         // en un aller-retour de plus, jamais en une politique illisible.
-        occam_shared::tenant_crypto::open(&*state.kms, tenant_id, &region, stored)
+        // Bound to this policy and column (S-DBAD): a list moved from
+        // another row does not open.
+        let row = occam_shared::column_binding::tenant_row(tenant_id, policy_id);
+        occam_shared::column_binding::open_for_tenant(&*state.kms, tenant_id, &region, column, &row, stored)
             .await
             .map_err(|e| {
                 tracing::error!(error = %e, "KMS decrypt failed for a policy whitelist");
@@ -721,13 +727,16 @@ struct PolicyColumns {
 /// writer only, so through the documented API a policy could carry a
 /// negative TTL, no TEE type, or co-attestation without SPDM.
 ///
+/// `(tenant_id, policy_id)` is the row written: its id is chosen before the
+/// write, so each list is sealed bound to it (S-DBAD).
+///
 /// `stored` is the row's three GPU switches on a `PUT`, `None` on a `POST`:
 /// the rules see the values the row will hold, so a `PUT` that omits
 /// `gpu_constrained` on a constrained policy is still held to the GPU rules
 /// (lot B300-07/08).
 async fn policy_columns(
     state: &AppState,
-    tenant_id: Uuid,
+    (tenant_id, policy_id): (Uuid, Uuid),
     body: &CreatePolicyRequest,
     stored: Option<GpuSwitches>,
 ) -> Result<PolicyColumns, (StatusCode, OccamErrorCode, String)> {
@@ -763,9 +772,21 @@ async fn policy_columns(
         )
     })?;
 
-    let mrenclave_enc =
-        encrypt_whitelist(state, tenant_id, &wl::serialize(&mrenclave)).await?;
-    let mrsigner_enc = encrypt_whitelist(state, tenant_id, &wl::serialize(&mrsigner)).await?;
+    let row = (tenant_id, policy_id);
+    let mrenclave_enc = encrypt_whitelist(
+        state,
+        row,
+        occam_shared::column_binding::POLICIES_MRENCLAVE_WHITELIST,
+        &wl::serialize(&mrenclave),
+    )
+    .await?;
+    let mrsigner_enc = encrypt_whitelist(
+        state,
+        row,
+        occam_shared::column_binding::POLICIES_MRSIGNER_WHITELIST,
+        &wl::serialize(&mrsigner),
+    )
+    .await?;
 
     Ok(PolicyColumns {
         mrenclave_enc,
@@ -1260,7 +1281,7 @@ async fn create_policy(
     }
     let now = Utc::now();
 
-    let columns = match policy_columns(&state, tenant_id, &body, None).await {
+    let columns = match policy_columns(&state, (tenant_id, id), &body, None).await {
         Ok(c) => c,
         Err((status, code, message)) => return error_response(status, code, &message),
     };
@@ -1576,7 +1597,8 @@ pub async fn policy_measurements(
     for (id, tenant_id, name, retired_at, stored, format) in rows {
         let mrenclaves = match occam_shared::policy_whitelist::stored_shape(format) {
             Some(shape) => {
-                match read_whitelist(state, tenant_id, &stored, shape.mrenclave_encrypted, format).await {
+                let place = (tenant_id, id, occam_shared::column_binding::POLICIES_MRENCLAVE_WHITELIST);
+                match read_whitelist(state, place, &stored, shape.mrenclave_encrypted, format).await {
                     Ok(list) => Some(list),
                     Err((StatusCode::SERVICE_UNAVAILABLE, _, why)) => return Err(why),
                     Err(_) => None,
@@ -1844,7 +1866,7 @@ async fn update_policy(
     // so a tenant correcting a measurement after a rebuild - which the
     // guide describes as the most common operation there is - changed
     // nothing and got a 200 back.
-    let columns = match policy_columns(&state, owner_tenant, &body, Some(stored_gpu)).await {
+    let columns = match policy_columns(&state, (owner_tenant, id), &body, Some(stored_gpu)).await {
         Ok(c) => c,
         Err((status, code, message)) => return error_response(status, code, &message),
     };
@@ -2635,7 +2657,7 @@ mod tests {
             "update_policy no longer reads the row's switches"
         );
         assert!(
-            handler.contains(concat!("policy_columns(&state, owner_tenant, &body, ", "Some(stored_gpu)).await")),
+            handler.contains(concat!("policy_columns(&state, (owner_tenant, id), &body, ", "Some(stored_gpu)).await")),
             "update_policy validates without the row's switches"
         );
         assert_eq!(handler.matches("policy_columns(").count(), 1, "a second resolution in update_policy");
