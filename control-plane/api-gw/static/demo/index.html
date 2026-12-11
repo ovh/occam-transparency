@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-bBbhxY9psbDKTwWAc364Np+P1iW8Hq8LRoQ2QyC+gu8=' 'sha256-JFcGs0gVLwpFGPdzf2cblJZ4GH9g93UXYMaV7Fm7XKs='; style-src 'sha256-6ka2Kg2x6ztT/cFi9LeKsw4ZM4ZcXEdanGD2a5dXuAo=' 'sha256-F4N+0fD8AXO5fJF5ZDkQLBJC7ooiFrZP8unKnZyfQzk='; img-src data:; font-src data:; connect-src 'self' https://occam-eu-west-gra.occam-lab.ovh; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-7ult6Vs0FNAvGvUyIrboE94g/oZSmYELTWZ/BwTxSac=' 'sha256-JFcGs0gVLwpFGPdzf2cblJZ4GH9g93UXYMaV7Fm7XKs='; style-src 'sha256-6ka2Kg2x6ztT/cFi9LeKsw4ZM4ZcXEdanGD2a5dXuAo=' 'sha256-F4N+0fD8AXO5fJF5ZDkQLBJC7ooiFrZP8unKnZyfQzk='; img-src data:; font-src data:; connect-src 'self' https://occam-eu-west-gra.occam-lab.ovh; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <title>oCCAM · démo publique · public demo</title>
 <style>
@@ -3136,10 +3136,10 @@ EOF</pre>
     relay: { path: "/demo/v1/k8s/attest", namespace: "occam-demo", container: "relay",
       image: "sha256:3506d1f04a6758b0f95b3d9712d897dc6b24c8b3f9184d5cca5e78bf0c154ed5", domain: "occam/demo-k8s-visitor/v1" },
     pools: [
-      { id: "snp", label: "AMD SEV-SNP", teeType: "SEV_SNP", feedTee: "SEV-SNP", image: "21fa7165835f", profile: "snp-epyc-v4-4c-8g",
-        measurement: "7907f6c9e692efc01dd5ebcc7ecd38d6057b4dcfebaaf6bdf1b0a527271c609d44991425b938c9a223a52fcdeefca6d5" },
-      { id: "tdx", label: "Intel TDX", teeType: "TDX", feedTee: "TDX", image: "94645e228568", profile: "tdx-u2510-4c-8g",
-        measurement: "a3ee545ff58b0427168b1af42f3182844467eef16c2e7cc807a9a06840c143cdfc5f7be95004edb1ccef90b617cb22dd" }
+      { id: "snp", label: "AMD SEV-SNP", teeType: "SEV_SNP", feedTee: "SEV-SNP", image: "8c0ce98311b1", profile: "snp-epyc-v4-4c-8g",
+        measurement: "a4da16003a744f2cb6b21077889c4a2f06b9fa9bdef605c741aaf292816356f4320d3a4f0637797414fc3ec160e71a2a" },
+      { id: "tdx", label: "Intel TDX", teeType: "TDX", feedTee: "TDX", image: "28573f9fb7e7", profile: "tdx-u2510-4c-8g",
+        measurement: "302be0c2a0b9090fb8e2ed13d513f5ee4be269cfb5a03ff74a6e35c11eb6eb5ab9498bf4eb0969c0d0e4dbba5ee29c66" }
     ]
   };
   // French by default, whatever the browser's language says (the user's request of 2026-10-15);
