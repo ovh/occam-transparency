@@ -12,6 +12,8 @@ pub mod attestations;
 pub mod audit;
 pub mod auth;
 pub mod cleanup;
+// S-DBAD (2026-12-11): the unbound rows of api-gw's sealed columns rewritten.
+pub mod column_rebind;
 pub mod collateral_endpoints;
 pub mod dashboard;
 pub mod dp_bundle;

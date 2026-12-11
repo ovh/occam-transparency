@@ -215,6 +215,9 @@ pub mod internal_auth;
 pub mod service_identity;
 pub mod kms_client;
 pub mod kms_envelope;
+// A sealed column bound to its column and its row by associated data
+// (S-DBAD, 2026-12-11).
+pub mod column_binding;
 pub mod metrics;
 pub mod telemetry;
 pub mod tenant_crypto;

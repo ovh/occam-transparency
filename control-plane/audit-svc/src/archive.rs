@@ -187,9 +187,28 @@ pub fn completion_problem(
     (!left.is_empty()).then(|| left.join("; "))
 }
 
+/// The key of an `audit_key_archive` row: what its wrapping is bound to
+/// (S-DBAD, `occam_shared::column_binding::AUDIT_KEY_ARCHIVE_WRAPPED`).
+#[derive(Debug, Clone, Copy)]
+pub struct ArchivedKey {
+    /// The archived tenant.
+    pub tenant_id: Uuid,
+    /// [`KIND_DATA_KEY`] or [`KIND_CHAIN_KEY`].
+    pub kind: &'static str,
+    /// The data key's epoch, [`CHAIN_KEY_EPOCH`] for the chain key.
+    pub epoch: i32,
+}
+
+impl ArchivedKey {
+    fn fields(&self) -> [occam_shared::column_binding::Field<'static>; 3] {
+        use occam_shared::column_binding::Field;
+        [Field::Uuid(self.tenant_id), Field::Text(self.kind), Field::Int(i64::from(self.epoch))]
+    }
+}
+
 /// Wraps `raw` under the system tenant's encryption key of `system_region`,
-/// opens the wrapping again and requires the same bytes: the only wrapping
-/// this module stores.
+/// bound to the archive row `row` (S-DBAD), opens the wrapping again and
+/// requires the same bytes: the only wrapping this module stores.
 ///
 /// # Errors
 ///
@@ -198,17 +217,19 @@ pub fn completion_problem(
 pub async fn wrap_verified(
     kms: &dyn KmsClient,
     system_region: &str,
+    row: ArchivedKey,
     raw: &[u8],
-    what: &'static str,
 ) -> Result<Vec<u8>, ArchiveError> {
-    let wrapped = occam_shared::tenant_crypto::seal(kms, SYSTEM_TENANT_ID, system_region, raw)
+    use occam_shared::column_binding as cb;
+    let fields = row.fields();
+    let wrapped = cb::seal_for_tenant(kms, SYSTEM_TENANT_ID, system_region, cb::AUDIT_KEY_ARCHIVE_WRAPPED, &fields, raw)
         .await
         .map_err(|e| ArchiveError::Kms(e.to_string()))?;
-    let opened = occam_shared::tenant_crypto::open(kms, SYSTEM_TENANT_ID, system_region, &wrapped)
+    let opened = cb::open_for_tenant(kms, SYSTEM_TENANT_ID, system_region, cb::AUDIT_KEY_ARCHIVE_WRAPPED, &fields, &wrapped)
         .await
         .map_err(|e| ArchiveError::Kms(e.to_string()))?;
     if opened.as_bytes() != raw {
-        return Err(ArchiveError::Mismatch(what));
+        return Err(ArchiveError::Mismatch(row.kind));
     }
     Ok(wrapped)
 }
@@ -254,19 +275,22 @@ pub fn sealer_refusal(sealed_by: Uuid, sealed_region: &str, deployment_region: &
     None
 }
 
-/// Opens an archived wrapping, under the system tenant's key of
-/// `deployment_region` and nothing else ([`sealer_refusal`]).
+/// Opens an archived wrapping of the row `row`, under the system tenant's
+/// key of `deployment_region` and nothing else ([`sealer_refusal`]), bound
+/// to that row (S-DBAD).
 async fn open_archived(
     kms: &dyn KmsClient,
     sealed_by: Uuid,
     region: &str,
     deployment_region: &str,
+    row: ArchivedKey,
     wrapped: &[u8],
 ) -> Result<occam_shared::types::SecretBytes, ArchiveError> {
+    use occam_shared::column_binding as cb;
     if let Some(refusal) = sealer_refusal(sealed_by, region, deployment_region) {
         return Err(ArchiveError::Sealer(refusal));
     }
-    occam_shared::tenant_crypto::open(kms, SYSTEM_TENANT_ID, deployment_region, wrapped)
+    cb::open_for_tenant(kms, SYSTEM_TENANT_ID, deployment_region, cb::AUDIT_KEY_ARCHIVE_WRAPPED, &row.fields(), wrapped)
         .await
         .map_err(|e| ArchiveError::Kms(e.to_string()))
 }
@@ -310,7 +334,8 @@ pub async fn archived_data_key(
     let Some((by, region, wrapped)) = archived_row(pool, tenant_id, KIND_DATA_KEY, epoch).await? else {
         return Ok(None);
     };
-    let raw = open_archived(kms, by, &region, deployment_region, &wrapped).await?;
+    let row = ArchivedKey { tenant_id, kind: KIND_DATA_KEY, epoch };
+    let raw = open_archived(kms, by, &region, deployment_region, row, &wrapped).await?;
     AuditDataKey::from_slice(raw.as_bytes())
         .map(Some)
         .map_err(|_| ArchiveError::Mismatch("an archived audit data key"))
@@ -336,7 +361,8 @@ pub async fn archived_chain_key(
     else {
         return Ok(None);
     };
-    let raw = open_archived(kms, by, &region, deployment_region, &wrapped).await?;
+    let row = ArchivedKey { tenant_id, kind: KIND_CHAIN_KEY, epoch: CHAIN_KEY_EPOCH };
+    let raw = open_archived(kms, by, &region, deployment_region, row, &wrapped).await?;
     AuditChainKey::from_slice(raw.as_bytes())
         .map(Some)
         .map_err(|_| ArchiveError::Mismatch("an archived chain key"))
@@ -435,8 +461,9 @@ async fn archive_key(
     epoch: i32,
     raw: &[u8],
 ) -> Result<(), ArchiveError> {
+    let row = ArchivedKey { tenant_id, kind, epoch };
     if archived_row(pool, tenant_id, kind, epoch).await?.is_none() {
-        let wrapped = wrap_verified(kms, system_region, raw, kind).await?;
+        let wrapped = wrap_verified(kms, system_region, row, raw).await?;
         sqlx::query(INSERT_KEY_SQL)
             .bind(tenant_id)
             .bind(kind)
@@ -450,7 +477,7 @@ async fn archive_key(
     let Some((by, region, stored)) = archived_row(pool, tenant_id, kind, epoch).await? else {
         return Err(ArchiveError::Mismatch(kind));
     };
-    let opened = open_archived(kms, by, &region, system_region, &stored).await?;
+    let opened = open_archived(kms, by, &region, system_region, row, &stored).await?;
     if opened.as_bytes() != raw {
         return Err(ArchiveError::Mismatch(kind));
     }
@@ -524,9 +551,20 @@ pub async fn archive_tenant(
             .await?;
     let mut epochs = Vec::new();
     for (epoch, wrapped) in &wrapped_keys {
-        let raw = occam_shared::tenant_crypto::open(kms, tenant_id, &region, wrapped)
-            .await
-            .map_err(|e| ArchiveError::Kms(format!("audit data key epoch {epoch}: {e}")))?;
+        // Bound to its row (S-DBAD), as `data_keys` seals it.
+        let raw = occam_shared::column_binding::open_for_tenant(
+            kms,
+            tenant_id,
+            &region,
+            occam_shared::column_binding::AUDIT_DATA_KEYS_WRAPPED_DEK,
+            &[
+                occam_shared::column_binding::Field::Uuid(tenant_id),
+                occam_shared::column_binding::Field::Int(i64::from(*epoch)),
+            ],
+            wrapped,
+        )
+        .await
+        .map_err(|e| ArchiveError::Kms(format!("audit data key epoch {epoch}: {e}")))?;
         archive_key(pool, kms, system_region, tenant_id, KIND_DATA_KEY, *epoch, raw.as_bytes()).await?;
         epochs.push(*epoch);
     }
@@ -551,8 +589,14 @@ pub async fn archive_tenant(
                 "chain key: its row names {key_ref}, not one of the tenant's own keys"
             )));
         }
-        let raw = occam_shared::kms_envelope::open(kms, &KeyRef::from_name(key_ref), wrapped)
-            .await
+        let raw = occam_shared::column_binding::open(
+            kms,
+            &KeyRef::from_name(key_ref),
+            occam_shared::column_binding::AUDIT_CHAIN_KEYS_WRAPPED_KEY,
+            &[occam_shared::column_binding::Field::Uuid(tenant_id)],
+            wrapped,
+        )
+        .await
             .map_err(|e| ArchiveError::Kms(format!("chain key: {e}")))?;
         archive_key(pool, kms, system_region, tenant_id, KIND_CHAIN_KEY, CHAIN_KEY_EPOCH, raw.as_bytes())
             .await?;
@@ -630,15 +674,35 @@ mod tests {
     async fn a_wrapping_is_stored_only_when_it_opens_to_the_key() {
         let kms = EncryptingMockKmsClient::new();
         let raw = [7u8; 32];
-        let wrapped = wrap_verified(&kms, "eu-west-gra", &raw, "k").await.expect("wraps");
+        let tenant = Uuid::from_u128(0x5555_5555_0000_4000_8000_0000_0000_0006);
+        let row = ArchivedKey { tenant_id: tenant, kind: KIND_DATA_KEY, epoch: 1 };
+        let wrapped = wrap_verified(&kms, "eu-west-gra", row, &raw).await.expect("wraps");
         assert_ne!(wrapped.as_slice(), raw.as_slice(), "stored in the clear");
-        let opened = occam_shared::tenant_crypto::open(&kms, SYSTEM_TENANT_ID, "eu-west-gra", &wrapped)
+        let opened = open_archived(&kms, SYSTEM_TENANT_ID, "eu-west-gra", "eu-west-gra", row, &wrapped)
             .await
             .expect("opens");
         assert_eq!(opened.as_bytes(), raw.as_slice());
         // Under the system tenant's key, never another's.
         let other = Uuid::from_u128(0x5555_5555_0000_4000_8000_0000_0000_0005);
-        assert!(occam_shared::tenant_crypto::open(&kms, other, "eu-west-gra", &wrapped).await.is_err());
+        assert!(occam_shared::column_binding::open_for_tenant(
+            &kms,
+            other,
+            "eu-west-gra",
+            occam_shared::column_binding::AUDIT_KEY_ARCHIVE_WRAPPED,
+            &row.fields(),
+            &wrapped,
+        )
+        .await
+        .is_err());
+        // Bound to its row (S-DBAD): another epoch, another kind, another
+        // tenant's row do not open it.
+        for moved in [
+            ArchivedKey { epoch: 2, ..row },
+            ArchivedKey { kind: KIND_CHAIN_KEY, epoch: CHAIN_KEY_EPOCH, ..row },
+            ArchivedKey { tenant_id: other, ..row },
+        ] {
+            assert!(open_archived(&kms, SYSTEM_TENANT_ID, "eu-west-gra", "eu-west-gra", moved, &wrapped).await.is_err());
+        }
     }
 
     #[test]
@@ -684,7 +748,8 @@ mod tests {
         let kms = EncryptingMockKmsClient::new();
         let other = Uuid::from_u128(0x5555_5555_0000_4000_8000_0000_0000_0005);
         let wrapped = occam_shared::tenant_crypto::seal(&kms, other, "eu-west-gra", &[7u8; 32]).await.unwrap();
-        let refused = open_archived(&kms, other, "eu-west-gra", "eu-west-gra", &wrapped).await;
+        let row = ArchivedKey { tenant_id: other, kind: KIND_DATA_KEY, epoch: 1 };
+        let refused = open_archived(&kms, other, "eu-west-gra", "eu-west-gra", row, &wrapped).await;
         assert!(matches!(refused, Err(ArchiveError::Sealer(_))), "{refused:?}");
     }
 }
@@ -726,6 +791,41 @@ mod pg_integration {
                 .unwrap_or_else(|e| panic!("applying `{}...`: {e}", &stmt[..60.min(stmt.len())]));
         }
         (pool, admin, name)
+    }
+
+    /// S-DBAD: the archived data key is bound to its row and opens under
+    /// the system tenant's key, never under the tenant's own.
+    async fn the_archived_data_key_opens_under_the_system_key_only(
+        pool: &sqlx::PgPool,
+        kms: &EncryptingMockKmsClient,
+        tenant: Uuid,
+    ) {
+        let (dek_epoch, wrapped_dek): (i32, Vec<u8>) = sqlx::query_as(
+            "SELECT key_epoch, wrapped FROM audit_key_archive WHERE tenant_id = $1 AND kind = 'data_key'",
+        )
+        .bind(tenant)
+        .fetch_one(pool)
+        .await
+        .expect("read");
+        let row = ArchivedKey { tenant_id: tenant, kind: KIND_DATA_KEY, epoch: dek_epoch };
+        assert!(
+            occam_shared::column_binding::open_for_tenant(
+                kms,
+                tenant,
+                REGION,
+                occam_shared::column_binding::AUDIT_KEY_ARCHIVE_WRAPPED,
+                &row.fields(),
+                &wrapped_dek,
+            )
+            .await
+            .is_err(),
+            "the archived data key opens under the tenant's own key"
+        );
+        assert!(
+            open_archived(kms, SYSTEM_TENANT_ID, REGION, REGION, row, &wrapped_dek).await.is_ok(),
+            "the archived data key opens under the system tenant's key, bound to its row"
+        );
+
     }
 
     #[tokio::test]
@@ -812,17 +912,7 @@ mod pg_integration {
             archived_chain_key(&pool, &kms, "eu-west-sbg", tenant).await,
             Err(ArchiveError::Sealer(_))
         ));
-        let wrapped_dek: Vec<u8> = sqlx::query_scalar(
-            "SELECT wrapped FROM audit_key_archive WHERE tenant_id = $1 AND kind = 'data_key'",
-        )
-        .bind(tenant)
-        .fetch_one(&pool)
-        .await
-        .expect("read");
-        assert!(
-            occam_shared::tenant_crypto::open(&kms, tenant, REGION, &wrapped_dek).await.is_err(),
-            "the archived data key opens under the tenant's own key"
-        );
+        the_archived_data_key_opens_under_the_system_key_only(&pool, &kms, tenant).await;
 
         // Again: nothing done, the mark answered.
         let again = archive_tenant(&pool, &kms, REGION, tenant).await.expect("again");
@@ -876,7 +966,14 @@ mod pg_integration {
         // A chain key the attacker knows, wrapped under the system tenant's
         // key (a row occam can insert), for a live tenant.
         let forged = AuditChainKey::generate().expect("a key");
-        let wrapped = wrap_verified(&kms, REGION, forged.expose_for_wrapping(), "k").await.expect("wraps");
+        let wrapped = wrap_verified(
+            &kms,
+            REGION,
+            ArchivedKey { tenant_id: tenant, kind: KIND_CHAIN_KEY, epoch: CHAIN_KEY_EPOCH },
+            forged.expose_for_wrapping(),
+        )
+        .await
+        .expect("wraps");
         sqlx::query(INSERT_KEY_SQL)
             .bind(tenant)
             .bind(KIND_CHAIN_KEY)
@@ -891,7 +988,14 @@ mod pg_integration {
         // it the data key's read found no row and answered None whatever
         // its guard said (its watch case MISSED on the reference host, 2026-11-11).
         let data = AuditDataKey::generate().expect("a data key");
-        let wrapped_data = wrap_verified(&kms, REGION, data.expose_for_wrapping(), "d").await.expect("wraps");
+        let wrapped_data = wrap_verified(
+            &kms,
+            REGION,
+            ArchivedKey { tenant_id: tenant, kind: KIND_DATA_KEY, epoch: 1 },
+            data.expose_for_wrapping(),
+        )
+        .await
+        .expect("wraps");
         sqlx::query(INSERT_KEY_SQL)
             .bind(tenant)
             .bind(KIND_DATA_KEY)

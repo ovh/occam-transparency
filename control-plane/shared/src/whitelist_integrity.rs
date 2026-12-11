@@ -826,7 +826,15 @@ pub async fn load_or_create_key<K: crate::kms_client::KmsClient + ?Sized>(
         register_in_inventory(pool, tenant_id, &stored_ref).await;
 
         let stored_ref = crate::types::KeyRef::from_name(stored_ref);
-        let opened = crate::kms_envelope::open(kms, &stored_ref, &wrapped).await?;
+        // Bound to its column and the tenant's row (S-DBAD).
+        let opened = crate::column_binding::open(
+            kms,
+            &stored_ref,
+            crate::column_binding::WHITELIST_MAC_KEYS_WRAPPED_KEY,
+            &[crate::column_binding::Field::Uuid(tenant_id)],
+            &wrapped,
+        )
+        .await?;
         return WhitelistMacKey::from_slice(opened.as_bytes());
     }
 
@@ -859,7 +867,14 @@ pub async fn load_or_create_key<K: crate::kms_client::KmsClient + ?Sized>(
     register_in_inventory(pool, tenant_id, key_ref.as_str()).await;
 
     let fresh = WhitelistMacKey::generate()?;
-    let wrapped = crate::kms_envelope::seal(kms, &key_ref, fresh.expose_for_wrapping()).await?;
+    let wrapped = crate::column_binding::seal(
+        kms,
+        &key_ref,
+        crate::column_binding::WHITELIST_MAC_KEYS_WRAPPED_KEY,
+        &[crate::column_binding::Field::Uuid(tenant_id)],
+        fresh.expose_for_wrapping(),
+    )
+    .await?;
 
     sqlx::query(
         "INSERT INTO whitelist_mac_keys (tenant_id, key_ref, wrapped_key) VALUES ($1, $2, $3) ON CONFLICT (tenant_id) DO NOTHING",
@@ -879,7 +894,14 @@ pub async fn load_or_create_key<K: crate::kms_client::KmsClient + ?Sized>(
         .map_err(db)?;
 
     let stored_ref = crate::types::KeyRef::from_name(stored_ref);
-    let opened = crate::kms_envelope::open(kms, &stored_ref, &stored).await?;
+    let opened = crate::column_binding::open(
+        kms,
+        &stored_ref,
+        crate::column_binding::WHITELIST_MAC_KEYS_WRAPPED_KEY,
+        &[crate::column_binding::Field::Uuid(tenant_id)],
+        &stored,
+    )
+    .await?;
     WhitelistMacKey::from_slice(opened.as_bytes())
 }
 

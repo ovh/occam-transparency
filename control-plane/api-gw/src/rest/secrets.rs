@@ -612,8 +612,20 @@ async fn store_secret(
         // Never "No such tenant" on a failed read (Fable audit of 2026-11-01).
         Err(e) => return crate::rest::read_unavailable("tenant", &e),
     };
-    let Ok(ciphertext) =
-        occam_shared::tenant_crypto::seal(&*state.kms, tenant_id, &region, &plaintext).await
+    // Bound to this tenant and this name (S-DBAD): stored under another
+    // name, the ciphertext does not open.
+    let Ok(ciphertext) = occam_shared::column_binding::seal_for_tenant(
+        &*state.kms,
+        tenant_id,
+        &region,
+        occam_shared::column_binding::RELEASED_SECRETS_CIPHERTEXT,
+        &[
+            occam_shared::column_binding::Field::Uuid(tenant_id),
+            occam_shared::column_binding::Field::Text(&name),
+        ],
+        &plaintext,
+    )
+    .await
     else {
         tracing::error!(tenant_id = %tenant_id, "secrets: KMS encrypt failed");
         return error_response(
@@ -1566,11 +1578,22 @@ async fn release_secret(
         tracing::warn!(tenant_id = %claims.tenant_id, name = %name, %reason, "secrets: release refused");
         return refused();
     }
-    // `open` essaie le nom regional puis l'historique : un secret depose avant
-    // la bascule s'ouvre encore.
-    let Ok(plaintext) =
-        occam_shared::tenant_crypto::open(&*state.kms, claims.tenant_id, &region, &ciphertext)
-            .await
+    // Bound to this tenant and this name (S-DBAD); a row written before is
+    // opened the old way while the legacy form is accepted
+    // (`column_binding::LEGACY_UNBOUND_ACCEPTED`), its regional then
+    // historical key.
+    let Ok(plaintext) = occam_shared::column_binding::open_for_tenant(
+        &*state.kms,
+        claims.tenant_id,
+        &region,
+        occam_shared::column_binding::RELEASED_SECRETS_CIPHERTEXT,
+        &[
+            occam_shared::column_binding::Field::Uuid(claims.tenant_id),
+            occam_shared::column_binding::Field::Text(&name),
+        ],
+        &ciphertext,
+    )
+    .await
     else {
         tracing::error!("secrets: KMS decrypt failed");
         return error_response(
@@ -2862,7 +2885,7 @@ mod gpu_requirement_tests {
         let read = at("match fetch_release_row(&state.db, claims.tenant_id, &name).await {");
         let twelve = at("signed_policy_refusal(&state, &claims, &region, &name, refused).await");
         let thirteen = at("gpu_evidence_refusal(require_gpu_evidence, gpu_min_count, &claims)");
-        let opened = at("occam_shared::tenant_crypto::open(");
+        let opened = at("occam_shared::column_binding::open_for_tenant(");
         assert!(read < twelve && twelve < thirteen && thirteen < opened, "the order: {read} {twelve} {thirteen} {opened}");
         // The `secret.released` entry names the result's GPUs (AI-REL-06):
         // the count handed to the sister function is `release_gpu_count`'s,
@@ -2913,7 +2936,7 @@ mod gpu_requirement_tests {
         let store = body_of(&source, "async fn store_secret(");
         let at = |needle: &str| store.find(needle).unwrap_or_else(|| panic!("not in store_secret: {needle}"));
         let d16 = at("gpu_requirement_on_store(stored_gpu_requirement, req.require_gpu_evidence)");
-        assert!(d16 < at("occam_shared::tenant_crypto::seal(") && d16 < at("require_secret_entry("));
+        assert!(d16 < at("occam_shared::column_binding::seal_for_tenant(") && d16 < at("require_secret_entry("));
         // Fable audit of 2026-11-01: decided again under the name's lock,
         // in the transaction, before the entry.
         let lock = at("sqlx::query(STORE_NAME_LOCK_SQL).bind(tenant_id).bind(&name).execute(&mut *tx)");
@@ -3759,7 +3782,7 @@ mod secret_name_tests {
             "crate::rest::scope::creation_tenant(",
             "whole_store_refusal(req.is_share, req.acknowledge_operator_access)",
             "FROM policies WHERE id = $1",
-            "occam_shared::tenant_crypto::seal(",
+            "occam_shared::column_binding::seal_for_tenant(",
             "require_secret_entry(",
             "sqlx::query(STORE_SECRET_SQL)",
         ] {
@@ -3843,7 +3866,7 @@ mod whole_ack_tests {
         for later in [
             "FROM policies WHERE id = $1",
             "sqlx::query_scalar::<_, bool>(STORED_GPU_REQUIREMENT_SQL)",
-            "occam_shared::tenant_crypto::seal(",
+            "occam_shared::column_binding::seal_for_tenant(",
             "require_secret_entry(",
             "sqlx::query(STORE_SECRET_SQL)",
         ] {

@@ -50,6 +50,11 @@
 //!
 //! # What this does not do
 //!
+//! [`seal`] binds nothing beyond the key: since 2026-12-11 (S-DBAD) a
+//! database column seals with [`seal_bound`], whose associated data names
+//! its column and its row (`crate::column_binding`). What follows is about
+//! [`seal`].
+//!
 //! It does not authenticate the *wrapped key* against the ciphertext: an
 //! attacker able to rewrite cache storage could swap in a blob wrapped
 //! under the same KMS key. Both current callers keep their cache in process
@@ -176,6 +181,123 @@ pub async fn open<K: KmsClient + ?Sized>(
         .decrypt(&nonce.into(), ciphertext)
         .map_err(|_| malformed("AES-256-GCM rejected the envelope"))?;
 
+    Ok(SecretBytes::new(plaintext))
+}
+
+/// Format tag of an envelope whose payload is bound to associated data
+/// (S-DBAD, 2026-12-11).
+///
+/// Same layout as [`MAGIC`]'s, the AES-GCM tag also
+/// covering the caller's associated data: [`open_bound`] with any other
+/// associated data fails. A reader tells the two formats apart by this tag
+/// and by nothing else (`crate::column_binding`).
+pub const MAGIC_BOUND: &[u8; 8] = b"OCCENV2\0";
+
+/// Whether `blob` carries [`MAGIC_BOUND`].
+#[must_use]
+pub fn is_bound(blob: &[u8]) -> bool {
+    blob.starts_with(MAGIC_BOUND)
+}
+
+/// [`seal`], with `associated_data` covered by the AES-GCM tag and the
+/// [`MAGIC_BOUND`] tag in front. The associated data is not stored: the
+/// reader rebuilds it (`crate::column_binding::associated_data`).
+///
+/// # Errors
+///
+/// As [`seal`].
+pub async fn seal_bound<K: KmsClient + ?Sized>(
+    kms: &K,
+    key_ref: &KeyRef,
+    plaintext: &[u8],
+    associated_data: &[u8],
+) -> Result<Vec<u8>, KmsError> {
+    use aes_gcm::aead::Payload;
+
+    let mut dek = Zeroizing::new([0u8; DEK_LEN]);
+    fill_random(dek.as_mut_slice()).map_err(|_| crypto_error("no entropy for the data key"))?;
+
+    let mut nonce = [0u8; NONCE_LEN];
+    fill_random(&mut nonce).map_err(|_| crypto_error("no entropy for the nonce"))?;
+
+    let ciphertext = Aes256Gcm::new(&(*dek).into())
+        .encrypt(
+            &nonce.into(),
+            Payload {
+                msg: plaintext,
+                aad: associated_data,
+            },
+        )
+        .map_err(|_| crypto_error("AES-256-GCM encrypt failed"))?;
+
+    let wrapped = kms.encrypt(key_ref, dek.as_slice()).await?;
+    let wrapped_len = u32::try_from(wrapped.len())
+        .map_err(|_| crypto_error("wrapped data key is implausibly large"))?;
+
+    let mut blob =
+        Vec::with_capacity(MAGIC_BOUND.len() + 4 + wrapped.len() + NONCE_LEN + ciphertext.len());
+    blob.extend_from_slice(MAGIC_BOUND);
+    blob.extend_from_slice(&wrapped_len.to_be_bytes());
+    blob.extend_from_slice(&wrapped);
+    blob.extend_from_slice(&nonce);
+    blob.extend_from_slice(&ciphertext);
+    Ok(blob)
+}
+
+/// Open a blob of [`seal_bound`] under `key_ref` and the same associated
+/// data.
+///
+/// # Errors
+///
+/// [`KmsError::DecryptionFailed`] if the blob does not carry
+/// [`MAGIC_BOUND`], is truncated, or AES-GCM refuses it: a wrong key, or
+/// associated data other than the sealer's (another row, another column).
+pub async fn open_bound<K: KmsClient + ?Sized>(
+    kms: &K,
+    key_ref: &KeyRef,
+    blob: &[u8],
+    associated_data: &[u8],
+) -> Result<SecretBytes, KmsError> {
+    use aes_gcm::aead::Payload;
+
+    fn malformed(what: &'static str) -> KmsError {
+        KmsError::DecryptionFailed(Box::new(std::io::Error::other(what)))
+    }
+
+    let header = MAGIC_BOUND.len() + 4;
+    if blob.len() < header || !is_bound(blob) {
+        return Err(malformed("not a bound envelope blob"));
+    }
+    let mut len_bytes = [0u8; 4];
+    len_bytes.copy_from_slice(&blob[MAGIC_BOUND.len()..header]);
+    let wrapped_len = usize::try_from(u32::from_be_bytes(len_bytes))
+        .map_err(|_| malformed("wrapped key length does not fit this platform"))?;
+    let rest = &blob[header..];
+    if rest.len() < wrapped_len + NONCE_LEN {
+        return Err(malformed("envelope blob is truncated"));
+    }
+    let (wrapped, rest) = rest.split_at(wrapped_len);
+    let (nonce, ciphertext) = rest.split_at(NONCE_LEN);
+
+    let dek = kms.decrypt(key_ref, wrapped).await?;
+    if dek.as_bytes().len() != DEK_LEN {
+        return Err(malformed("unwrapped data key has the wrong length"));
+    }
+    let mut key = Zeroizing::new([0u8; DEK_LEN]);
+    key.copy_from_slice(dek.as_bytes());
+    let nonce: [u8; NONCE_LEN] = nonce
+        .try_into()
+        .map_err(|_| malformed("malformed envelope nonce"))?;
+
+    let plaintext = Aes256Gcm::new(&(*key).into())
+        .decrypt(
+            &nonce.into(),
+            Payload {
+                msg: ciphertext,
+                aad: associated_data,
+            },
+        )
+        .map_err(|_| malformed("AES-256-GCM rejected the envelope or its associated data"))?;
     Ok(SecretBytes::new(plaintext))
 }
 

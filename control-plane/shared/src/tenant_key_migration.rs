@@ -50,6 +50,16 @@ impl EnvelopeTable {
         }
     }
 
+    /// The column of its wrapped key, whose blob is bound to it and to the
+    /// tenant's row (S-DBAD, `crate::column_binding`).
+    #[must_use]
+    pub const fn column(self) -> crate::column_binding::Column {
+        match self {
+            Self::AuditChain => crate::column_binding::AUDIT_CHAIN_KEYS_WRAPPED_KEY,
+            Self::WhitelistMac => crate::column_binding::WHITELIST_MAC_KEYS_WRAPPED_KEY,
+        }
+    }
+
     /// Le type OKMS de la cle qui enveloppe, pour pouvoir la provisionner.
     ///
     /// Les deux sont HMAC-SHA256 parce que c'est ce que `tenants.rs` cree pour
@@ -219,7 +229,10 @@ pub async fn rekey_envelope<K: KmsClient + ?Sized>(
     }
 
     let from = KeyRef::from_name(stored_ref.clone());
-    let opened = crate::kms_envelope::open(kms, &from, &wrapped)
+    // Bound to its column and to the tenant's row (S-DBAD): opened and
+    // sealed again with the same associated data, whatever the key.
+    let row_key = [crate::column_binding::Field::Uuid(tenant_id)];
+    let opened = crate::column_binding::open(kms, &from, table.column(), &row_key, &wrapped)
         .await
         .map_err(|e| RekeyError::Kms(Box::new(e)))?;
 
@@ -239,7 +252,7 @@ pub async fn rekey_envelope<K: KmsClient + ?Sized>(
         .await
         .map_err(|e| RekeyError::Kms(Box::new(e)))?;
 
-    let resealed = crate::kms_envelope::seal(kms, to, opened.as_bytes())
+    let resealed = crate::column_binding::seal(kms, to, table.column(), &row_key, opened.as_bytes())
         .await
         .map_err(|e| RekeyError::Kms(Box::new(e)))?;
 
@@ -247,7 +260,7 @@ pub async fn rekey_envelope<K: KmsClient + ?Sized>(
     // pas ce qu'elle a fermé - un type de clé inattendu, une clé recréée entre
     // les deux appels - et l'échec ne se verrait qu'à la prochaine lecture,
     // c'est-à-dire trop tard.
-    let checked = crate::kms_envelope::open(kms, to, &resealed)
+    let checked = crate::column_binding::open(kms, to, table.column(), &row_key, &resealed)
         .await
         .map_err(|e| RekeyError::Kms(Box::new(e)))?;
 
@@ -310,6 +323,135 @@ pub async fn rekey_envelope<K: KmsClient + ?Sized>(
         from: stored_ref,
         to: to.as_str().to_string(),
     }))
+}
+
+/// Rewrites a tenant's wrapped key into its bound form (S-DBAD), under the
+/// same OKMS key.
+///
+/// Opened, sealed bound to its column and row, opened again
+/// and compared, then written only if the row still holds the blob read
+/// (`AND wrapped_key = $4`). `Ok(false)` when there is no row, the blob is
+/// already bound, or another writer won.
+///
+/// Only a key the row names as the tenant's own is opened
+/// ([`names_own_key`], S-AUDARCH), as in [`rekey_envelope`].
+///
+/// # Errors
+///
+/// As [`rekey_envelope`]: the database, OKMS, a foreign `key_ref`, or a
+/// round trip that does not give the same bytes back (nothing written).
+pub async fn rebind_envelope<K: KmsClient + ?Sized>(
+    pool: &PgPool,
+    kms: &K,
+    table: EnvelopeTable,
+    tenant_id: Uuid,
+) -> Result<bool, RekeyError> {
+    let select = format!("SELECT key_ref, wrapped_key FROM {} WHERE tenant_id = $1", table.name());
+    let row: Option<(String, Vec<u8>)> = sqlx::query_as(sqlx::AssertSqlSafe(&*select))
+        .bind(tenant_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(store)?;
+    let Some((stored_ref, wrapped)) = row else {
+        return Ok(false);
+    };
+    if crate::kms_envelope::is_bound(&wrapped) {
+        return Ok(false);
+    }
+    let home = crate::tenant_region::lookup(pool, tenant_id).await.map_err(store)?;
+    if !names_own_key(table, tenant_id, home.as_deref(), &stored_ref) {
+        return Err(RekeyError::ForeignKeyRef(stored_ref));
+    }
+    let key = KeyRef::from_name(stored_ref.clone());
+    let row_key = [crate::column_binding::Field::Uuid(tenant_id)];
+    let Some(bound) = crate::column_binding::rebind(kms, &key, table.column(), &row_key, &wrapped)
+        .await
+        .map_err(|e| RekeyError::Kms(Box::new(e)))?
+    else {
+        return Ok(false);
+    };
+    // The same check as a re-seal under another name: the new blob is read
+    // back before the old one is replaced, a lost chain key being lost for
+    // good.
+    let before = crate::kms_envelope::open(kms, &key, &wrapped)
+        .await
+        .map_err(|e| RekeyError::Kms(Box::new(e)))?;
+    let after = crate::column_binding::open(kms, &key, table.column(), &row_key, &bound)
+        .await
+        .map_err(|e| RekeyError::Kms(Box::new(e)))?;
+    if before.as_bytes() != after.as_bytes() {
+        return Err(RekeyError::RoundTripFailed);
+    }
+    let update = format!(
+        "UPDATE {} SET wrapped_key = $1 WHERE tenant_id = $2 AND key_ref = $3 AND wrapped_key = $4",
+        table.name()
+    );
+    let done = sqlx::query(sqlx::AssertSqlSafe(&*update))
+        .bind(&bound)
+        .bind(tenant_id)
+        .bind(&stored_ref)
+        .bind(&wrapped)
+        .execute(pool)
+        .await
+        .map_err(store)?;
+    Ok(done.rows_affected() == 1)
+}
+
+/// The tenants of `table` whose wrapped key is not bound yet, after
+/// `after` in id order, at most `limit` of them (S-DBAD's rewrite: each
+/// then goes through [`rebind_envelope`]).
+///
+/// # Errors
+///
+/// The database's.
+pub async fn unbound_tenants(
+    pool: &PgPool,
+    table: EnvelopeTable,
+    after: Uuid,
+    limit: i64,
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    let select = format!(
+        "SELECT tenant_id FROM {} WHERE substring(wrapped_key FROM 1 FOR 8) <> '\\x4f4343454e563200'::bytea \
+         AND tenant_id > $1 ORDER BY tenant_id LIMIT $2",
+        table.name()
+    );
+    sqlx::query_scalar(sqlx::AssertSqlSafe(&*select)).bind(after).bind(limit).fetch_all(pool).await
+}
+
+/// One pass of S-DBAD's rewrite over `table`.
+///
+/// Every unbound wrapped key, a batch at a time in tenant order (a key that cannot be opened never
+/// holds back the ones after it). Returns how many were rewritten and how
+/// many were left (refused, not opened, or changed under the pass: logged).
+///
+/// # Errors
+///
+/// A database read that failed.
+pub async fn rebind_all<K: KmsClient + ?Sized>(
+    pool: &PgPool,
+    kms: &K,
+    table: EnvelopeTable,
+) -> Result<(u64, u64), sqlx::Error> {
+    const BATCH: i64 = 100;
+    let (mut rebound, mut left) = (0_u64, 0_u64);
+    let mut after = Uuid::nil();
+    loop {
+        let tenants = unbound_tenants(pool, table, after, BATCH).await?;
+        let Some(&last) = tenants.last() else {
+            return Ok((rebound, left));
+        };
+        after = last;
+        for tenant_id in tenants {
+            match rebind_envelope(pool, kms, table, tenant_id).await {
+                Ok(true) => rebound += 1,
+                Ok(false) => left += 1,
+                Err(e) => {
+                    tracing::warn!(%tenant_id, table = table.name(), error = %e, "S-DBAD: a wrapped key left unbound");
+                    left += 1;
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

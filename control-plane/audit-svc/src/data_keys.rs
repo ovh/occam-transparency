@@ -137,16 +137,32 @@ async fn fetch_wrapped(
         .map_err(|e| db_error(tenant_id, "audit data key read failed", e))
 }
 
-/// Unwraps a stored key through OKMS - one `decrypt`, through
-/// `tenant_crypto::open` like every ciphertext under the tenant's `_ENC` key.
+/// The row key a data key's wrapping is bound to (S-DBAD): the tenant and
+/// the epoch as the row stores it.
+fn row_key(tenant_id: Uuid, key_epoch: u32) -> [occam_shared::column_binding::Field<'static>; 2] {
+    use occam_shared::column_binding::Field;
+    [Field::Uuid(tenant_id), Field::Int(i64::from(epoch_column(key_epoch)))]
+}
+
+/// Unwraps a stored key through OKMS, under the tenant's `_ENC` key, bound
+/// to its row (S-DBAD; a wrapping written before opens the old way while
+/// `column_binding::LEGACY_UNBOUND_ACCEPTED`).
 async fn open_wrapped(
     kms: &dyn KmsClient,
     tenant_id: Uuid,
+    key_epoch: u32,
     region: &str,
     wrapped: &[u8],
 ) -> Result<AuditDataKey, AuditError> {
-    let opened = occam_shared::tenant_crypto::open(kms, tenant_id, region, wrapped)
-        .await
+    let opened = occam_shared::column_binding::open_for_tenant(
+        kms,
+        tenant_id,
+        region,
+        occam_shared::column_binding::AUDIT_DATA_KEYS_WRAPPED_DEK,
+        &row_key(tenant_id, key_epoch),
+        wrapped,
+    )
+    .await
         .map_err(|e| {
             tracing::error!(
                 tenant_id = %tenant_id,
@@ -180,8 +196,15 @@ pub async fn create(
     region: &str,
 ) -> Result<AuditDataKey, AuditError> {
     let fresh = AuditDataKey::generate().map_err(|e| AuditError::EncryptionFailed(Box::new(e)))?;
-    let wrapped = occam_shared::tenant_crypto::seal(kms, tenant_id, region, fresh.expose_for_wrapping())
-        .await
+    let wrapped = occam_shared::column_binding::seal_for_tenant(
+        kms,
+        tenant_id,
+        region,
+        occam_shared::column_binding::AUDIT_DATA_KEYS_WRAPPED_DEK,
+        &row_key(tenant_id, key_epoch),
+        fresh.expose_for_wrapping(),
+    )
+    .await
         .map_err(|e| {
             tracing::error!(tenant_id = %tenant_id, region = %region, error = %e, "OKMS would not wrap a new audit data key");
             AuditError::EncryptionFailed(Box::new(e))
@@ -204,7 +227,7 @@ pub async fn create(
         return Ok(fresh);
     }
     tracing::info!(tenant_id = %tenant_id, key_epoch, "audit data key created by another replica first; adopting it");
-    open_wrapped(kms, tenant_id, region, &stored).await
+    open_wrapped(kms, tenant_id, key_epoch, region, &stored).await
 }
 
 /// The tenant's data key at `key_epoch`: the stored one unwrapped, or - with
@@ -227,7 +250,7 @@ pub async fn load_or_create(
     may_create: bool,
 ) -> Result<AuditDataKey, AuditError> {
     if let Some(wrapped) = fetch_wrapped(&mut *conn, tenant_id, key_epoch).await? {
-        return open_wrapped(kms, tenant_id, region, &wrapped).await;
+        return open_wrapped(kms, tenant_id, key_epoch, region, &wrapped).await;
     }
     if !may_create {
         tracing::error!(tenant_id = %tenant_id, key_epoch, "an entry is sealed under an audit data key that is not stored");
@@ -307,11 +330,11 @@ mod destroyed_key_tests {
     #[tokio::test]
     async fn an_unwrap_refused_for_a_missing_key_asks_and_an_unavailable_okms_does_not() {
         let tenant = Uuid::from_u128(0x1aad_dd80_0000_4000_8000_0000_0000_0001);
-        let gone = open_wrapped(&RefusingKms(Refusal::NotFound), tenant, "eu-west-gra", b"eyJ.a.b.c.d")
+        let gone = open_wrapped(&RefusingKms(Refusal::NotFound), tenant, 1, "eu-west-gra", b"eyJ.a.b.c.d")
             .await
             .unwrap_err();
         assert!(asks_for_a_verdict(&gone), "{gone:?}");
-        let busy = open_wrapped(&RefusingKms(Refusal::Unavailable), tenant, "eu-west-gra", b"eyJ.a.b.c.d")
+        let busy = open_wrapped(&RefusingKms(Refusal::Unavailable), tenant, 1, "eu-west-gra", b"eyJ.a.b.c.d")
             .await
             .unwrap_err();
         assert!(!asks_for_a_verdict(&busy), "{busy:?}");

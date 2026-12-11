@@ -99,7 +99,11 @@ impl ScratchDb {
             .await;
         }
         let mut last = None;
-        for _ in 0..5 {
+        // Ten tries, waiting a little longer each time: five back to back
+        // lost to "tuple concurrently updated" (XX000, a GRANT to a role
+        // every replay names) when the whole workspace's database tests ran
+        // at once in WSL on 2026-12-11, one test in 120, twice in a row.
+        for attempt in 1..=10_u64 {
             match sqlx::raw_sql(SCHEMA).execute(&admin).await {
                 Ok(_) => {
                     last = None;
@@ -109,6 +113,7 @@ impl ScratchDb {
                 // two replays at once: retried, the replay being idempotent.
                 Err(e) if e.as_database_error().and_then(sqlx::error::DatabaseError::code).as_deref().is_some_and(|c| matches!(c, "XX000" | "40P01" | "23505" | "42710")) => {
                     last = Some(e.to_string());
+                    tokio::time::sleep(std::time::Duration::from_millis(37 * attempt)).await;
                 }
                 Err(e) => panic!("the reference schema did not replay: {e}"),
             }

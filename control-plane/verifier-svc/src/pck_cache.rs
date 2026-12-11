@@ -72,12 +72,12 @@
 //! - Expired entries are pruned on access (lazy expiry), in both layers.
 //! - Each sealed half carries the `platform_id_hash` it belongs to, and a
 //!   read that does not match the hash asked for is discarded rather than
-//!   returned. `kms_envelope` does not bind its ciphertext to anything (its
-//!   own docs say so, and say a database-backed cache should), so this is the
-//!   binding: an attacker who can rewrite rows cannot move one platform's
-//!   certificate onto another's key. It is a check after decryption and not
-//!   AAD, which would be stronger and would be a change to the shared
-//!   envelope format.
+//!   returned: an attacker who can rewrite rows cannot move one platform's
+//!   certificate onto another's key. Since S-DBAD (2026-12-11) each half
+//!   is also sealed bound to its column and to the row's cache key
+//!   (`occam_shared::column_binding`, the envelope's AAD); a row sealed
+//!   before opens unbound while `LEGACY_UNBOUND_ACCEPTED` holds, and is
+//!   gone within its seven days, rewritten by the next fetch.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -88,6 +88,7 @@ use sqlx::PgPool;
 use tokio::sync::RwLock;
 
 use occam_shared::kms_client::KmsClient;
+use occam_shared::column_binding::{self, Field};
 use occam_shared::kms_envelope;
 use occam_shared::types::{KeyRef, TcbStatus, TeeType};
 use occam_shared::AttestationError;
@@ -387,14 +388,17 @@ impl<K: KmsClient> PckCache<K> {
 
         let (cert_enc, tcb_enc, cached_at) = row?;
 
-        let cert: CertHalf = self.open_half(&cert_enc, "cert_chain_enc").await?;
-        let tcb: TcbHalf = self.open_half(&tcb_enc, "tcb_info_enc").await?;
+        // Each half bound to its column and to this row's cache key (S-DBAD).
+        let cert: CertHalf = self.open_half(&cert_enc, column_binding::PCK_CACHE_CERT_CHAIN, &key).await?;
+        let tcb: TcbHalf = self.open_half(&tcb_enc, column_binding::PCK_CACHE_TCB_INFO, &key).await?;
 
         // The binding check. Both halves say which platform they belong to,
         // and a row that says anything else is discarded rather than served -
-        // the envelope format does not bind its ciphertext to a row, so this
-        // is what stops one platform's certificate being moved onto another's
-        // key by anyone able to write to the table.
+        // since S-DBAD each half is also bound to its row's cache key, and a
+        // row sealed before (accepted while `LEGACY_UNBOUND_ACCEPTED`, gone
+        // within its seven days) is held by this check alone: it stops one
+        // platform's certificate being moved onto another's key by anyone
+        // able to write to the table.
         if &cert.platform_id_hash != platform_id_hash || &tcb.platform_id_hash != platform_id_hash {
             tracing::error!(
                 "SECURITY: a shared PCK cache row decrypted to a different platform than its \
@@ -423,9 +427,11 @@ impl<K: KmsClient> PckCache<K> {
     async fn open_half<T: for<'de> Deserialize<'de>>(
         &self,
         blob: &[u8],
-        column: &'static str,
+        bound: column_binding::Column,
+        cache_key: &str,
     ) -> Option<T> {
-        match kms_envelope::open(&*self.kms, &self.key_ref, blob).await {
+        let column = bound.column;
+        match column_binding::open(&*self.kms, &self.key_ref, bound, &[Field::Text(cache_key)], blob).await {
             Ok(plain) => match serde_json::from_slice(plain.as_bytes()) {
                 Ok(value) => Some(value),
                 Err(e) => {
@@ -515,9 +521,10 @@ impl<K: KmsClient> PckCache<K> {
             platform_id_hash: entry.platform_id_hash,
         };
 
+        let key = self.cache_key(&entry.platform_id_hash);
         let (Some(cert_enc), Some(tcb_enc)) = (
-            self.seal_half(&cert, "cert_chain_enc").await,
-            self.seal_half(&tcb, "tcb_info_enc").await,
+            self.seal_half(&cert, column_binding::PCK_CACHE_CERT_CHAIN, &key).await,
+            self.seal_half(&tcb, column_binding::PCK_CACHE_TCB_INFO, &key).await,
         ) else {
             // Half a row is worse than none: `tcb_info_enc` is NOT NULL, and a
             // row carrying a certificate with a verdict that failed to seal
@@ -550,7 +557,7 @@ impl<K: KmsClient> PckCache<K> {
                  last_used_at   = NULL",
         )
         .bind(entry.tee_type.to_string())
-        .bind(self.cache_key(&entry.platform_id_hash))
+        .bind(&key)
         .bind(&self.region)
         .bind(cert_enc)
         .bind(tcb_enc)
@@ -576,8 +583,10 @@ impl<K: KmsClient> PckCache<K> {
     async fn seal_half<T: Serialize + Sync>(
         &self,
         half: &T,
-        column: &'static str,
+        bound: column_binding::Column,
+        cache_key: &str,
     ) -> Option<Vec<u8>> {
+        let column = bound.column;
         let bytes = match serde_json::to_vec(half) {
             Ok(bytes) => bytes,
             Err(e) => {
@@ -585,7 +594,7 @@ impl<K: KmsClient> PckCache<K> {
                 return None;
             }
         };
-        match kms_envelope::seal(&*self.kms, &self.key_ref, &bytes).await {
+        match column_binding::seal(&*self.kms, &self.key_ref, bound, &[Field::Text(cache_key)], &bytes).await {
             Ok(blob) => Some(blob),
             Err(e) => {
                 tracing::warn!(
@@ -900,14 +909,25 @@ mod tests {
             platform_id_hash: entry.platform_id_hash,
             tee_type: entry.tee_type,
         };
+        let key = cache.cache_key(&entry.platform_id_hash);
         let sealed = cache
-            .seal_half(&cert, "cert_chain_enc")
+            .seal_half(&cert, column_binding::PCK_CACHE_CERT_CHAIN, &key)
             .await
             .expect("seal");
         let opened: CertHalf = cache
-            .open_half(&sealed, "cert_chain_enc")
+            .open_half(&sealed, column_binding::PCK_CACHE_CERT_CHAIN, &key)
             .await
             .expect("open");
+        // S-DBAD: bound to its row and its column.
+        let other = cache.cache_key(&[0x78; 32]);
+        assert!(cache
+            .open_half::<CertHalf>(&sealed, column_binding::PCK_CACHE_CERT_CHAIN, &other)
+            .await
+            .is_none(), "a half moved to another platform's row opened");
+        assert!(cache
+            .open_half::<CertHalf>(&sealed, column_binding::PCK_CACHE_TCB_INFO, &key)
+            .await
+            .is_none(), "a half moved to the other column opened");
         assert_eq!(opened.platform_id_hash, entry.platform_id_hash);
         assert_eq!(opened.pck_cert, entry.pck_cert);
         assert_eq!(

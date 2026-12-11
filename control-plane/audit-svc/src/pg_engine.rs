@@ -842,9 +842,15 @@ impl PgAuditLogEngine {
             tracing::error!(tenant_id = %tenant_id, "no entropy for an audit chain key");
             AuditError::EncryptionFailed(Box::new(e))
         })?;
-        let wrapped =
-            occam_shared::kms_envelope::seal(&*self.kms, key_ref, fresh.expose_for_wrapping())
-                .await
+        // Bound to its column and to the tenant's row (S-DBAD).
+        let wrapped = occam_shared::column_binding::seal(
+            &*self.kms,
+            key_ref,
+            occam_shared::column_binding::AUDIT_CHAIN_KEYS_WRAPPED_KEY,
+            &[occam_shared::column_binding::Field::Uuid(tenant_id)],
+            fresh.expose_for_wrapping(),
+        )
+        .await
                 .map_err(|e| {
                     tracing::error!(
                         tenant_id = %tenant_id,
@@ -919,8 +925,14 @@ impl PgAuditLogEngine {
             ))));
         }
         let stored_ref = KeyRef::from_name(stored_ref);
-        let opened = occam_shared::kms_envelope::open(&*self.kms, &stored_ref, wrapped)
-            .await
+        let opened = occam_shared::column_binding::open(
+            &*self.kms,
+            &stored_ref,
+            occam_shared::column_binding::AUDIT_CHAIN_KEYS_WRAPPED_KEY,
+            &[occam_shared::column_binding::Field::Uuid(tenant_id)],
+            wrapped,
+        )
+        .await
             .map_err(|e| {
                 tracing::error!(
                     tenant_id = %tenant_id,
@@ -2761,7 +2773,12 @@ mod pg_integration {
         let tenant = Uuid::from_u128(0xa1b2_c3d4_0000_4000_8000_0000_0000_0009);
         sqlx::query("INSERT INTO tenants VALUES ($1, 'eu-west-gra')").bind(tenant).execute(&pool).await.unwrap();
         let forged = AuditChainKey::generate().unwrap();
-        let wrapped = crate::archive::wrap_verified(&*kms, "eu-west-gra", forged.expose_for_wrapping(), "k").await.unwrap();
+        let row = crate::archive::ArchivedKey {
+            tenant_id: tenant,
+            kind: crate::archive::KIND_CHAIN_KEY,
+            epoch: crate::archive::CHAIN_KEY_EPOCH,
+        };
+        let wrapped = crate::archive::wrap_verified(&*kms, "eu-west-gra", row, forged.expose_for_wrapping()).await.unwrap();
         sqlx::query(crate::archive::INSERT_KEY_SQL)
             .bind(tenant)
             .bind(crate::archive::KIND_CHAIN_KEY)
