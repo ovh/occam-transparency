@@ -614,11 +614,6 @@ async fn main() -> anyhow::Result<()> {
     // it sends it: one replica sends. See `rest::tcb_watch_mail`.
     tokio::spawn(rest::tcb_watch_mail::late_check_forever(state.clone()));
 
-    // ── sealed columns bound to their row (S-DBAD, 2026-12-11) ──────────
-    // Every replica rewrites the rows sealed before the binding, a batch at
-    // a time, compare-and-set; see `rest::column_rebind`.
-    tokio::spawn(rest::column_rebind::run_forever(state.clone()));
-
     // ── router ──────────────────────────────────────────────────────────
     let app = build_router(state);
 

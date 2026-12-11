@@ -145,8 +145,7 @@ fn row_key(tenant_id: Uuid, key_epoch: u32) -> [occam_shared::column_binding::Fi
 }
 
 /// Unwraps a stored key through OKMS, under the tenant's `_ENC` key, bound
-/// to its row (S-DBAD; a wrapping written before opens the old way while
-/// `column_binding::LEGACY_UNBOUND_ACCEPTED`).
+/// to its row (S-DBAD; an unbound wrapping is refused).
 async fn open_wrapped(
     kms: &dyn KmsClient,
     tenant_id: Uuid,
@@ -327,14 +326,28 @@ mod destroyed_key_tests {
     use crate::destroyed_keys::refusing_kms::{Refusal, RefusingKms};
     use uuid::Uuid;
 
+    /// A bound envelope whose wrapped key OKMS is asked for: the refusal
+    /// is OKMS's (an unbound blob is refused before OKMS is asked, since
+    /// S-DBAD's closure).
+    fn bound_blob() -> Vec<u8> {
+        let wrapped = b"eyJ.a.b.c.d";
+        let mut blob = occam_shared::kms_envelope::MAGIC_BOUND.to_vec();
+        blob.extend_from_slice(&u32::try_from(wrapped.len()).expect("short").to_be_bytes());
+        blob.extend_from_slice(wrapped);
+        blob.extend_from_slice(&[0u8; 12]);
+        blob.extend_from_slice(&[0u8; 32]);
+        blob
+    }
+
     #[tokio::test]
     async fn an_unwrap_refused_for_a_missing_key_asks_and_an_unavailable_okms_does_not() {
         let tenant = Uuid::from_u128(0x1aad_dd80_0000_4000_8000_0000_0000_0001);
-        let gone = open_wrapped(&RefusingKms(Refusal::NotFound), tenant, 1, "eu-west-gra", b"eyJ.a.b.c.d")
+        let blob = bound_blob();
+        let gone = open_wrapped(&RefusingKms(Refusal::NotFound), tenant, 1, "eu-west-gra", &blob)
             .await
             .unwrap_err();
         assert!(asks_for_a_verdict(&gone), "{gone:?}");
-        let busy = open_wrapped(&RefusingKms(Refusal::Unavailable), tenant, 1, "eu-west-gra", b"eyJ.a.b.c.d")
+        let busy = open_wrapped(&RefusingKms(Refusal::Unavailable), tenant, 1, "eu-west-gra", &blob)
             .await
             .unwrap_err();
         assert!(!asks_for_a_verdict(&busy), "{busy:?}");
@@ -345,16 +358,16 @@ mod destroyed_key_tests {
 mod grants {
     const SCHEMA: &str = occam_shared::schema_fixture::SCHEMA;
 
-    /// audit-svc's role may read and insert a data key, and update its
-    /// wrapped bytes alone (a key's rebinding): the claim is `DO NOTHING`, and
-    /// an upsert needs a table-wide UPDATE, which no role holds - replacing a
+    /// audit-svc's role may read and insert a data key (the column UPDATE
+    /// S-DBAD's rewrite used is revoked by v0003): the claim is `DO NOTHING`,
+    /// and an upsert needs a table-wide UPDATE, which no role holds - replacing a
     /// key would strand every entry sealed under it (the 2026-09-27
     /// signature regression was an upsert against such a grant).
     #[test]
     fn audit_svc_may_only_select_and_insert_data_keys() {
         use occam_shared::schema_fixture::{granted, grantees, set};
         assert_eq!(grantees(SCHEMA, "audit_data_keys"), set(&["occam_audit"]));
-        assert_eq!(granted(SCHEMA, "occam_audit", "audit_data_keys"), set(&["SELECT", "INSERT", "UPDATE(wrapped_dek)"]));
+        assert_eq!(granted(SCHEMA, "occam_audit", "audit_data_keys"), set(&["SELECT", "INSERT"]));
         assert!(super::CLAIM_DATA_KEY.contains("ON CONFLICT (tenant_id, key_epoch) DO NOTHING"));
         assert!(!super::CLAIM_DATA_KEY.contains("DO UPDATE"));
     }

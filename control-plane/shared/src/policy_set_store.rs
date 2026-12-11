@@ -1142,12 +1142,31 @@ mod opened_whitelist_tests {
         }
     }
 
+    /// A list sealed bound to `POLICY`'s MRENCLAVE column, as the writers
+    /// seal it: an unbound one is refused since S-DBAD's closure.
     async fn sealed(kms: &Counting, tenant: Uuid, byte: u8) -> (Vec<u8>, Vec<Measurement>) {
         let list = vec![Measurement::from_bytes(&[byte; 48]).unwrap()];
-        let blob = crate::tenant_crypto::seal(kms, tenant, REGION, &serialize(&list))
+        let row = crate::column_binding::tenant_row(tenant, POLICY);
+        let blob = crate::column_binding::seal_for_tenant(kms, tenant, REGION, MRENCLAVE, &row, &serialize(&list))
             .await
             .unwrap();
         (blob, list)
+    }
+
+    /// S-DBAD's closure: a list sealed unbound (OKMS-direct, the form before
+    /// 2026-12-11) is refused in the column, OKMS not asked, and the
+    /// refusal is not an OKMS outage.
+    #[tokio::test]
+    async fn an_unbound_whitelist_is_refused() {
+        let kms = Counting::default();
+        let tenant = Uuid::new_v4();
+        let list = vec![Measurement::from_bytes(&[0xd4; 48]).unwrap()];
+        let blob = crate::tenant_crypto::seal(&kms, tenant, REGION, &serialize(&list)).await.unwrap();
+        let err = open_whitelist(&kms, (tenant, POLICY, MRENCLAVE), REGION, blob, true, FORMAT_LENGTH_PREFIXED, "p")
+            .await
+            .unwrap_err();
+        assert!(!err.is_kms_unavailable(), "{err}");
+        assert_eq!(kms.decrypts.load(Ordering::SeqCst), 0, "OKMS was asked for an unbound blob");
     }
 
     /// The same ciphertext opened twice costs one decrypt: the load and the
@@ -1169,7 +1188,7 @@ mod opened_whitelist_tests {
         let other = Uuid::new_v4();
         let refused = open_whitelist(&kms, (other, POLICY, MRENCLAVE), REGION, blob, true, FORMAT_LENGTH_PREFIXED, "p").await;
         assert!(refused.is_err(), "another tenant's ciphertext opened");
-        assert_eq!(kms.decrypts.load(Ordering::SeqCst), 3, "a miss, then the historical name");
+        assert_eq!(kms.decrypts.load(Ordering::SeqCst), 2, "a miss, one decrypt refused");
     }
 
     const POLICY: Uuid = Uuid::from_u128(0x5db1_0001);
@@ -1657,13 +1676,19 @@ mod pg_integration {
     async fn a_policy(pool: &PgPool, kms: &EncryptingMockKmsClient, tenant_id: Uuid, name: &str, byte: u8) -> Uuid {
         let mrenclave = serialize(&[Measurement::from([byte; 48])]);
         let mrsigner = serialize(&[]);
-        let mrenclave_enc = crate::tenant_crypto::seal(kms, tenant_id, REGION, &mrenclave)
-            .await
-            .expect("sealing succeeds");
-        let mrsigner_enc = crate::tenant_crypto::seal(kms, tenant_id, REGION, &mrsigner)
-            .await
-            .expect("sealing succeeds");
+        // Sealed bound to the row, as the writers seal (S-DBAD).
         let id = Uuid::new_v4();
+        let row = crate::column_binding::tenant_row(tenant_id, id);
+        let mrenclave_enc = crate::column_binding::seal_for_tenant(
+            kms, tenant_id, REGION, crate::column_binding::POLICIES_MRENCLAVE_WHITELIST, &row, &mrenclave,
+        )
+        .await
+        .expect("sealing succeeds");
+        let mrsigner_enc = crate::column_binding::seal_for_tenant(
+            kms, tenant_id, REGION, crate::column_binding::POLICIES_MRSIGNER_WHITELIST, &row, &mrsigner,
+        )
+        .await
+        .expect("sealing succeeds");
         sqlx::query(concat!(
             "INSERT INTO policies (id, tenant_id, name, tee_types, mrenclave_whitelist_enc, ",
             "mrsigner_whitelist_enc, whitelist_format, created_by) ",
@@ -2076,11 +2101,20 @@ mod pg_integration {
         tenant
     }
 
-    /// One measurement of `byte`, sealed as a policy's MRENCLAVE list.
-    async fn sealed_list(kms: &EncryptingMockKmsClient, tenant: Uuid, byte: u8) -> Vec<u8> {
-        crate::tenant_crypto::seal(kms, tenant, REGION, &serialize(&[Measurement::from([byte; 48])]))
-            .await
-            .expect("sealing succeeds")
+    /// One measurement of `byte`, sealed as `policy`'s MRENCLAVE list,
+    /// bound to its row (S-DBAD).
+    async fn sealed_list(kms: &EncryptingMockKmsClient, tenant: Uuid, policy: Uuid, byte: u8) -> Vec<u8> {
+        let row = crate::column_binding::tenant_row(tenant, policy);
+        crate::column_binding::seal_for_tenant(
+            kms,
+            tenant,
+            REGION,
+            crate::column_binding::POLICIES_MRENCLAVE_WHITELIST,
+            &row,
+            &serialize(&[Measurement::from([byte; 48])]),
+        )
+        .await
+        .expect("sealing succeeds")
     }
 
     /// The policy's MRENCLAVE list, as stored.
@@ -2235,7 +2269,7 @@ mod pg_integration {
         assert_eq!(load_verified(&pool, &kms, tenant, REGION).await.expect("epoch 1 verifies").epoch, 1);
 
         let at_one = stored_whitelist(&pool, prod).await.expect("the row at 1");
-        let moved = sealed_list(&kms, tenant, 0x62).await;
+        let moved = sealed_list(&kms, tenant, prod, 0x62).await;
         write_whitelist(&pool, prod, &moved).await.expect("the tenant's change");
         let second = submit(&pool, &kms, &key, tenant, 2).await.expect("epoch 2 submitted");
         assert_eq!(second, PutInForce::InForce);
@@ -2519,7 +2553,7 @@ mod pg_integration {
             return Err("the submission at 1 was not put in force under the grants".to_owned());
         }
         let at_one = stored_whitelist(app, prod).await?;
-        write_whitelist(app, prod, &sealed_list(kms, tenant, 0x72).await).await?;
+        write_whitelist(app, prod, &sealed_list(kms, tenant, prod, 0x72).await).await?;
         put_in_force_as_before(app, kms, key, tenant, 2).await?;
         if floor_of(app, tenant).await? != Some(1) {
             return Err("epoch 2 was put in force without a floor, and one was recorded".to_owned());

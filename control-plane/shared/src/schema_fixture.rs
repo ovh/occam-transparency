@@ -21,17 +21,20 @@ use std::collections::BTreeSet;
 /// The schema's migrations, in the order sql-migrate applies them.
 ///
 /// `v0001.sql` (every table, constraint, index, function, trigger, grant and
-/// seed row of a new deployment) then `v0002.sql` (lot G: comments, bounds,
-/// forms, storage, BRIN). A new migration is added here; the test
+/// seed row of a new deployment), `v0002.sql` (lot G: comments, bounds,
+/// forms, storage, BRIN) and `v0003.sql` (S-DBAD's closure: two column
+/// grants revoked). A new migration is added here; the test
 /// `every_migration_of_the_directory_is_in_the_schema` refuses one left out.
 pub const SCHEMA: &str = concat!(
     include_str!("../../database/migrations/v0001.sql"),
     "\n",
     include_str!("../../database/migrations/v0002.sql"),
+    "\n",
+    include_str!("../../database/migrations/v0003.sql"),
 );
 
 /// How many schema migrations [`SCHEMA`] holds.
-pub const SCHEMA_MIGRATIONS: usize = 2;
+pub const SCHEMA_MIGRATIONS: usize = 3;
 
 /// The superuser's migration, `admin/v0001.sql`: the roles, the schema
 /// `keycloak`, `public` owned by the superuser.
@@ -225,31 +228,39 @@ pub fn function(migration: &str, name: &str) -> String {
         .unwrap_or_else(|| panic!("no CREATE FUNCTION {name} in the migration"))
 }
 
-/// The privileges `role` holds on `table` by the migration's GRANTs, each
-/// as pg_dump writes it: `SELECT`, `INSERT`, `UPDATE`, `DELETE`, and a
+/// The privileges `role` holds on `table` by the migrations' GRANTs and
+/// REVOKEs, in order.
+///
+/// Each as pg_dump writes it: `SELECT`, `INSERT`, `UPDATE`, `DELETE`, and a
 /// column grant as `UPDATE(column)`. Empty when it holds none.
 #[must_use]
 pub fn granted(migration: &str, role: &str, table: &str) -> BTreeSet<String> {
-    let tail = format!(" ON TABLE {table} TO {role};");
+    let to = format!(" ON TABLE {table} TO {role};");
+    let from = format!(" ON TABLE {table} FROM {role};");
     let mut out = BTreeSet::new();
     for s in statements(migration) {
-        let Some(privileges) = s.strip_prefix("GRANT ").and_then(|r| r.strip_suffix(&tail)) else {
-            continue;
-        };
-        out.extend(privileges.split(',').map(|p| p.trim().to_owned()));
+        if let Some(privileges) = s.strip_prefix("GRANT ").and_then(|r| r.strip_suffix(&to)) {
+            out.extend(privileges.split(',').map(|p| p.trim().to_owned()));
+        } else if let Some(privileges) = s.strip_prefix("REVOKE ").and_then(|r| r.strip_suffix(&from)) {
+            for p in privileges.split(',') {
+                out.remove(p.trim());
+            }
+        }
     }
     out
 }
 
-/// The roles that hold any privilege on `table` by the migration's GRANTs.
+/// The roles that hold any privilege on `table` by the migrations' GRANTs
+/// and REVOKEs.
 #[must_use]
 pub fn grantees(migration: &str, table: &str) -> BTreeSet<String> {
     let on = format!(" ON TABLE {table} TO ");
-    statements(migration)
+    let roles: BTreeSet<String> = statements(migration)
         .into_iter()
         .filter(|s| s.starts_with("GRANT "))
         .filter_map(|s| s.split_once(&on).map(|(_, r)| r.trim_end_matches(';').to_owned()))
-        .collect()
+        .collect();
+    roles.into_iter().filter(|role| !granted(migration, role, table).is_empty()).collect()
 }
 
 /// `privileges` as the set [`granted`] answers, for an equality.
@@ -328,11 +339,14 @@ mod tests {
         assert!(secrets.iter().any(|s| s.contains("policies_tee_types_elements")));
     }
 
-    /// The readers find what the migration grants, column grants included,
-    /// and nothing it does not.
+    /// The readers find what the migrations grant, column grants included,
+    /// less what a later one revokes (v0003 revokes `UPDATE(wrapped_dek)`,
+    /// which v0001 granted), and nothing they do not.
     #[test]
     fn the_grants_are_read_per_role_and_table() {
-        assert_eq!(granted(SCHEMA, "occam_audit", "audit_data_keys"), set(&["SELECT", "INSERT", "UPDATE(wrapped_dek)"]));
+        let v0001 = include_str!("../../database/migrations/v0001.sql");
+        assert_eq!(granted(v0001, "occam_audit", "audit_data_keys"), set(&["SELECT", "INSERT", "UPDATE(wrapped_dek)"]));
+        assert_eq!(granted(SCHEMA, "occam_audit", "audit_data_keys"), set(&["SELECT", "INSERT"]));
         assert!(granted(SCHEMA, "occam_verifier", "audit_data_keys").is_empty());
         assert!(grantees(SCHEMA, "audit_log").contains("occam_api_gw"));
         assert!(!grantees(SCHEMA, "audit_log").contains("occam"), "the legacy role holds nothing");

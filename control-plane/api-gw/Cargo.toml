@@ -56,7 +56,7 @@ unicode-normalization = "0.1"
 # HTTPS client through webpki-root-certs, released with it; webpki-roots
 # 1.0.12 was already in the lock. rest::tcb_watch_mail's test
 # `lettre_has_no_provider_of_its_own` reads this line.
-lettre = { version = "0.11.24", default-features = false, features = ["smtp-transport", "builder", "tokio1", "tokio1-rustls", "rustls-no-provider", "webpki-roots"] }
+lettre = { version = "0.11.26", default-features = false, features = ["smtp-transport", "builder", "tokio1", "tokio1-rustls", "rustls-no-provider", "webpki-roots"] }
 
 # api-gw had no dev-dependencies at all, which is the structural reason it
 # carried four unit tests - all of them parsing CIDRs. The route tests in

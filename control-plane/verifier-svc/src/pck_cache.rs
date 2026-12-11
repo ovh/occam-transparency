@@ -75,9 +75,9 @@
 //!   returned: an attacker who can rewrite rows cannot move one platform's
 //!   certificate onto another's key. Since S-DBAD (2026-12-11) each half
 //!   is also sealed bound to its column and to the row's cache key
-//!   (`occam_shared::column_binding`, the envelope's AAD); a row sealed
-//!   before opens unbound while `LEGACY_UNBOUND_ACCEPTED` holds, and is
-//!   gone within its seven days, rewritten by the next fetch.
+//!   (`occam_shared::column_binding`, the envelope's AAD); an unbound row
+//!   (sealed before, or placed by a writer of the table) does not open and
+//!   is a miss: the next fetch rewrites it bound.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -394,11 +394,10 @@ impl<K: KmsClient> PckCache<K> {
 
         // The binding check. Both halves say which platform they belong to,
         // and a row that says anything else is discarded rather than served -
-        // since S-DBAD each half is also bound to its row's cache key, and a
-        // row sealed before (accepted while `LEGACY_UNBOUND_ACCEPTED`, gone
-        // within its seven days) is held by this check alone: it stops one
-        // platform's certificate being moved onto another's key by anyone
-        // able to write to the table.
+        // since S-DBAD each half is also bound to its row's cache key (an
+        // unbound row does not open, a miss): this check stays as the second
+        // lock, so one platform's certificate moved onto another's key by
+        // anyone able to write to the table is never served.
         if &cert.platform_id_hash != platform_id_hash || &tcb.platform_id_hash != platform_id_hash {
             tracing::error!(
                 "SECURITY: a shared PCK cache row decrypted to a different platform than its \

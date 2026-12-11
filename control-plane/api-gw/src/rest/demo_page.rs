@@ -71,7 +71,7 @@ pub const PATH: &str = "/demo";
 /// appear.
 pub const CSP: &str = concat!(
     "default-src 'none'; ",
-    "script-src 'sha256-q7A1KlPatffHObRGZaLSbgCY1B3PaKHeZJJy9uGBcHk=' ",
+    "script-src 'sha256-bBbhxY9psbDKTwWAc364Np+P1iW8Hq8LRoQ2QyC+gu8=' ",
     "'sha256-JFcGs0gVLwpFGPdzf2cblJZ4GH9g93UXYMaV7Fm7XKs='; ",
     "style-src 'sha256-6ka2Kg2x6ztT/cFi9LeKsw4ZM4ZcXEdanGD2a5dXuAo=' ",
     "'sha256-F4N+0fD8AXO5fJF5ZDkQLBJC7ooiFrZP8unKnZyfQzk='; ",

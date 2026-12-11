@@ -112,7 +112,7 @@ pub const ALLOWLIST_SCHEMA: &str = "occam-k8s-allowlist/v1";
 pub const POD_SOCKET_DIR: &str = "/run/occam-pod";
 /// The largest allowlist read: the NRI plugin's `MaxBytes`.
 pub const MAX_ALLOWLIST_BYTES: usize = 1 << 20;
-/// The largest join secret read: `occam.k8s_join.MAX_BYTES`.
+/// The largest join secret read, the value of `occam.k8s_join.MAX_BYTES`.
 pub const MAX_JOIN_BYTES: usize = 65536;
 /// The largest answer read from the CRI reader.
 pub const MAX_CRI_ANSWER_BYTES: usize = 64 * 1024;

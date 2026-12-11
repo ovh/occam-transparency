@@ -63,7 +63,6 @@
 
 mod archive;
 mod audit_log;
-mod column_rebind;
 mod data_keys;
 mod destroyed_keys;
 mod details_envelope;
@@ -871,10 +870,6 @@ async fn main() -> anyhow::Result<()> {
     // Initialize the PostgreSQL-backed audit log engine.
     // The purge runs as the role `occam_audit_purge`, never as `occam`
     // (S-DBROLES, 2026-11-07).
-    // S-DBAD (2026-12-11): every replica rewrites the wrapped keys sealed
-    // before their binding, a batch at a time, compare-and-set; see
-    // `column_rebind`.
-    tokio::spawn(column_rebind::run_forever(db.clone(), Arc::clone(&kms), region.clone()));
 
     let audit_engine = Arc::new(
         PgAuditLogEngine::new(Arc::clone(&kms), db.clone(), region).with_purge_pool(audit_purge_pool()),

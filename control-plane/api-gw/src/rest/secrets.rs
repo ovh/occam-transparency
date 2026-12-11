@@ -1578,10 +1578,9 @@ async fn release_secret(
         tracing::warn!(tenant_id = %claims.tenant_id, name = %name, %reason, "secrets: release refused");
         return refused();
     }
-    // Bound to this tenant and this name (S-DBAD); a row written before is
-    // opened the old way while the legacy form is accepted
-    // (`column_binding::LEGACY_UNBOUND_ACCEPTED`), its regional then
-    // historical key.
+    // Bound to this tenant and this name (S-DBAD); an unbound blob (the form
+    // written before 2026-12-11, or one placed by a writer of the database)
+    // is refused, and the release with it.
     let Ok(plaintext) = occam_shared::column_binding::open_for_tenant(
         &*state.kms,
         claims.tenant_id,

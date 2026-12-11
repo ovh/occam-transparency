@@ -288,8 +288,7 @@ impl PgEnclaveStore {
                     return Ok(unavailable_measurement());
                 };
                 // Bound to this row and column (S-DBAD): a measurement moved
-                // from another enclave does not open; an unbound one opens
-                // while `LEGACY_UNBOUND_ACCEPTED`.
+                // from another enclave does not open, nor an unbound one.
                 let row = column_binding::tenant_row(tenant_id, enclave_id);
                 let plaintext =
                     column_binding::open_for_tenant(&*self.kms, tenant_id, region, column, &row, &ciphertext)
@@ -620,114 +619,9 @@ impl PgEnclaveStore {
     }
 }
 
-// ── Binding the sealed measurements to their row (S-DBAD) ──────────────────
-//
-// Since 2026-12-11 every measurement this service seals is bound to its
-// column and its enclave's row (`column_binding`, `tenant_row(tenant_id,
-// id)`). The rows sealed before (formats 2 and 3) are not: they open the old
-// way while `column_binding::LEGACY_UNBOUND_ACCEPTED` holds. This pass
-// rewrites them, a batch at a time in id order (a row it cannot open never
-// holds back the ones after it), each column opened the old way and sealed
-// bound, the row written back only if it still holds what was read
-// (compare-and-set). Not audited, as api-gw's and audit-svc's rebind jobs:
-// it changes no measurement, only the form of its ciphertext. Format-1 rows
-// are the re-seal job's, above, which now seals them bound.
-
-/// The rows of formats 2 and 3 with an unbound sealed column, after `$1` by
-/// id: a non-empty blob not starting with `kms_envelope::MAGIC_BOUND`.
-const REBIND_SELECT_BATCH: &str = "SELECT id, tenant_id, mrenclave_enc, mrsigner_enc FROM enclaves \
-     WHERE measurement_format IN (2, 3) AND id > $1 \
-       AND ((octet_length(mrenclave_enc) > 0 AND substring(mrenclave_enc FROM 1 FOR 8) <> '\\x4f4343454e563200'::bytea) \
-         OR (octet_length(mrsigner_enc) > 0 AND substring(mrsigner_enc FROM 1 FOR 8) <> '\\x4f4343454e563200'::bytea)) \
-     ORDER BY id LIMIT $2";
-
-/// Compare-and-set on the two columns as read.
-const REBIND_UPDATE: &str = "UPDATE enclaves SET mrenclave_enc = $2, mrsigner_enc = $3 \
-     WHERE id = $1 AND mrenclave_enc IS NOT DISTINCT FROM $4 AND mrsigner_enc IS NOT DISTINCT FROM $5";
-
-/// How long between two rebind passes.
-const REBIND_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3600);
-
-impl PgEnclaveStore {
-    /// One column of a row as it is to be stored: bound, or as it was when
-    /// it is empty or already bound.
-    async fn rebound_column(
-        &self,
-        (tenant_id, enclave_id, column): MeasurementPlace,
-        region: &str,
-        stored: Option<&[u8]>,
-    ) -> Result<Option<Vec<u8>>, occam_shared::errors::KmsError> {
-        let blob = match stored {
-            Some(b) if !b.is_empty() => b,
-            // NULL or empty: nothing sealed, kept as it is.
-            _ => return Ok(stored.map(Vec::from)),
-        };
-        let row = column_binding::tenant_row(tenant_id, enclave_id);
-        Ok(Some(
-            column_binding::rebind_for_tenant(&*self.kms, tenant_id, region, column, &row, blob)
-                .await?
-                .unwrap_or_else(|| blob.to_vec()),
-        ))
-    }
-
-    /// One pass over the unbound rows: `(rebound, left)`.
-    ///
-    /// # Errors
-    ///
-    /// A database read or write that failed.
-    pub async fn rebind_sealed_measurements(&self) -> Result<(u64, u64), sqlx::Error> {
-        let (mut rebound, mut left) = (0_u64, 0_u64);
-        let mut after = Uuid::nil();
-        loop {
-            let rows: Vec<ResealRow> = sqlx::query_as(REBIND_SELECT_BATCH)
-                .bind(after)
-                .bind(RESEAL_BATCH)
-                .fetch_all(&self.pool)
-                .await?;
-            let Some(last) = rows.last() else {
-                return Ok((rebound, left));
-            };
-            after = last.0;
-            for (id, tenant_id, mrenclave, mrsigner) in rows {
-                let Ok(Some(region)) = occam_shared::tenant_region::lookup(&self.pool, tenant_id).await else {
-                    tracing::warn!(%tenant_id, enclave_id = %id, "S-DBAD: no region for the enclave's tenant, left unbound");
-                    left += 1;
-                    continue;
-                };
-                let (Ok(me), Ok(ms)) = (
-                    self.rebound_column((tenant_id, id, column_binding::ENCLAVES_MRENCLAVE), &region, mrenclave.as_deref())
-                        .await,
-                    self.rebound_column((tenant_id, id, column_binding::ENCLAVES_MRSIGNER), &region, mrsigner.as_deref())
-                        .await,
-                ) else {
-                    tracing::warn!(%tenant_id, enclave_id = %id, "S-DBAD: a measurement could not be opened, left unbound");
-                    left += 1;
-                    continue;
-                };
-                let done = sqlx::query(REBIND_UPDATE)
-                    .bind(id)
-                    .bind(me.as_deref())
-                    .bind(ms.as_deref())
-                    .bind(mrenclave.as_deref())
-                    .bind(mrsigner.as_deref())
-                    .execute(&self.pool)
-                    .await?
-                    .rows_affected();
-                if done == 1 {
-                    rebound += 1;
-                } else {
-                    left += 1;
-                }
-            }
-        }
-    }
-}
-
 /// Run [`PgEnclaveStore::reseal_plaintext_measurements`] once, at start-up,
-/// and log what it did, then [`PgEnclaveStore::rebind_sealed_measurements`]
-/// at start-up and once an hour. Never fatal: a failure leaves rows readable
-/// as they were, and the next pass (the next start for the re-seal) tries
-/// again.
+/// and log what it did. Never fatal: a failure leaves rows readable as they
+/// were, and the next start tries again.
 pub async fn reseal_at_startup(store: Arc<PgEnclaveStore>, audit: AuditClient) {
     match store.reseal_plaintext_measurements(&audit).await {
         Ok(o) => tracing::info!(
@@ -741,16 +635,6 @@ pub async fn reseal_at_startup(store: Arc<PgEnclaveStore>, audit: AuditClient) {
             "enclave measurement re-seal failed; the rows not yet rewritten stay readable \
              in the clear, and the next start resumes"
         ),
-    }
-    // Then the rows sealed unbound (S-DBAD), at start and once an hour.
-    loop {
-        match store.rebind_sealed_measurements().await {
-            Ok((rebound, left)) => {
-                tracing::info!(rebound, left, "S-DBAD: enclaves.mrenclave_enc and mrsigner_enc rebound");
-            }
-            Err(e) => tracing::error!(error = %e, "S-DBAD: the measurements' rebind pass could not read the database"),
-        }
-        tokio::time::sleep(REBIND_INTERVAL).await;
     }
 }
 
@@ -4731,19 +4615,6 @@ mod measurement_format {
         assert!(RESEAL_UPDATE.contains("mrenclave_enc IS NOT DISTINCT FROM $4"));
         assert!(RESEAL_UPDATE.contains("mrsigner_enc IS NOT DISTINCT FROM $5"));
         assert_eq!(RESEAL_BATCH, 100);
-    }
-
-    /// S-DBAD's rebind pass: it selects the sealed formats only, a blob not
-    /// tagged `kms_envelope::MAGIC_BOUND` (byte for byte), goes on from the
-    /// last id, and writes compare-and-set on both columns as read.
-    #[test]
-    fn the_rebind_pass_reads_unbound_sealed_rows_and_writes_compare_and_set() {
-        let hex = occam_shared::policy_whitelist::to_hex(occam_shared::kms_envelope::MAGIC_BOUND);
-        assert_eq!(REBIND_SELECT_BATCH.matches(&format!("<> '\\x{hex}'::bytea")).count(), 2);
-        assert!(REBIND_SELECT_BATCH.contains("WHERE measurement_format IN (2, 3) AND id > $1"));
-        assert!(REBIND_SELECT_BATCH.ends_with("ORDER BY id LIMIT $2"));
-        assert!(REBIND_UPDATE.contains("mrenclave_enc IS NOT DISTINCT FROM $4"));
-        assert!(REBIND_UPDATE.contains("mrsigner_enc IS NOT DISTINCT FROM $5"));
     }
 
     /// An entry names a count and never a value.

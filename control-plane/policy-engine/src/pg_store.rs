@@ -1041,8 +1041,7 @@ impl PgPolicyStore {
             return Ok(Vec::new());
         }
         // Bound to this row and column (S-DBAD): a list moved from another
-        // policy does not open; an unbound one opens while
-        // `LEGACY_UNBOUND_ACCEPTED`.
+        // policy does not open, nor an unbound one.
         let row = column_binding::tenant_row(tenant_id, policy_id);
         let secret = column_binding::open_for_tenant(&*self.kms, tenant_id, region, column, &row, ciphertext)
             .await
@@ -2163,8 +2162,19 @@ mod tests {
         let policy = Uuid::new_v4();
         let mrenclave_plain = [[0x0A_u8; 32], [0x0B_u8; 32]].concat();
         let mrsigner_plain = [0x0C_u8; 32].to_vec();
+        // Its MRENCLAVE list bound to its row: since S-DBAD's closure an
+        // unbound one is refused, and the job leaves such a row as it is
+        // (below). Production held no format-1 row at the closure.
+        let row = column_binding::tenant_row(tenant, policy);
+        let unbound = occam_shared::tenant_crypto::seal(store.kms(), tenant, REGION, &mrenclave_plain)
+            .await
+            .expect("sealing succeeds");
+        assert!(store
+            .resealed_whitelists(tenant, policy, REGION, &unbound, &mrsigner_plain)
+            .await
+            .is_err(), "an unbound MRENCLAVE list was opened to be re-sealed");
         let mrenclave_stored =
-            occam_shared::tenant_crypto::seal(store.kms(), tenant, REGION, &mrenclave_plain)
+            column_binding::seal_for_tenant(store.kms(), tenant, REGION, MRENCLAVE_COLUMN, &row, &mrenclave_plain)
                 .await
                 .expect("sealing succeeds");
         let legacy = occam_shared::policy_whitelist::FORMAT_MRSIGNER_PLAINTEXT;
@@ -2218,12 +2228,14 @@ mod tests {
         const REGION: &str = "eu-west-gra";
         let store = a_lazy_store();
         let tenant = Uuid::new_v4();
+        let policy = Uuid::new_v4();
+        let row = column_binding::tenant_row(tenant, policy);
         let mrenclave_stored =
-            occam_shared::tenant_crypto::seal(store.kms(), tenant, REGION, &[0x0D_u8; 32])
+            column_binding::seal_for_tenant(store.kms(), tenant, REGION, MRENCLAVE_COLUMN, &row, &[0x0D_u8; 32])
                 .await
                 .expect("sealing succeeds");
         let (_, mrsigner_new) = store
-            .resealed_whitelists(tenant, Uuid::new_v4(), REGION, &mrenclave_stored, &[])
+            .resealed_whitelists(tenant, policy, REGION, &mrenclave_stored, &[])
             .await
             .expect("re-sealing succeeds");
         { let left = &mrsigner_new; assert!(left.is_empty(), "not empty: {left:?}"); }
@@ -2531,11 +2543,19 @@ mod pg_integration {
         mrsigner_plain: &[u8],
     ) -> Uuid {
         let mrenclave_plain = [[0x0A_u8; 32], [0x0B_u8; 32]].concat();
-        let mrenclave_enc =
-            occam_shared::tenant_crypto::seal(kms, tenant_id, REGION, &mrenclave_plain)
-                .await
-                .expect("sealing succeeds");
+        // Its MRENCLAVE list bound to the row (S-DBAD): an unbound one is
+        // refused since the closure.
         let id = Uuid::new_v4();
+        let mrenclave_enc = column_binding::seal_for_tenant(
+            kms,
+            tenant_id,
+            REGION,
+            column_binding::POLICIES_MRENCLAVE_WHITELIST,
+            &column_binding::tenant_row(tenant_id, id),
+            &mrenclave_plain,
+        )
+        .await
+        .expect("sealing succeeds");
         sqlx::query(
             "INSERT INTO policies \
              (id, tenant_id, name, tee_types, mrenclave_whitelist_enc, mrsigner_whitelist_enc, \
@@ -3229,10 +3249,17 @@ mod db_role_tests {
         .execute(&db.admin)
         .await
         .expect("the tenant");
-        let sealed = occam_shared::tenant_crypto::seal(&*kms, tenant, REGION, &[0x0A_u8; 32])
-            .await
-            .expect("sealed");
         let policy = Uuid::new_v4();
+        let sealed = occam_shared::column_binding::seal_for_tenant(
+            &*kms,
+            tenant,
+            REGION,
+            occam_shared::column_binding::POLICIES_MRENCLAVE_WHITELIST,
+            &occam_shared::column_binding::tenant_row(tenant, policy),
+            &[0x0A_u8; 32],
+        )
+        .await
+        .expect("sealed");
         sqlx::query(
             "INSERT INTO policies (id, tenant_id, name, tee_types, mrenclave_whitelist_enc, \
              mrsigner_whitelist_enc, created_by) VALUES ($1, $2, 'legacy', ARRAY['TDX'], $3, $4, 'test')",

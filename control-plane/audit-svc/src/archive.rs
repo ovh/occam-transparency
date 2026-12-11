@@ -808,15 +808,15 @@ mod tests {
         }
     }
 
-    /// The archive is appended to: audit-svc's role reads and inserts, the
-    /// one UPDATE it holds is the column a key's rebinding rewrites
-    /// (`audit_key_archive.wrapped`), api-gw reads the marks, and nobody
-    /// holds a table-wide UPDATE or a DELETE.
+    /// The archive is appended to: audit-svc's role reads and inserts (the
+    /// column UPDATE S-DBAD's rewrite used is revoked by v0003, the rewrite
+    /// gone), api-gw reads the marks, and nobody holds an UPDATE or a
+    /// DELETE.
     #[test]
     fn the_archive_tables_are_append_only_by_grant() {
         use occam_shared::schema_fixture::{granted, grantees, set};
         const SCHEMA: &str = occam_shared::schema_fixture::SCHEMA;
-        assert_eq!(granted(SCHEMA, "occam_audit", "audit_key_archive"), set(&["SELECT", "INSERT", "UPDATE(wrapped)"]));
+        assert_eq!(granted(SCHEMA, "occam_audit", "audit_key_archive"), set(&["SELECT", "INSERT"]));
         assert_eq!(granted(SCHEMA, "occam_audit", "audit_details_resealed"), set(&["SELECT", "INSERT"]));
         assert_eq!(granted(SCHEMA, "occam_audit", "audit_tenant_archives"), set(&["SELECT", "INSERT"]));
         assert_eq!(grantees(SCHEMA, "audit_key_archive"), set(&["occam_audit"]));
@@ -970,9 +970,15 @@ mod pg_integration {
         // Its chain key, wrapped under its HMAC key.
         let chain = AuditChainKey::generate().expect("a chain key");
         let chain_ref = KeyRef::audit_hmac_in(tenant, REGION);
-        let wrapped = occam_shared::kms_envelope::seal(&kms, &chain_ref, chain.expose_for_wrapping())
-            .await
-            .expect("wrapped");
+        let wrapped = occam_shared::column_binding::seal(
+            &kms,
+            &chain_ref,
+            occam_shared::column_binding::AUDIT_CHAIN_KEYS_WRAPPED_KEY,
+            &[occam_shared::column_binding::Field::Uuid(tenant)],
+            chain.expose_for_wrapping(),
+        )
+        .await
+        .expect("wrapped");
         sqlx::query("INSERT INTO audit_chain_keys (tenant_id, key_ref, wrapped_key) VALUES ($1, $2, $3)")
             .bind(tenant)
             .bind(chain_ref.as_str())

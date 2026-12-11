@@ -46,14 +46,20 @@
 //! # The format, and the legacy rows
 //!
 //! A bound blob starts with `kms_envelope::MAGIC_BOUND`, and the reader
-//! dispatches on that tag and on nothing else. A blob without it is a row
-//! written before this module (OKMS direct, or `OCCENV1`), opened the old way
-//! while [`LEGACY_UNBOUND_ACCEPTED`] is true. That is the window S-DBAD
-//! leaves open: until every row is rewritten (`rebind`, below, and the
-//! callers' rewrite jobs) and a release sets the constant to false, a writer
-//! of the database can still place an UNBOUND blob in a row and have it
-//! open. A per-row format column would not close it (the same writer writes
-//! that column too); only refusing the legacy form in the measured code does.
+//! dispatches on that tag and on nothing else. A blob without it (OKMS
+//! direct, or `OCCENV1`: the forms written before this module) is REFUSED
+//! (2026-12-11, S-DBAD's closure): accepting it let a writer of the database
+//! place an unbound blob of another row and have it open. A per-row format
+//! column would not have closed that (the same writer writes that column
+//! too); only refusing the legacy form in the measured code does.
+//!
+//! From the lot E deploy (`c2a0605f`) to the closure, the legacy form was
+//! opened and rewritten bound by three jobs (api-gw `rest::column_rebind`,
+//! audit-svc `column_rebind`, enrollment-svc `rebind_sealed_measurements`),
+//! until production's progress query read zero on every column. They are
+//! gone with the legacy path: a job that opened an unbound blob and sealed
+//! it bound to the row holding it would launder a blob moved there, the very
+//! substitution the binding refuses.
 
 use uuid::Uuid;
 
@@ -61,13 +67,6 @@ use crate::errors::KmsError;
 use crate::kms_client::KmsClient;
 use crate::kms_envelope;
 use crate::types::{KeyRef, SecretBytes};
-
-/// Whether a blob without `kms_envelope::MAGIC_BOUND` is still opened the
-/// old way.
-///
-/// True until every sealed row of every deployment is rewritten;
-/// then a release sets it to false, and S-DBAD closes with that release.
-pub const LEGACY_UNBOUND_ACCEPTED: bool = true;
 
 /// A sealed column: its table and its name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,12 +222,12 @@ pub async fn seal<K: KmsClient + ?Sized>(
 
 /// Open a blob of `column` of the row `row`, under `key_ref`. A bound blob
 /// opens only with this column's and this row's associated data; an unbound
-/// one is `kms_envelope::open`ed while [`LEGACY_UNBOUND_ACCEPTED`].
+/// one is refused.
 ///
 /// # Errors
 ///
 /// [`KmsError::DecryptionFailed`] for a blob of another row or column, or an
-/// unbound blob once the legacy form is refused; the KMS's own errors.
+/// unbound blob; the KMS's own errors.
 pub async fn open<K: KmsClient + ?Sized>(
     kms: &K,
     key_ref: &KeyRef,
@@ -236,13 +235,10 @@ pub async fn open<K: KmsClient + ?Sized>(
     row: &[Field<'_>],
     blob: &[u8],
 ) -> Result<SecretBytes, KmsError> {
-    if kms_envelope::is_bound(blob) {
-        return kms_envelope::open_bound(kms, key_ref, blob, &associated_data(column, row)).await;
-    }
-    if !LEGACY_UNBOUND_ACCEPTED {
+    if !kms_envelope::is_bound(blob) {
         return Err(legacy_refused());
     }
-    kms_envelope::open(kms, key_ref, blob).await
+    kms_envelope::open_bound(kms, key_ref, blob, &associated_data(column, row)).await
 }
 
 /// [`seal`] under the tenant's regional encryption key
@@ -270,8 +266,7 @@ pub async fn seal_for_tenant<K: KmsClient + ?Sized>(
 }
 
 /// Open a blob of [`seal_for_tenant`]; an unbound blob (OKMS direct, the
-/// form `tenant_crypto::seal` wrote) is `tenant_crypto::open`ed while
-/// [`LEGACY_UNBOUND_ACCEPTED`], its historical-key fallback included.
+/// form `tenant_crypto::seal` wrote, or `OCCENV1`) is refused.
 ///
 /// # Errors
 ///
@@ -284,63 +279,16 @@ pub async fn open_for_tenant<K: KmsClient + ?Sized>(
     row: &[Field<'_>],
     blob: &[u8],
 ) -> Result<SecretBytes, KmsError> {
-    if kms_envelope::is_bound(blob) {
-        return kms_envelope::open_bound(
-            kms,
-            &KeyRef::tenant_encryption_in(tenant_id, region),
-            blob,
-            &associated_data(column, row),
-        )
-        .await;
-    }
-    if !LEGACY_UNBOUND_ACCEPTED {
+    if !kms_envelope::is_bound(blob) {
         return Err(legacy_refused());
     }
-    crate::tenant_crypto::open(kms, tenant_id, region, blob).await
-}
-
-/// The rewrite of one stored blob of a tenant-key column: `None` when it is
-/// already bound (nothing to write), else the bound blob to store in its
-/// place, compare-and-set on the old one by the caller.
-///
-/// # Errors
-///
-/// As [`open_for_tenant`] and [`seal_for_tenant`].
-pub async fn rebind_for_tenant<K: KmsClient + ?Sized>(
-    kms: &K,
-    tenant_id: Uuid,
-    region: &str,
-    column: Column,
-    row: &[Field<'_>],
-    blob: &[u8],
-) -> Result<Option<Vec<u8>>, KmsError> {
-    if kms_envelope::is_bound(blob) {
-        return Ok(None);
-    }
-    let plain = crate::tenant_crypto::open(kms, tenant_id, region, blob).await?;
-    let bound = seal_for_tenant(kms, tenant_id, region, column, row, plain.as_bytes()).await?;
-    Ok(Some(bound))
-}
-
-/// The rewrite of one stored blob of a column sealed under `key_ref`, as
-/// [`rebind_for_tenant`].
-///
-/// # Errors
-///
-/// As [`open`] and [`seal`].
-pub async fn rebind<K: KmsClient + ?Sized>(
-    kms: &K,
-    key_ref: &KeyRef,
-    column: Column,
-    row: &[Field<'_>],
-    blob: &[u8],
-) -> Result<Option<Vec<u8>>, KmsError> {
-    if kms_envelope::is_bound(blob) {
-        return Ok(None);
-    }
-    let plain = kms_envelope::open(kms, key_ref, blob).await?;
-    let bound = seal(kms, key_ref, column, row, plain.as_bytes()).await?;
-    Ok(Some(bound))
+    kms_envelope::open_bound(
+        kms,
+        &KeyRef::tenant_encryption_in(tenant_id, region),
+        blob,
+        &associated_data(column, row),
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -455,54 +403,53 @@ mod tests {
         );
     }
 
-    /// A legacy blob (OKMS direct) still opens while the legacy form is
-    /// accepted (`LEGACY_UNBOUND_ACCEPTED`; this test fails the day it is
-    /// false, and is rewritten then to expect the refusal), and the rewrite
-    /// turns it into a bound one, once.
+    /// A legacy blob, OKMS direct (what `tenant_crypto::seal` wrote) or
+    /// `OCCENV1` (`kms_envelope::seal`), placed in a bound column is refused,
+    /// for its own row as for any other: S-DBAD's closure (2026-12-11).
+    /// Watched failing with the legacy open put back (`SDBAD-CLOSE:`).
     #[tokio::test]
-    async fn a_legacy_blob_opens_and_is_rebound_once() {
+    async fn a_legacy_blob_in_a_bound_column_is_refused() {
         let kms = EncryptingMockKmsClient::new();
         let t = Uuid::from_u128(3);
-        let row = [Field::Uuid(t), Field::Text("s")];
-        let legacy = crate::tenant_crypto::seal(&kms, t, REGION, b"old").await.expect("sealed");
-        assert!(!kms_envelope::is_bound(&legacy));
-        let opened = open_for_tenant(&kms, t, REGION, RELEASED_SECRETS_CIPHERTEXT, &row, &legacy)
+        let secret_row = [Field::Uuid(t), Field::Text("s")];
+        let policy_row = tenant_row(t, Uuid::from_u128(30));
+        let okms_direct = crate::tenant_crypto::seal(&kms, t, REGION, b"old").await.expect("sealed");
+        let occenv1 = kms_envelope::seal(&kms, &KeyRef::tenant_encryption_in(t, REGION), b"old")
             .await
-            .expect("legacy opens");
-        assert_eq!(opened.as_bytes(), b"old");
-        let bound = rebind_for_tenant(&kms, t, REGION, RELEASED_SECRETS_CIPHERTEXT, &row, &legacy)
-            .await
-            .expect("rebound")
-            .expect("something to write");
-        assert!(kms_envelope::is_bound(&bound));
-        assert!(rebind_for_tenant(&kms, t, REGION, RELEASED_SECRETS_CIPHERTEXT, &row, &bound)
-            .await
-            .expect("idempotent")
-            .is_none());
-        let reopened = open_for_tenant(&kms, t, REGION, RELEASED_SECRETS_CIPHERTEXT, &row, &bound)
-            .await
-            .expect("bound opens");
-        assert_eq!(reopened.as_bytes(), b"old");
+            .expect("sealed");
+        for legacy in [&okms_direct, &occenv1] {
+            assert!(!kms_envelope::is_bound(legacy));
+            assert!(
+                open_for_tenant(&kms, t, REGION, RELEASED_SECRETS_CIPHERTEXT, &secret_row, legacy)
+                    .await
+                    .is_err(),
+                "a legacy released_secrets.ciphertext opened"
+            );
+            assert!(
+                open_for_tenant(&kms, t, REGION, POLICIES_MRENCLAVE_WHITELIST, &policy_row, legacy)
+                    .await
+                    .is_err(),
+                "a legacy policies.mrenclave_whitelist_enc opened"
+            );
+        }
     }
 
-    /// A key-ref column: bound, refused elsewhere, the `OCCENV1` legacy
-    /// rewritten.
+    /// A key-ref column: bound, refused in another row and another column,
+    /// and its `OCCENV1` legacy form refused.
     #[tokio::test]
-    async fn a_key_ref_column_binds_and_rebinds() {
+    async fn a_key_ref_column_binds_and_refuses_the_legacy_form() {
         let kms = EncryptingMockKmsClient::new();
         let key = KeyRef::from_name("T_eu-west-gra_00000004_HMAC");
         let r1 = [Field::Uuid(Uuid::from_u128(4))];
         let r2 = [Field::Uuid(Uuid::from_u128(5))];
-        let legacy = kms_envelope::seal(&kms, &key, &[7u8; 32]).await.expect("sealed");
-        let bound = rebind(&kms, &key, AUDIT_CHAIN_KEYS_WRAPPED_KEY, &r1, &legacy)
-            .await
-            .expect("rebound")
-            .expect("written");
+        let bound = seal(&kms, &key, AUDIT_CHAIN_KEYS_WRAPPED_KEY, &r1, &[7u8; 32]).await.expect("sealed");
         assert_eq!(
             open(&kms, &key, AUDIT_CHAIN_KEYS_WRAPPED_KEY, &r1, &bound).await.expect("opens").as_bytes(),
             &[7u8; 32]
         );
         assert!(open(&kms, &key, AUDIT_CHAIN_KEYS_WRAPPED_KEY, &r2, &bound).await.is_err());
         assert!(open(&kms, &key, WHITELIST_MAC_KEYS_WRAPPED_KEY, &r1, &bound).await.is_err());
+        let legacy = kms_envelope::seal(&kms, &key, &[7u8; 32]).await.expect("sealed");
+        assert!(open(&kms, &key, AUDIT_CHAIN_KEYS_WRAPPED_KEY, &r1, &legacy).await.is_err());
     }
 }
