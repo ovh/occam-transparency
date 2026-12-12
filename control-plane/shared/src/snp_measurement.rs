@@ -524,9 +524,18 @@ pub fn launch_measurement(guest: &GuestShape<'_>) -> Result<Measurement, Measure
         }
     }
 
+    // Every section folded as zeroes page by page counts, the kernel hashes
+    // section included when no kernel is measured: it is then folded at its
+    // declared size (below), and before 2026-12-12 it escaped this sum, so a
+    // firmware declaring one near-4 GiB hashes section kept a request busy
+    // as the zeroed sections once did (F-5c6e27cb8f).
     let zeroed: u64 = sections
         .iter()
-        .filter(|s| matches!(s.section_type, SevSectionType::SnpSecMem | SevSectionType::SvsmCaa))
+        .filter(|s| match s.section_type {
+            SevSectionType::SnpSecMem | SevSectionType::SvsmCaa => true,
+            SevSectionType::SnpKernelHashes => guest.direct_boot.is_none(),
+            _ => false,
+        })
         .map(|s| u64::from(s.size))
         .sum();
     if zeroed > MAX_ZERO_SECTION_BYTES {
@@ -1006,6 +1015,51 @@ mod tests {
             launch_measurement(&shape),
             Err(MeasurementError::TooManyVcpus { .. })
         ));
+    }
+
+    /// A size past the cap by one page, as a `u32` section size.
+    const PAST_THE_CAP: u32 = 64 * 1024 * 1024 + 0x1000;
+
+    #[test]
+    fn zeroed_sections_past_the_cap_are_refused_before_any_page() {
+        let mut sections = usual_sections();
+        sections[0].1 = PAST_THE_CAP;
+        let firmware = image(&sections, Some((HASHES_RESERVED_AT, 0x1000)), Some(AP_EIP));
+        assert_eq!(
+            launch_measurement(&guest(&firmware, None)),
+            Err(MeasurementError::SectionsTooLarge {
+                total: u64::from(PAST_THE_CAP) + 0x1000
+            })
+        );
+    }
+
+    #[test]
+    fn a_kernel_hashes_section_past_the_cap_is_refused_without_a_kernel() {
+        // F-5c6e27cb8f: without a kernel the hashes section is folded as
+        // zeroes at its declared size, so it counts against the cap.
+        let mut sections = usual_sections();
+        sections[3].1 = PAST_THE_CAP;
+        let firmware = image(&sections, Some((HASHES_RESERVED_AT, 0x1000)), Some(AP_EIP));
+        assert_eq!(
+            launch_measurement(&guest(&firmware, None)),
+            Err(MeasurementError::SectionsTooLarge {
+                total: 0x1000 + u64::from(PAST_THE_CAP)
+            })
+        );
+    }
+
+    #[test]
+    fn a_large_kernel_hashes_section_is_not_counted_with_a_kernel() {
+        // With a kernel the section is one page, the table's, whatever the
+        // size it declares: the cap does not refuse it.
+        let mut sections = usual_sections();
+        sections[3].1 = PAST_THE_CAP;
+        let firmware = image(&sections, Some((HASHES_RESERVED_AT, 0x1000)), Some(AP_EIP));
+        let measured = launch_measurement(&guest(&firmware, Some(boot("console=ttyS0"))));
+        assert!(
+            !matches!(measured, Err(MeasurementError::SectionsTooLarge { .. })),
+            "{measured:?}"
+        );
     }
 
     #[test]
