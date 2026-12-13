@@ -286,6 +286,61 @@ const ENV_ALLOW_AUTO_PROVISION: &str = "OCCAM_ALLOW_AUTO_PROVISION";
 /// `bootstrap_token` field of an `EnrollRequest`.
 const ENV_BOOTSTRAP_HMAC_KEY: &str = "OCCAM_BOOTSTRAP_HMAC_KEY";
 
+/// The request's bootstrap token, verified against `OCCAM_BOOTSTRAP_HMAC_KEY`
+/// (signature, then `exp`), its `jti` not spent: no database, no verifier.
+///
+/// Called before the quote (`refuse_before_the_verifier`, S-LOW1212,
+/// F-1e29032b06 of the audit of 2026-12-12), so an anonymous
+/// enrolment with no token spends no nonce and asks verifier-svc nothing,
+/// and again where the token is spent.
+///
+/// # Errors
+///
+/// [`EnrollmentError::SelfAttestationFailed`]: the key not configured, no
+/// token, or the token refused, with the reason it always carried.
+fn bootstrap_claims(req: &EnrollRequest, request_id: Uuid) -> Result<BootstrapClaims, EnrollmentError> {
+    let hmac_key_hex = std::env::var(ENV_BOOTSTRAP_HMAC_KEY).unwrap_or_default();
+    let hmac_key = match hex::decode(hmac_key_hex.trim()) {
+        Ok(k) if !k.is_empty() => k,
+        _ => {
+            tracing::error!(
+                request_id = %request_id,
+                "Auto-provisioning enabled but {} is missing or invalid",
+                ENV_BOOTSTRAP_HMAC_KEY
+            );
+            return Err(EnrollmentError::SelfAttestationFailed {
+                reason: "bootstrap key not configured".to_owned(),
+            });
+        }
+    };
+
+    let token = match req.bootstrap_token.as_deref() {
+        Some(t) if !t.is_empty() => t,
+        _ => {
+            tracing::warn!(
+                request_id = %request_id,
+                node_id = %req.node_id,
+                "Auto-provisioning request missing bootstrap_token"
+            );
+            return Err(EnrollmentError::SelfAttestationFailed {
+                reason: "bootstrap token required".to_owned(),
+            });
+        }
+    };
+
+    verify_bootstrap_token(token, &hmac_key, Utc::now().timestamp()).map_err(|e| {
+        tracing::warn!(
+            request_id = %request_id,
+            node_id = %req.node_id,
+            reason = e.reason(),
+            "Auto-provisioning request bootstrap_token refused"
+        );
+        EnrollmentError::SelfAttestationFailed {
+            reason: e.reason().to_owned(),
+        }
+    })
+}
+
 /// Returns `true` when `OCCAM_ALLOW_AUTO_PROVISION` is set to `"true"`.
 fn auto_provision_enabled() -> bool {
     std::env::var(ENV_ALLOW_AUTO_PROVISION)
@@ -724,6 +779,11 @@ pub struct AgentCertificateRecord {
     /// The enrolment credential that admitted it, when one did:
     /// `agent_certificates.enrolment_credential_id`. What
     /// `DELETE /enrolment-credentials/{id}?revoke_enclaves=true` follows.
+    /// `None` here (a renewal over mTLS) is recorded by the PostgreSQL store
+    /// as the credential of the enclave's latest certificate that names one,
+    /// so the column outlives the retention of the first certificate; and a
+    /// credential set here is recorded only while it is unrevoked
+    /// (S-CREDREVOKE, 2026-12-12, `pg_stores::AGENT_CERTIFICATE_INSERT`).
     pub enrolment_credential_id: Option<Uuid>,
     /// The `pki_certificates` row of the CA that signed it (2026-10-06),
     /// `IssuedCertificate::issuer_ca_id`: `agent_certificates.issuer_ca_id`.
@@ -2841,8 +2901,11 @@ where
     /// 2026-10-28, M-4): its enrolment credential, judged on its own (it
     /// exists, its tenant's signature and its expiry hold, it is not
     /// revoked, and the agent's proof of possession is over this request's
-    /// binding), and an enrolment that names no tenant at all while
-    /// auto-provisioning is off.
+    /// binding), an enrolment that names no tenant at all while
+    /// auto-provisioning is off, and, auto-provisioning on, one that names
+    /// no tenant and carries no bootstrap token that verifies (its signature
+    /// and `exp`; S-LOW1212, 2026-12-12: until then the token was read only
+    /// after the nonce was spent and the quote verified).
     ///
     /// Not audited, like a quote that does not verify: nothing authenticates
     /// the request yet, and an entry per anonymous request is what the audit
@@ -2896,6 +2959,13 @@ where
             return Err(EnrollmentError::SelfAttestationFailed {
                 reason: "auto-provisioning disabled".to_owned(),
             });
+        }
+        if header_tenant.is_none() {
+            // Auto-provisioning on: the bootstrap token, which needs neither
+            // the database nor the verifier, before the nonce is spent and
+            // verifier-svc asked (S-LOW1212). Its single use is still spent
+            // after the quote, where it always was.
+            bootstrap_claims(req, request_id)?;
         }
         Ok(())
     }
@@ -2995,49 +3065,10 @@ where
                 });
             }
 
-            let hmac_key_hex = std::env::var(ENV_BOOTSTRAP_HMAC_KEY).unwrap_or_default();
-            let hmac_key = match hex::decode(hmac_key_hex.trim()) {
-                Ok(k) if !k.is_empty() => k,
-                _ => {
-                    tracing::error!(
-                        request_id = %request_id,
-                        "Auto-provisioning enabled but {} is missing or invalid",
-                        ENV_BOOTSTRAP_HMAC_KEY
-                    );
-                    return Err(EnrollmentError::SelfAttestationFailed {
-                        reason: "bootstrap key not configured".to_owned(),
-                    });
-                }
-            };
-
-            let token = match req.bootstrap_token.as_deref() {
-                Some(t) if !t.is_empty() => t,
-                _ => {
-                    tracing::warn!(
-                        request_id = %request_id,
-                        node_id = %req.node_id,
-                        "Auto-provisioning request missing bootstrap_token"
-                    );
-                    return Err(EnrollmentError::SelfAttestationFailed {
-                        reason: "bootstrap token required".to_owned(),
-                    });
-                }
-            };
-
-            let claims = match verify_bootstrap_token(token, &hmac_key, Utc::now().timestamp()) {
-                Ok(c) => c,
-                Err(e) => {
-                    tracing::warn!(
-                        request_id = %request_id,
-                        node_id = %req.node_id,
-                        reason = e.reason(),
-                        "Auto-provisioning request bootstrap_token refused"
-                    );
-                    return Err(EnrollmentError::SelfAttestationFailed {
-                        reason: e.reason().to_owned(),
-                    });
-                }
-            };
+            // Checked once already before the quote
+            // (`refuse_before_the_verifier`, S-LOW1212); checked again here,
+            // at the instant the token is spent.
+            let claims = bootstrap_claims(req, request_id)?;
 
             // Single use (2026-09-28): spent here, before anything is
             // created, whatever the rest of this enrolment then decides. A
@@ -6486,6 +6517,46 @@ mod tests {
             "got {err:?}"
         );
         assert!(svc.verifier.asked().is_empty(), "verifier-svc was asked");
+    }
+
+    /// S-LOW1212 (F-1e29032b06 of the audit of 2026-12-12): auto-provisioning
+    /// on, an enrolment that names no tenant and carries no bootstrap token
+    /// that verifies is refused before verifier-svc is asked and before its
+    /// nonce is spent; the same request, given a valid token, then enrols
+    /// on that nonce.
+    #[tokio::test]
+    async fn s_low1212_no_valid_bootstrap_token_is_refused_before_the_verifier() {
+        let key = [0xAB_u8; 32];
+        let _guard = EnvGuard::set(&[
+            (ENV_ALLOW_AUTO_PROVISION, "true"),
+            (ENV_BOOTSTRAP_HMAC_KEY, &hex::encode(key)),
+        ]);
+        let (svc, registry, store, _tenant_store) = make_service();
+        let (req, mrenclave) = make_request();
+        let mrsigner =
+            Measurement::from_bytes(&occam_shared::crypto::sha256(mrenclave.as_bytes())).unwrap();
+        let node_id = derive_node_id("node-42", TeeType::SevSnp, &mrenclave, &mrsigner);
+        registry.add(tenant_id_for_node("GRA", &node_id), mrenclave).await.unwrap();
+        let attempt = fresh(&req);
+
+        let err = svc.enroll(None, &attempt).await.unwrap_err();
+        assert!(
+            matches!(&err, EnrollmentError::SelfAttestationFailed { reason } if reason == "bootstrap token required"),
+            "got {err:?}"
+        );
+        let mut forged = attempt.clone();
+        forged.bootstrap_token = Some(make_bootstrap_token(&[0xCD_u8; 32]));
+        let err = svc.enroll(None, &forged).await.unwrap_err();
+        assert!(
+            matches!(&err, EnrollmentError::SelfAttestationFailed { reason } if reason == "invalid bootstrap token"),
+            "got {err:?}"
+        );
+        assert!(svc.verifier.asked().is_empty(), "verifier-svc was asked before the bootstrap token");
+
+        let mut valid = attempt;
+        valid.bootstrap_token = Some(make_bootstrap_token(&key));
+        svc.enroll(None, &valid).await.expect("the refusals before the verifier spent no nonce");
+        assert_eq!(store.certificates().await.len(), 1);
     }
 
     /// The bootstrap token admits into the tenant it auto-provisioned, which

@@ -662,6 +662,16 @@ pub struct SignedPolicyOutcome {
     /// as [`PolicyResult::posture_compliance`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub posture_compliance: Option<crate::tcb_posture_requirement::PostureCompliance>,
+    /// The deciding policy's `attestation_ttl_secs` as the tenant SIGNED it
+    /// (S-EVALROW2, the core security audit of 2026-12-12): read from the
+    /// verified policy whose digest `policy` names, never from the
+    /// `policies` row read again, so that api-gw issues the result with the
+    /// lifetime the tenant signed. `None` when no policy decided. Absent from
+    /// the wire when `None`, like `posture_compliance`: an answer without
+    /// the key reads as `None`, and api-gw then falls back to the row, as
+    /// before this field (an older policy-engine during a roll-out).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attestation_ttl_secs: Option<u32>,
 }
 
 /// Requete heartbeat.
@@ -1229,6 +1239,21 @@ pub struct AttestationClaims {
     /// que la RFC impose.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub eat_nonce: Option<String>,
+    /// `eat_nonce_bound` - written `true`, and only then, when the quote this
+    /// result was decided on committed to `eat_nonce`: attestation binding v2
+    /// (`occam_shared::attest_binding::with_relying_party_nonce`, S-NONCEROW,
+    /// the user's decision of 2026-12-13), checked against the quote's
+    /// `REPORT_DATA` before the result was signed. The result's freshness
+    /// toward its Relying Party then rests on the TEE's signature, not on the
+    /// `attestation_nonces` row the operator can rewrite.
+    ///
+    /// Absent (never `false` on the wire) for a result without a nonce and for
+    /// one whose quote did not commit to it (an agent of before, binding v1):
+    /// a Relying Party that requires the binding refuses such a result. Skipped
+    /// when false, so every result of before keeps its bytes; `default` on
+    /// read, so a result of before reads as not bound.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub eat_nonce_bound: bool,
 }
 
 // =============================================================================

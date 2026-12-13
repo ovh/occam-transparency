@@ -67,6 +67,13 @@ pub mod key_commitment;
 // rule. Its independent half is the SDK's occam.k8s_secret_signature, both
 // held to vectors computed outside them.
 pub mod k8s_secret_signature;
+// A split secret's whole value, signed by the tenant's policy key
+// (S-SPLITCOMMIT, 2026-12-13): the envelope, the signing input (bound to the
+// stored name) and the verification under the key the image or node pins.
+// It reuses k8s_secret_signature's field readers and floor; its independent
+// half is the SDK's occam.split_signature, both held to vectors computed
+// outside them.
+pub mod split_signature;
 // A pod's secret volume between a node's agent and api-gw (K8S-7,
 // 2026-10-18): the stored name `<image id>-pod-<NAME>`, the request the agent
 // records before it claims, and its rules. Its independent half is the SDK's

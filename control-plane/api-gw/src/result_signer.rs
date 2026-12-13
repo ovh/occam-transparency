@@ -278,6 +278,13 @@ pub struct TeeSigner {
     /// ([`TeeSigner::peer_key`]): `kid` → (SEC1 point, its report's
     /// posture, when). Positive verdicts only, each for [`PEER_VERDICT_SECS`].
     peers: std::sync::Mutex<std::collections::HashMap<String, PeerVerdict>>,
+    /// Live guests [`TeeSigner::guest_postures`] could not admit: `kid` →
+    /// when. Read by that function only, for [`REFUSED_PEER_SECS`]
+    /// (S-LOW1212, F-4f14ed65a9 of the audit of 2026-12-12): a refusal was
+    /// kept nowhere, so each anonymous discovery request asked
+    /// `verifier-svc` again about every live guest it refuses. Never read by
+    /// [`TeeSigner::peer_key`], whose verdicts are unchanged.
+    refused: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
 }
 
 /// A peer admitted: its SEC1 point, its report's posture, when.
@@ -303,6 +310,13 @@ pub struct GuestPosture {
 /// `verifier-svc` again. A guest's key lives as long as its process; the
 /// re-check bounds how long a key AMD has since revoked could still be used.
 pub const PEER_VERDICT_SECS: u64 = 600;
+
+/// How long the discovery document leaves out a live guest it could not
+/// admit before asking `verifier-svc` about its report again. Short, so a
+/// guest refused while `verifier-svc` was unreachable is listed again soon
+/// after; long enough that anonymous discovery requests cost one
+/// verification per refused guest a minute, not one each.
+pub const REFUSED_PEER_SECS: u64 = 60;
 
 /// Whether another decision-plane guest's key may verify a result here.
 ///
@@ -441,6 +455,7 @@ impl TeeSigner {
             evidence,
             collateral: tokio::sync::OnceCell::new(),
             peers: std::sync::Mutex::new(std::collections::HashMap::new()),
+            refused: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -520,7 +535,9 @@ impl TeeSigner {
     /// is another image, is left out and logged, and this guest's own
     /// posture is `null` while its collateral cannot be fetched. Each
     /// verdict is the one [`Self::peer_key`] keeps, so a peer's report is
-    /// asked of `verifier-svc` at most once per [`PEER_VERDICT_SECS`].
+    /// asked of `verifier-svc` at most once per [`PEER_VERDICT_SECS`]; a
+    /// peer this function could not admit is left out without asking again
+    /// for [`REFUSED_PEER_SECS`] (S-LOW1212).
     pub async fn guest_postures(
         &self,
         db: &sqlx::PgPool,
@@ -542,14 +559,36 @@ impl TeeSigner {
             }
         };
         for jwk in live.iter().filter(|j| j.kid != self.kid) {
+            if self.refused_lately(&jwk.kid, std::time::Instant::now()) {
+                continue;
+            }
             match self.admitted_peer(db, http, verifier_svc_url, &jwk.kid).await {
                 Ok((_, tcb_posture)) => {
                     out.push(GuestPosture { kid: jwk.kid.clone(), this_guest: false, tcb_posture });
                 }
-                Err(reason) => tracing::warn!(kid = %jwk.kid, %reason, "guest postures: a live guest not admitted; left out"),
+                Err(reason) => {
+                    self.note_refusal(&jwk.kid, std::time::Instant::now());
+                    tracing::warn!(kid = %jwk.kid, %reason, "guest postures: a live guest not admitted; left out");
+                }
             }
         }
         out
+    }
+
+    /// Whether [`Self::guest_postures`] refused `kid` less than
+    /// [`REFUSED_PEER_SECS`] before `now`.
+    fn refused_lately(&self, kid: &str, now: std::time::Instant) -> bool {
+        let at = self.refused.lock().ok().and_then(|r| r.get(kid).copied());
+        at.is_some_and(|at| now.saturating_duration_since(at).as_secs() < REFUSED_PEER_SECS)
+    }
+
+    /// Keep `kid`'s refusal, dropping those past [`REFUSED_PEER_SECS`] so
+    /// the map holds no more than the live rows refused lately.
+    fn note_refusal(&self, kid: &str, now: std::time::Instant) {
+        if let Ok(mut refused) = self.refused.lock() {
+            refused.retain(|_, at| now.saturating_duration_since(*at).as_secs() < REFUSED_PEER_SECS);
+            refused.insert(kid.to_string(), now);
+        }
     }
 
     /// The evidence document with its collateral, fetching the collateral
@@ -1095,6 +1134,63 @@ mod tests {
         let a = sec1_of(&random_signing_key().unwrap());
         let b = sec1_of(&random_signing_key().unwrap());
         assert_ne!(a, b);
+    }
+}
+
+#[cfg(test)]
+mod refused_peer_tests {
+    //! S-LOW1212 (F-4f14ed65a9 of the audit of 2026-12-12): a live guest the
+    //! discovery document could not admit is not asked about again for
+    //! [`REFUSED_PEER_SECS`].
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn a_signer() -> TeeSigner {
+        let key = SigningKey::from_bytes(&[0x2au8; 32].into()).expect("a valid P-256 scalar");
+        TeeSigner::assemble(key, &[0xABu8; 1184], Utc::now())
+    }
+
+    #[test]
+    fn a_refused_guest_is_left_out_for_the_window_then_asked_again() {
+        let s = a_signer();
+        let t0 = Instant::now();
+        assert!(!s.refused_lately("peer", t0), "nothing refused yet");
+        s.note_refusal("peer", t0);
+        assert!(s.refused_lately("peer", t0), "refused just now");
+        assert!(s.refused_lately("peer", t0 + Duration::from_secs(REFUSED_PEER_SECS - 1)));
+        assert!(!s.refused_lately("peer", t0 + Duration::from_secs(REFUSED_PEER_SECS)), "asked again after the window");
+        assert!(!s.refused_lately("another", t0), "one guest's refusal is not another's");
+    }
+
+    #[test]
+    fn an_expired_refusal_is_dropped_when_another_is_noted() {
+        let s = a_signer();
+        let t0 = Instant::now();
+        s.note_refusal("old", t0);
+        s.note_refusal("new", t0 + Duration::from_secs(REFUSED_PEER_SECS));
+        let kept: Vec<String> = s.refused.lock().expect("lock").keys().cloned().collect();
+        assert_eq!(kept, vec!["new".to_string()]);
+    }
+
+    /// `peer_key` (a result's signer at release) never reads the refusals:
+    /// its verdicts are the ones it had before S-LOW1212.
+    #[test]
+    fn peer_key_does_not_read_the_refusals() {
+        let src = include_str!("result_signer.rs");
+        let start = src.find("    async fn admitted_peer(").expect("admitted_peer");
+        let end = src[start..].find("    fn cached_peer(").expect("cached_peer") + start;
+        assert!(!src[start..end].contains("refused_lately"), "admitted_peer must not read the refusals");
+    }
+
+    /// The discovery document's loop reads and keeps the refusals.
+    #[test]
+    fn guest_postures_reads_and_keeps_the_refusals() {
+        let src = include_str!("result_signer.rs");
+        let end = src.find("    fn refused_lately(").expect("refused_lately");
+        let start = src[..end].rfind("    pub async fn guest_postures(").expect("guest_postures");
+        let body = &src[start..end];
+        assert!(body.contains("if self.refused_lately(&jwk.kid, std::time::Instant::now()) {"), "the loop skips a guest refused lately");
+        assert!(body.contains("self.note_refusal(&jwk.kid, std::time::Instant::now());"), "the loop keeps a refusal");
     }
 }
 

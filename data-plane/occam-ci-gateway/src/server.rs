@@ -545,11 +545,16 @@ async fn ohttp(State(state): State<Arc<GatewayState>>, headers: HeaderMap, body:
 /// the process's file descriptors; and HTTP/1 only, since the header timer
 /// is HTTP/1's and an h2c connection would have none (no client of the wire
 /// contract speaks HTTP/2 to the gateway).
+///
+/// S-LOW1212 (F-5c4335e4db of the audit of 2026-12-12): a peer address that
+/// is not a trusted proxy holds at most `per_address` of those places
+/// ([`AddressPlaces`]); a connection beyond it is closed as soon as it is
+/// accepted. Until then one source could hold all of them.
 pub async fn serve<F>(
     listener: tokio::net::TcpListener,
     app: Router,
     header_timeout: Duration,
-    max_connections: usize,
+    bounds: ConnectionBounds,
     shutdown: F,
 ) where
     F: std::future::Future<Output = ()> + Send,
@@ -561,7 +566,8 @@ pub async fn serve<F>(
         .timer(hyper_util::rt::TokioTimer::new())
         .header_read_timeout(header_timeout);
     let graceful = hyper_util::server::graceful::GracefulShutdown::new();
-    let places = Arc::new(Semaphore::new(max_connections));
+    let places = Arc::new(Semaphore::new(bounds.max_connections));
+    let per_address = Arc::new(AddressPlaces::new(bounds.per_address));
     let mut shutdown = std::pin::pin!(shutdown);
     loop {
         let place = tokio::select! {
@@ -584,6 +590,16 @@ pub async fn serve<F>(
             },
             () = &mut shutdown => break,
         };
+        let address_place = if bounds.trusted.iter().any(|c| c.contains(peer.ip())) {
+            None
+        } else {
+            let Some(held) = per_address.take(peer.ip()) else {
+                // Its address holds its share: closed at once, the place back.
+                drop((stream, place));
+                continue;
+            };
+            Some(held)
+        };
         let service = hyper_util::service::TowerToHyperService::new(app.clone().layer(axum::Extension(ConnectInfo(peer))));
         let connection = builder
             .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
@@ -591,11 +607,99 @@ pub async fn serve<F>(
         let watched = graceful.watch(connection);
         tokio::spawn(async move {
             let _ = watched.await;
-            drop(place);
+            drop((place, address_place));
         });
     }
     drop(listener);
     graceful.shutdown().await;
+}
+
+/// The bounds of [`serve`]: every connection, those of one address, and the
+/// proxies the second does not apply to.
+#[derive(Debug, Clone)]
+pub struct ConnectionBounds {
+    /// Connections held at once (S-CICONN).
+    pub max_connections: usize,
+    /// Connections one peer address holds at once (S-LOW1212).
+    pub per_address: usize,
+    /// The trusted proxies, not bounded per address.
+    pub trusted: Vec<crate::config::Cidr>,
+}
+
+impl ConnectionBounds {
+    /// The bounds `config` names.
+    #[must_use]
+    pub fn of(config: &Config) -> Self {
+        Self {
+            max_connections: config.max_connections,
+            per_address: config.max_connections_per_address,
+            trusted: config.trusted_proxies.clone(),
+        }
+    }
+}
+
+/// The connections each peer address holds ([`attestation::bound_key`]),
+/// at most `max` each (S-LOW1212). An address with none is not remembered.
+#[derive(Debug)]
+pub struct AddressPlaces {
+    held: Mutex<std::collections::HashMap<std::net::IpAddr, usize>>,
+    max: usize,
+}
+
+/// One connection's place in [`AddressPlaces`], given back when dropped.
+#[derive(Debug)]
+pub struct AddressPlace {
+    places: Arc<AddressPlaces>,
+    key: std::net::IpAddr,
+}
+
+impl AddressPlaces {
+    /// At most `max` connections per address.
+    #[must_use]
+    pub fn new(max: usize) -> Self {
+        Self {
+            held: Mutex::new(std::collections::HashMap::new()),
+            max,
+        }
+    }
+
+    /// A place for a connection from `ip`, or `None` when its address holds
+    /// `max` already.
+    #[must_use]
+    pub fn take(self: &Arc<Self>, ip: std::net::IpAddr) -> Option<AddressPlace> {
+        let key = attestation::bound_key(ip);
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let n = held.entry(key).or_insert(0);
+        if *n >= self.max {
+            return None;
+        }
+        *n += 1;
+        drop(held);
+        Some(AddressPlace {
+            places: Arc::clone(self),
+            key,
+        })
+    }
+
+    /// The connections `ip`'s address holds now (tests).
+    #[cfg(test)]
+    #[must_use]
+    pub fn held(&self, ip: std::net::IpAddr) -> usize {
+        let key = attestation::bound_key(ip);
+        self.held.lock().unwrap_or_else(PoisonError::into_inner).get(&key).copied().unwrap_or(0)
+    }
+}
+
+impl Drop for AddressPlace {
+    fn drop(&mut self) {
+        let mut held = self.places.held.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(n) = held.get_mut(&self.key) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                held.remove(&self.key);
+            }
+        }
+    }
 }
 
 /// A nonce of the gateway's own: 32 random bytes, 43 base64url characters.

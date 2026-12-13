@@ -415,6 +415,10 @@ pub const RULES: &[Rule] = &[
         code: FailCode::PolicyIdentifiesNothing,
     },
     Rule { prefix: "MRENCLAVE not in whitelist", code: FailCode::MeasurementNotWhitelisted },
+    // S-TDXMROWNER: a TDX result under a policy listing no measurement
+    // (`policy_rules::tdx_signer_alone_refusal`): its measurement is in no
+    // whitelist, so the existing code, and no new one in the API.
+    Rule { prefix: "TD measurement required:", code: FailCode::MeasurementNotWhitelisted },
     Rule { prefix: "MRSIGNER not in whitelist", code: FailCode::SignerNotWhitelisted },
     Rule { prefix: "Policy has a negative minimum ISV SVN", code: FailCode::PolicyMinSvnInvalid },
     Rule { prefix: "ISV SVN below minimum required", code: FailCode::SvnBelowMinimum },
@@ -650,7 +654,12 @@ mod tests {
             PolicySetError::BadSignatureEncoding | PolicySetError::SignatureMismatch => {
                 FailCode::PolicySetSignatureInvalid
             }
-            PolicySetError::Rollback { .. } => FailCode::PolicySetRollback,
+            // A set substituted at an epoch already accepted, and a key
+            // chain erased under a floor (2026-12-12): both a signed state
+            // put back behind the tenant, both written "policy-set epoch ".
+            PolicySetError::Rollback { .. }
+            | PolicySetError::EpochReused { .. }
+            | PolicySetError::KeyGone { .. } => FailCode::PolicySetRollback,
         }
     }
 
@@ -681,6 +690,8 @@ mod tests {
                 PolicySetError::BadSignatureEncoding,
                 PolicySetError::SignatureMismatch,
                 PolicySetError::Rollback { seen: 9, offered: 7 },
+                PolicySetError::EpochReused { epoch: 9 },
+                PolicySetError::KeyGone { floor: 9 },
             ]
         };
         for e in set_errors() {
@@ -906,6 +917,19 @@ mod tests {
         assert_eq!(of_record(false, None), Some(FailCode::Unclassified));
         assert_eq!(of_record(false, Some("no rule says this")), Some(FailCode::Unclassified));
         assert_eq!(classify("note: MRENCLAVE not in whitelist"), FailCode::Unclassified);
+    }
+
+    /// S-TDXMROWNER: the evaluator's refusal of a TDX result under a policy
+    /// listing no measurement (written through `reason)`, which the source
+    /// scan leaves to a test) has the code of a measurement in no whitelist.
+    #[test]
+    fn the_tdx_signer_alone_refusal_has_the_measurement_code() {
+        assert_eq!(
+            classify(crate::policy_rules::TDX_SIGNER_ALONE_REFUSAL),
+            FailCode::MeasurementNotWhitelisted
+        );
+        let written = crate::policy_rules::tdx_signer_alone_refusal(crate::types::TeeType::Tdx, false).unwrap_or_default();
+        assert_eq!(of_record(false, Some(written.as_str())), Some(FailCode::MeasurementNotWhitelisted));
     }
 
     /// The SQL filter binds the table itself, in its order.

@@ -767,6 +767,7 @@ impl PgPolicyStore {
     /// The verdict of `rules` on `result`: TEE type, then the whitelists, the
     /// ISV SVN, the TCB, the posture requirement when it enforces, the GPU
     /// part, and the measured root last.
+    #[allow(clippy::too_many_lines, reason = "the rules in their order, each a refusal with its reason")]
     async fn verdict(
         &self,
         tenant_id: Uuid,
@@ -798,6 +799,19 @@ impl PgPolicyStore {
                 fail_reason: Some(
                     "policy identifies no permitted measurement or signer".to_owned(),
                 ),
+                posture_compliance: None,
+            });
+        }
+
+        // S-TDXMROWNER: a TDX result is admitted on its TD measurement, never
+        // on its MROWNER alone.
+        if let Some(reason) =
+            occam_shared::policy_rules::tdx_signer_alone_refusal(result.tee_type, !rules.mrenclave.is_empty())
+        {
+            return Ok(PolicyResult {
+                pass: false,
+                policy_id,
+                fail_reason: Some(reason),
                 posture_compliance: None,
             });
         }
@@ -1879,6 +1893,76 @@ mod tests {
             let written = outcome.fail_reason.unwrap_or_default();
             assert!(written.starts_with(reason), "{reason}: {written}");
         }
+    }
+
+    /// S-TDXMROWNER (the core security audit of 2026-12-12): a TDX result's
+    /// `mrsigner` is its MROWNER, which the host chooses, so a policy whose
+    /// only list is MRSIGNER admits no TDX result, a composite whose CPU half
+    /// is TDX included, even when MROWNER matches; in both stores. What
+    /// passed before still passes: a TDX policy listing the TD measurement
+    /// (with or without an MRSIGNER list) and an SEV-SNP policy on MRSIGNER
+    /// alone.
+    ///
+    /// To watch it fail: take the `tdx_signer_alone_refusal` call out of
+    /// `verdict`.
+    #[tokio::test]
+    async fn s_tdxmrowner_a_tdx_result_is_never_admitted_on_mrowner_alone() {
+        let td = Measurement::from([0x7D_u8; 48]);
+        let owner = Measurement::from([0x0E_u8; 48]);
+        let result = |tee_type: TeeType| VerificationResult {
+            tee_type,
+            mrenclave: td.clone(),
+            mrsigner: owner.clone(),
+            isvsvn: 0,
+            tcb_status: occam_shared::TcbStatus::UpToDate,
+            gpu_facts: vec![],
+            tcb_posture: None,
+        };
+        let policy = |tee_type: &str, mrenclave: Vec<Measurement>, mrsigner: Vec<Measurement>| {
+            occam_shared::policy_set::SignablePolicy {
+                tee_types: vec![tee_type.to_owned()],
+                mrenclave,
+                mrsigner,
+                ..s_evalrow_signed("standard")
+            }
+        };
+
+        for (tee, name) in [(TeeType::Tdx, "TDX"), (TeeType::TdxWithNvidiaGpu, "TDX_WITH_NVIDIA_GPU")] {
+            let owner_alone = s_evalrow_judge(&policy(name, vec![], vec![owner.clone()]), &result(tee)).await;
+            assert!(!owner_alone.pass, "{name}: admitted on its MROWNER alone");
+            assert_eq!(
+                owner_alone.fail_reason.as_deref(),
+                Some(occam_shared::policy_rules::TDX_SIGNER_ALONE_REFUSAL),
+                "{name}"
+            );
+            for (what, mrsigner) in [("measurement", vec![]), ("measurement and owner", vec![owner.clone()])] {
+                let listed = s_evalrow_judge(&policy(name, vec![td.clone()], mrsigner), &result(tee)).await;
+                assert!(listed.pass, "{name} on its {what}: {listed:?}");
+            }
+        }
+        let snp = s_evalrow_judge(&policy("SEV_SNP", vec![], vec![owner.clone()]), &result(TeeType::SevSnp)).await;
+        assert!(snp.pass, "SEV-SNP on its ID key digest alone: {snp:?}");
+
+        // The in-memory store gives the same verdict, by the same function.
+        let tenant = Uuid::new_v4();
+        let memory = crate::policy::PolicyStore::new(occam_shared::kms_client::MockKmsClient::new());
+        let spec = occam_shared::PolicySpec {
+            name: "tdx-owner-alone".to_owned(),
+            tee_types: vec![TeeType::Tdx],
+            mrenclave_whitelist: vec![],
+            mrsigner_whitelist: vec![owner.clone()],
+            min_isvsvn: None,
+            tcb_policy: TcbPolicy::Standard,
+            attestation_ttl_secs: 3600,
+            cert_ttl_secs: 14_400,
+            require_split_secret: false,
+            require_measured_root: false,
+            gpu_policy: None,
+        };
+        let id = memory.create(tenant, &crate::policy::CreatePolicyRequest { spec }).await.expect("created").id;
+        let in_memory = memory.evaluate(tenant, id, &result(TeeType::Tdx)).await.expect("evaluated");
+        assert!(!in_memory.pass, "the in-memory store admitted a TDX result on its MROWNER alone");
+        assert_eq!(in_memory.fail_reason.as_deref(), Some(occam_shared::policy_rules::TDX_SIGNER_ALONE_REFUSAL));
     }
 
     /// A posture of `verdict` naming each `(id, status)`, as the verifier
@@ -3139,6 +3223,102 @@ mod pg_integration {
                 row_verdict,
                 "signed {signed_tcb:?}, row {row_tcb}: the view did not answer the evaluator otherwise"
             );
+        }
+
+        teardown(pool, &schema).await;
+    }
+
+    /// S-EVALROW2 (the core security audit of 2026-12-12), through the
+    /// production router against a database: the signed route's answer
+    /// carries the lifetime the tenant SIGNED, read from the verified
+    /// policy, so that api-gw issues the result with it and never with the
+    /// `policies` row read again. Two lifetimes, so that neither the
+    /// default hour nor a constant passes; a refusal that names no policy
+    /// carries none.
+    ///
+    /// To watch it fail: write `None` for `Some(chosen.attestation_ttl_secs)`
+    /// in `signed_evaluate`.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL: set OCCAM_TEST_DATABASE_URL, see the module docs"]
+    async fn s_evalrow2_the_signed_outcome_carries_the_signed_lifetime() {
+        use axum::body::Body;
+        use axum::http::{Method, Request, StatusCode};
+        use http_body_util::BodyExt;
+        use occam_shared::types::{PolicyEvaluationRequest, SignedPolicyMode, SignedPolicyOutcome};
+        use occam_shared::{Measurement, PolicySpec, TcbPolicy, TcbStatus, TeeType};
+        use tower::ServiceExt;
+
+        let Some(url) = url() else { return };
+        let (pool, schema) = fixture(&url).await;
+        let kms = a_kms();
+        let token = "test-token-at-least-32-chars-long";
+        let app = crate::build_router(
+            Arc::new(crate::AppState {
+                store: PgPolicyStore::new(pool.clone(), Arc::clone(&kms)),
+                epoch_floor: occam_shared::policy_set::EpochFloor::default(),
+            }),
+            occam_shared::internal_auth::AcceptList::api_gw(token),
+        );
+        let signed = |tenant_id: Uuid, hex: String| {
+            let app = app.clone();
+            let body = PolicyEvaluationRequest {
+                tee_type: TeeType::SevSnp,
+                mrenclave_hex: hex,
+                mrsigner_hex: "00".repeat(48),
+                isvsvn: 0,
+                tcb_status: TcbStatus::UpToDate,
+                gpus: None,
+                tcb_posture: None,
+            };
+            async move {
+                let response = app
+                    .oneshot(
+                        Request::builder()
+                            .method(Method::POST)
+                            .uri("/api/v1/policies/signed-evaluate")
+                            .header("authorization", format!("Bearer {token}"))
+                            .header("x-tenant-id", tenant_id.to_string())
+                            .header("content-type", "application/json")
+                            .body(Body::from(serde_json::to_vec(&body).expect("serialises")))
+                            .expect("a request"),
+                    )
+                    .await
+                    .expect("the router answers");
+                assert_eq!(response.status(), StatusCode::OK);
+                let bytes = response.into_body().collect().await.expect("a body").to_bytes();
+                let outcome: SignedPolicyOutcome = serde_json::from_slice(&bytes).expect("an outcome");
+                assert_eq!(outcome.mode, SignedPolicyMode::Signed, "{outcome:?}");
+                outcome
+            }
+        };
+
+        for ttl in [120_u32, 7200] {
+            let tenant_id = a_tenant(&pool).await;
+            let spec = PolicySpec {
+                name: format!("s-evalrow2-{ttl}"),
+                tee_types: vec![TeeType::SevSnp],
+                mrenclave_whitelist: vec![Measurement::from([0x5F_u8; 48])],
+                mrsigner_whitelist: vec![],
+                min_isvsvn: None,
+                tcb_policy: TcbPolicy::Standard,
+                attestation_ttl_secs: ttl,
+                cert_ttl_secs: 14_400,
+                require_split_secret: false,
+                require_measured_root: false,
+                gpu_policy: None,
+            };
+            PgPolicyStore::new(pool.clone(), Arc::clone(&kms))
+                .create(tenant_id, &crate::policy::CreatePolicyRequest { spec })
+                .await
+                .expect("the policy is created");
+            sign_the_stored_set(&pool, &kms, tenant_id).await;
+
+            let passed = signed(tenant_id, "5f".repeat(48)).await;
+            assert!(passed.pass, "{passed:?}");
+            assert_eq!(passed.attestation_ttl_secs, Some(ttl), "the signed lifetime was not carried");
+            let unknown = signed(tenant_id, "60".repeat(48)).await;
+            assert!(!unknown.pass && unknown.policy.is_none(), "{unknown:?}");
+            assert_eq!(unknown.attestation_ttl_secs, None, "a refusal naming no policy carried a lifetime");
         }
 
         teardown(pool, &schema).await;

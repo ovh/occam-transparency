@@ -93,6 +93,9 @@ pub struct Config {
     /// Connections held at once (S-CICONN): [`MAX_CONNECTIONS`], not read
     /// from the environment.
     pub max_connections: usize,
+    /// Connections one address holds at once (S-LOW1212):
+    /// [`MAX_CONNECTIONS_PER_ADDRESS`], not read from the environment.
+    pub max_connections_per_address: usize,
 }
 
 /// The connections the gateway holds at once (S-CICONN, the security
@@ -101,6 +104,13 @@ pub struct Config {
 /// until the process runs out of file descriptors. Behind the ingress, the
 /// ingress pools far fewer.
 pub const MAX_CONNECTIONS: usize = 1024;
+
+/// The connections one peer address (an IPv6 one by its /64) holds at once
+/// (S-LOW1212, F-5c4335e4db of the audit of 2026-12-12): a quarter of
+/// [`MAX_CONNECTIONS`], so one source can no longer hold every place. A
+/// trusted proxy (the ingress) is not bounded by it: every client behind it
+/// shares its address. Far above a client's pool (httpx's default is 100).
+pub const MAX_CONNECTIONS_PER_ADDRESS: usize = MAX_CONNECTIONS / 4;
 
 /// The seconds a request's body has to arrive (audit L-6): a client that
 /// sends its headers and then trickles or withholds its body is answered
@@ -217,6 +227,7 @@ impl Config {
             body_timeout: Duration::from_secs(BODY_READ_SECS),
             header_timeout: Duration::from_secs(HEADER_READ_SECS),
             max_connections: MAX_CONNECTIONS,
+            max_connections_per_address: MAX_CONNECTIONS_PER_ADDRESS,
         })
     }
 }

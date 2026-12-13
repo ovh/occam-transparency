@@ -250,6 +250,9 @@ pub fn build_claims_template(
         ueid: format!("01{}", enclave_id.simple()),
         eat_profile: eat_profile_uri(issuer),
         eat_nonce: nonce.clone(),
+        // Set by the issuance only when the quote committed to the nonce
+        // (binding v2, S-NONCEROW): a template claims no binding.
+        eat_nonce_bound: false,
         nonce,
         cpu_claims: occam_shared::CpuClaims {
             tee: occam_shared::TeeType::SevSnp,

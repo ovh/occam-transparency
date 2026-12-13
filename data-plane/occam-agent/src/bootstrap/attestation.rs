@@ -139,6 +139,14 @@ struct AttestRequest<'a> {
     /// Absent, the result is replayable for its whole lifetime.
     #[serde(skip_serializing_if = "Option::is_none")]
     nonce: Option<&'a str>,
+    /// `2` when the quote commits to `nonce` too (binding v2, S-NONCEROW, the
+    /// user's decision of 2026-12-13: `attest_binding::bind`), which this
+    /// agent does whenever it relays a Relying Party nonce; absent otherwise,
+    /// the body of before byte for byte. The control plane then signs
+    /// `eat_nonce_bound: true` into the result: the Relying Party's freshness
+    /// rests on the TEE's signature, not on the control plane's nonce row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    binding_version: Option<u8>,
     /// The GPUs' evidence (B300-06, AI-EVD-04), the quote committing to it.
     /// Absent from a CPU attestation, whose body stays byte for byte the one
     /// it was.
@@ -396,6 +404,7 @@ impl AttestationClient {
     /// # Errors
     ///
     /// As [`Self::attest`].
+    #[allow(clippy::too_many_lines, reason = "one attestation in order, nonce to result; its watch cases name these lines")]
     pub async fn attest_with_keys(
         &self,
         config: &AgentConfig,
@@ -456,7 +465,20 @@ impl AttestationClient {
         // same 64 bytes; when this side built them and `rest/attest.rs` built
         // its own, they agreed on the binding and differed on the padding,
         // and every genuine report was refused.
-        let user_data = binding(&nonce, enclave_id, committed.as_deref(), gpu.as_ref())?;
+        //
+        // With a Relying Party nonce the block's head is binding v2's
+        // (S-NONCEROW): the quote then commits to that nonce too, so a
+        // result's freshness toward the Relying Party rests on this TEE's
+        // signature, not on the control plane's nonce row. `bind` is the
+        // function api-gw verifies with.
+        let bound = occam_shared::attest_binding::for_agent(rp_nonce);
+        let user_data = occam_shared::attest_binding::bind(
+            bound,
+            binding(&nonce, enclave_id, committed.as_deref(), gpu.as_ref())?,
+            nonce.as_bytes(),
+            enclave_id,
+            rp_nonce,
+        );
         let quote = quote_engine.generate_quote(&user_data).await.map_err(|e| {
             occam_shared::AgentError::BootstrapFailed {
                 reason: format!("Quote generation failed during attestation: {e}"),
@@ -485,6 +507,8 @@ impl AttestationClient {
             encryption_pubkey_mlkem1024p384: encryption_pubkey_mlkem1024p384
                 .map(occam_shared::crypto::base64url_encode),
             nonce: rp_nonce,
+            binding_version: (bound == occam_shared::attest_binding::Binding::V2)
+                .then_some(occam_shared::attest_binding::BINDING_V2),
             co_attestation: gpu.as_ref().map(|set| &set.co_attestation),
         };
 
@@ -573,6 +597,7 @@ mod tests {
             encryption_pubkey_xwing: None,
             encryption_pubkey_mlkem1024p384: None,
             nonce,
+            binding_version: None,
             co_attestation: None,
         })
         .expect("serializes")
@@ -601,12 +626,16 @@ mod tests {
         serde_json::from_str(FIXTURE).expect("the fixture is JSON")
     }
 
-    /// The body this agent sends to `POST /v1/attest`, built from the
+    /// The body an agent of before S-NONCEROW sent to `POST /v1/attest` with a
+    /// Relying Party nonce (binding v1, no `binding_version`), built from the
     /// fixture's inputs with the shared binding, is the fixture's
     /// `attest_request.body` - the body api-gw's tests feed to its own
-    /// extractor, with each vector's nonce in place of this one. Its
-    /// `user_data` was computed with Python's hashlib: this also holds that
-    /// value to `attest_binding::attest_user_data_with_key`.
+    /// extractor, with each vector's nonce in place of this one, and which
+    /// api-gw still accepts unbound while `OCCAM_UNBOUND_RP_NONCE` is
+    /// `accept`. Its `user_data` was computed with Python's hashlib: this
+    /// also holds that value to `attest_binding::attest_user_data_with_key`.
+    /// What this agent sends now with a nonce is binding v2's body,
+    /// [`a_relying_party_nonce_is_bound_into_the_quote_through_the_real_attest`].
     #[test]
     fn the_body_sent_is_the_one_api_gw_is_tested_with() {
         let v = fixture();
@@ -636,9 +665,63 @@ mod tests {
             encryption_pubkey_xwing: None,
             encryption_pubkey_mlkem1024p384: None,
             nonce: want["nonce"].as_str(),
+            binding_version: None,
             co_attestation: None,
         };
         assert_eq!(&serde_json::to_value(&body).expect("serialises"), want);
+    }
+
+    // -- S-NONCEROW: the Relying Party nonce in the quote ------------------
+
+    /// The binding v2 vectors (`tools/testdata/attest-binding-v2-vectors.py`),
+    /// read by api-gw and the SDK too.
+    const BINDING_V2: &str =
+        include_str!("../../../../control-plane/shared/tests/fixtures/attest_binding_v2.json");
+
+    /// Through the real `attest`, against a stub control plane whose nonce is
+    /// the fixture's server nonce: with a Relying Party nonce, the body sent
+    /// is the fixture's binding v2 body (`binding_version` 2, `user_data` the
+    /// v2 block Python's hashlib computed), and the quote commits to that
+    /// block. Without one, the body of before: no `binding_version`, the v1
+    /// block.
+    #[tokio::test]
+    async fn a_relying_party_nonce_is_bound_into_the_quote_through_the_real_attest() {
+        let v: serde_json::Value = serde_json::from_str(BINDING_V2).expect("the fixture is JSON");
+        let fixture = &v["attest_request"]["body"];
+        let enclave_id: Uuid = fixture["enclave_id"].as_str().and_then(|s| s.parse().ok()).expect("a UUID");
+        let key = fixture["encryption_pubkey"]
+            .as_str()
+            .and_then(|k| occam_shared::crypto::base64url_decode(k).ok())
+            .expect("a base64url key");
+        let rp = fixture["nonce"].as_str().expect("a Relying Party nonce");
+        let engine = crate::quote_engine::MockQuoteEngine::new(TeeType::SevSnp);
+
+        let cp = control_plane("200 OK", passed()).await;
+        let client = AttestationClient::new(reqwest::Client::new(), &cp.url);
+        client
+            .attest(&crate::test_http::agent_config(&cp.url), enclave_id, &engine, Some(&key), Some(rp))
+            .await
+            .expect("attested");
+        let mut got = cp.body_of("/v1/attest").expect("a body");
+        assert_eq!(got["server_nonce"], fixture["server_nonce"], "the stub issues the fixture's server nonce");
+        let quote: Vec<u8> = serde_json::from_value(got["quote"].take()).expect("bytes");
+        let mut want = fixture.clone();
+        want["quote"] = serde_json::Value::Null;
+        assert_eq!(got, want, "the binding v2 body");
+        let user_data: Vec<u8> = serde_json::from_value(want["user_data"].clone()).expect("bytes");
+        assert!(quote.windows(64).any(|w| w == user_data.as_slice()), "the quote commits to the v2 block");
+
+        let cp = control_plane("200 OK", passed()).await;
+        let client = AttestationClient::new(reqwest::Client::new(), &cp.url);
+        client
+            .attest(&crate::test_http::agent_config(&cp.url), enclave_id, &engine, Some(&key), None)
+            .await
+            .expect("attested");
+        let got = cp.body_of("/v1/attest").expect("a body");
+        assert!(got.get("binding_version").is_none(), "no nonce, no binding_version: {got}");
+        let server_nonce = got["server_nonce"].as_str().expect("a server nonce");
+        let v1 = occam_shared::attest_binding::attest_user_data_with_key(server_nonce.as_bytes(), enclave_id, &key);
+        assert_eq!(got["user_data"], serde_json::json!(v1.to_vec()), "the v1 block");
     }
 
     // -- B300-06: GPU evidence beside the quote ---------------------------
@@ -688,6 +771,7 @@ mod tests {
                 encryption_pubkey_xwing: None,
                 encryption_pubkey_mlkem1024p384: None,
                 nonce: None,
+                binding_version: None,
                 co_attestation: Some(&set.co_attestation),
             };
             assert_eq!(&serde_json::to_value(&body).expect("serialises"), want, "{name}");

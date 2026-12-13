@@ -38,6 +38,12 @@
 //! omits them - `expected_nonce` is required, and passing `None` is a
 //! decision you have to write down.
 //!
+//! Step 4 says the service echoed your nonce. [`require_bound_nonce`] says
+//! more: the enclave's quote committed to it (attestation binding v2,
+//! `eat_nonce_bound`), so the result's freshness rests on the TEE's signature
+//! and not on the service's database. A result from an agent of before
+//! carries no such claim; require it once your enclaves run a current agent.
+//!
 //! # A composite result's GPUs
 //!
 //! A result of `SEV_SNP_WITH_NVIDIA_GPU` or `TDX_WITH_NVIDIA_GPU` whose GPUs
@@ -122,6 +128,13 @@ pub enum VerifyError {
     /// valid result replayable until it expires.
     #[error("eat_nonce does not match the nonce supplied to the attestation")]
     NonceMismatch,
+
+    /// The result does not say `eat_nonce_bound: true`: its quote did not
+    /// commit to the nonce (an agent of before attestation binding v2), so
+    /// its freshness toward you rests on the service's database, which the
+    /// operator can write. Returned by [`require_bound_nonce`] only.
+    #[error("eat_nonce is not bound by the hardware: the quote did not commit to it (no eat_nonce_bound)")]
+    NonceNotBound,
 
     /// The appraisal did not pass.
     #[error("policy_result is {0:?}, not \"pass\"")]
@@ -220,6 +233,12 @@ pub struct AttestationResult {
     /// The nonce, under the name RFC 9711 gives it.
     #[serde(default)]
     pub eat_nonce: Option<String>,
+    /// `true` when the enclave's quote committed to `eat_nonce` (attestation
+    /// binding v2): the service checked the TEE's signature over your nonce
+    /// before it signed this result. `false` when absent, a result of an
+    /// agent of before among them. [`require_bound_nonce`] requires it.
+    #[serde(default)]
+    pub eat_nonce_bound: bool,
     /// `pass`, or the appraisal refused.
     #[serde(default)]
     pub policy_result: String,
@@ -516,6 +535,11 @@ pub fn verify(
             return Err(VerifyError::NonceMismatch);
         }
     }
+    // A result that says its nonce is bound must carry the nonce it vouches
+    // for (attestation binding v2).
+    if claims.eat_nonce_bound && claims.eat_nonce.is_none() {
+        return Err(VerifyError::MissingClaim("eat_nonce"));
+    }
 
     // Check 5.
     if claims.policy_result != "pass" {
@@ -540,6 +564,31 @@ pub fn token_kid(token: &str) -> Result<Option<String>, VerifyError> {
         )));
     }
     Ok(header.kid)
+}
+
+/// Require that the hardware signed your nonce: `eat_nonce` is
+/// `expected_nonce` and the result says `eat_nonce_bound: true`
+/// (attestation binding v2). Call it on a result [`verify`] returned.
+///
+/// Without it, a result's freshness toward you rests on a single-use row of
+/// the service's database, which the operator can rewrite to submit an old
+/// genuine quote again under your new nonce. With it, the enclave's TEE
+/// signed a quote that commits to your nonce, and the measured decision plane
+/// checked that commitment before signing the result. A result from an agent
+/// of before carries no such claim and is refused.
+///
+/// # Errors
+///
+/// [`VerifyError::NonceMismatch`] when `eat_nonce` is not `expected_nonce`,
+/// [`VerifyError::NonceNotBound`] when the result does not say it is bound.
+pub fn require_bound_nonce(result: &AttestationResult, expected_nonce: &str) -> Result<(), VerifyError> {
+    if result.eat_nonce.as_deref() != Some(expected_nonce) {
+        return Err(VerifyError::NonceMismatch);
+    }
+    if !result.eat_nonce_bound {
+        return Err(VerifyError::NonceNotBound);
+    }
+    Ok(())
 }
 
 /// Checks 1 to 5 with the one key a signer evidence vouched for
@@ -676,6 +725,43 @@ mod tests {
             audience: AUDIENCE.to_owned(),
             expected_nonce: Some(NONCE.to_owned()),
         }
+    }
+
+    /// Attestation binding v2: a result saying `eat_nonce_bound: true` for
+    /// your nonce passes [`require_bound_nonce`]; one without the claim (an
+    /// agent of before), with `false`, or for another nonce is refused; a
+    /// result saying it is bound without carrying a nonce is refused by
+    /// [`verify`] itself; a claim that is not a boolean does not read.
+    #[test]
+    fn a_bound_nonce_is_required_only_when_asked_and_checked_when_claimed() {
+        let sk = signing_key();
+        let mut c = claims();
+        c["exp"] = serde_json::json!(i64::MAX / 4);
+        let unbound = verify(&sign(&sk, KID, &c), &jwks(&sk, KID), &options()).expect("an unbound result verifies");
+        assert!(!unbound.eat_nonce_bound);
+        assert!(matches!(require_bound_nonce(&unbound, NONCE), Err(VerifyError::NonceNotBound)));
+
+        c["eat_nonce_bound"] = serde_json::json!(true);
+        let bound = verify(&sign(&sk, KID, &c), &jwks(&sk, KID), &options()).expect("a bound result verifies");
+        assert!(bound.eat_nonce_bound);
+        assert!(require_bound_nonce(&bound, NONCE).is_ok());
+        assert!(matches!(require_bound_nonce(&bound, "another-nonce"), Err(VerifyError::NonceMismatch)));
+
+        c["eat_nonce_bound"] = serde_json::json!(false);
+        let said_false = verify(&sign(&sk, KID, &c), &jwks(&sk, KID), &options()).expect("verifies");
+        assert!(matches!(require_bound_nonce(&said_false, NONCE), Err(VerifyError::NonceNotBound)));
+
+        let mut no_nonce = c.clone();
+        no_nonce["eat_nonce_bound"] = serde_json::json!(true);
+        no_nonce.as_object_mut().expect("object").remove("eat_nonce");
+        let opts = VerifyOptions { expected_nonce: None, ..options() };
+        assert!(matches!(
+            verify(&sign(&sk, KID, &no_nonce), &jwks(&sk, KID), &opts),
+            Err(VerifyError::MissingClaim("eat_nonce"))
+        ));
+
+        c["eat_nonce_bound"] = serde_json::json!("yes");
+        assert!(verify(&sign(&sk, KID, &c), &jwks(&sk, KID), &options()).is_err(), "not a boolean");
     }
 
     #[test]

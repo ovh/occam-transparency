@@ -298,7 +298,7 @@ impl KeyRing {
     /// # Errors
     ///
     /// `replay`, or `replay_window_full` for a previous key whose memory is
-    /// full.
+    /// full or that was erased while the request was opened.
     pub fn record(&mut self, found: &Found, enc: &[u8], now: u64) -> Result<(), Refusal> {
         let digest: [u8; 32] = Sha256::digest(enc).into();
         let max_seen = self.max_seen;
@@ -308,9 +308,13 @@ impl KeyRing {
         } else {
             match self.previous.as_mut() {
                 Some(p) if Arc::ptr_eq(&p.sk, &found.sk) => p,
-                // Dropped while the request was opened: nothing more opens
-                // under it, so there is nothing to remember.
-                _ => return Ok(()),
+                // Erased while the request was opened (its accept_until
+                // passed, or an early rotation): its replay memory is gone
+                // with it, so the request is not served (S-LOW1212,
+                // F-48c6485527 of the audit of 2026-12-12). Until then it
+                // was served unrecorded, and a copy sent at that instant
+                // ran as many times as it was sent.
+                _ => return Err(error::REPLAY_WINDOW_FULL),
             }
         };
         if key.seen.contains(&digest) {

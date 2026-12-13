@@ -42,6 +42,43 @@
 //! so that a nonce issued to one enclave cannot be used to submit another
 //! enclave's quote - the service checks that pairing in the database too, and
 //! this makes it cryptographic rather than only relational.
+//!
+//! # Binding v2: the Relying Party nonce in the quote (S-NONCEROW)
+//!
+//! Binding v1 above proves freshness to the control plane only through the
+//! `attestation_nonces` row, which the operator can write: re-arming a spent
+//! row (`consumed_at` NULL, a later `expires_at`) let a captured genuine
+//! quote be submitted again, with a Relying Party nonce of the operator's
+//! choosing, and the measured decision plane signed a result that answered
+//! that Relying Party's challenge (finding F-510bdc49cb of the core audit of
+//! 2026-12-12). The user's decision of 2026-12-13: the Relying Party nonce
+//! goes into what the hardware signs, so that a result's freshness toward
+//! its Relying Party rests on the quote's signature and not on a row.
+//!
+//! ```text
+//! head_v2 = SHA256( "occam/attest-binding/v2\0"
+//!                   ‖ u32_be(len) ‖ server_nonce text
+//!                   ‖ enclave_id (16 bytes)
+//!                   ‖ u32_be(len) ‖ rp_nonce text )
+//! user_data_v2 = head_v2 ‖ the tail of v1's block (zeros, the key set, or the GPU part)
+//! ```
+//!
+//! [`with_relying_party_nonce`] replaces the head of any block v1 builds
+//! ([`attest_user_data`], [`attest_user_data_with_key`],
+//! `gpu_binding::attest_user_data_with_gpu`), its tail unchanged. A request
+//! declares v2 (`binding_version: 2`) only with a Relying Party nonce; without
+//! one there is nothing to bind and the block is v1's, byte for byte. The
+//! domain keeps a v2 head from ever equalling a v1 head, so a quote of one
+//! version never verifies as the other. The Python SDK's
+//! `occam.attest_binding` is the independent half; both are held to
+//! `tests/fixtures/attest_binding_v2.json`, written by
+//! `tools/testdata/attest-binding-v2-vectors.py` outside both.
+//!
+//! An old agent (binding v1) still attests with a Relying Party nonce while
+//! [`UnboundNonce::Accept`] holds, the default; its result then does not
+//! claim `eat_nonce_bound`. Once the images are rebuilt, the operator sets
+//! `OCCAM_UNBOUND_RP_NONCE=refuse` ([`unbound_nonce_from_env`]) and a v1
+//! request carrying a Relying Party nonce is refused.
 
 use uuid::Uuid;
 
@@ -220,6 +257,344 @@ pub fn committed_keys(
         set.extend_from_slice(part);
     }
     set
+}
+
+/// Domain of binding v2's head (S-NONCEROW, 2026-12-13).
+pub const BINDING_V2_DOMAIN: &[u8] = b"occam/attest-binding/v2\0";
+
+/// The value of `binding_version` a request sends for binding v2.
+pub const BINDING_V2: u8 = 2;
+
+/// Which binding a request's quote commits to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Binding {
+    /// `SHA256(server_nonce ‖ enclave_id)`: the Relying Party nonce, if any,
+    /// is not in the quote.
+    V1,
+    /// [`attest_binding_v2`]: the Relying Party nonce is in the quote.
+    V2,
+}
+
+/// Why a request's declared binding is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindingRefusal {
+    /// A `binding_version` this build does not know.
+    UnknownVersion,
+    /// Binding v2 without a Relying Party nonce: nothing to bind.
+    V2WithoutNonce,
+    /// Binding v1 with a Relying Party nonce, under
+    /// [`UnboundNonce::Refuse`].
+    UnboundNonceRefused,
+}
+
+impl BindingRefusal {
+    /// The sentence of the 400 api-gw answers.
+    #[must_use]
+    pub const fn sentence(self) -> &'static str {
+        match self {
+            Self::UnknownVersion => "binding_version must be absent, 1 or 2",
+            Self::V2WithoutNonce => {
+                "binding_version 2 commits the quote to a Relying Party nonce, and the request carries none"
+            }
+            Self::UnboundNonceRefused => concat!(
+                "this deployment refuses a Relying Party nonce the quote does not commit to ",
+                "(binding v1; OCCAM_UNBOUND_RP_NONCE=refuse): rebuild the image with an agent that ",
+                "sends binding_version 2"
+            ),
+        }
+    }
+}
+
+/// Whether a request carrying a Relying Party nonce under binding v1 is
+/// accepted (its result without `eat_nonce_bound`) or refused: the one switch
+/// of the transition (S-NONCEROW), `OCCAM_UNBOUND_RP_NONCE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnboundNonce {
+    /// The default: old agents still attest, their results flagged unbound.
+    Accept,
+    /// Once every image is rebuilt: refused, 400, before the server nonce is
+    /// spent.
+    Refuse,
+}
+
+impl UnboundNonce {
+    /// The word the setting and the discovery document use.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Accept => "accept",
+            Self::Refuse => "refuse",
+        }
+    }
+}
+
+/// The name of the setting [`unbound_nonce_from_env`] reads.
+pub const UNBOUND_NONCE_VAR: &str = "OCCAM_UNBOUND_RP_NONCE";
+
+/// [`UnboundNonce`] from the setting's text: unset or empty is `accept`.
+///
+/// # Errors
+///
+/// The sentence a start refuses with, for any other word than `accept` or
+/// `refuse`.
+pub fn unbound_nonce_from(value: Option<&str>) -> Result<UnboundNonce, String> {
+    match value {
+        None | Some("" | "accept") => Ok(UnboundNonce::Accept),
+        Some("refuse") => Ok(UnboundNonce::Refuse),
+        Some(_) => Err(format!("{UNBOUND_NONCE_VAR} must be accept or refuse (unset: accept)")),
+    }
+}
+
+/// [`unbound_nonce_from`] of `OCCAM_UNBOUND_RP_NONCE`: the one reading of the
+/// setting, which api-gw calls at its start.
+///
+/// # Errors
+///
+/// As [`unbound_nonce_from`].
+pub fn unbound_nonce_from_env() -> Result<UnboundNonce, String> {
+    unbound_nonce_from(std::env::var(UNBOUND_NONCE_VAR).ok().as_deref())
+}
+
+/// The binding a request declares, judged: `binding_version` (absent is 1),
+/// whether it carries a Relying Party nonce, and the deployment's switch.
+///
+/// # Errors
+///
+/// [`BindingRefusal`]: an unknown version, v2 without a nonce, or v1 with a
+/// nonce under [`UnboundNonce::Refuse`].
+pub fn declared(
+    binding_version: Option<u8>,
+    has_rp_nonce: bool,
+    unbound: UnboundNonce,
+) -> Result<Binding, BindingRefusal> {
+    match (binding_version, has_rp_nonce) {
+        (Some(BINDING_V2), true) => Ok(Binding::V2),
+        (Some(BINDING_V2), false) => Err(BindingRefusal::V2WithoutNonce),
+        (None | Some(1), true) if unbound == UnboundNonce::Refuse => Err(BindingRefusal::UnboundNonceRefused),
+        (None | Some(1), _) => Ok(Binding::V1),
+        (Some(_), _) => Err(BindingRefusal::UnknownVersion),
+    }
+}
+
+/// The binding an agent uses: v2 whenever it relays a Relying Party nonce,
+/// v1 (and no `binding_version` sent) otherwise.
+#[must_use]
+pub const fn for_agent(rp_nonce: Option<&str>) -> Binding {
+    if rp_nonce.is_some() {
+        Binding::V2
+    } else {
+        Binding::V1
+    }
+}
+
+/// Binding v2's 32-byte head (module documentation, "Binding v2").
+///
+/// # Panics
+///
+/// Never in practice: a nonce of 4 GiB or more is not a nonce.
+#[must_use]
+pub fn attest_binding_v2(server_nonce: &[u8], enclave_id: Uuid, rp_nonce: &str) -> [u8; 32] {
+    let lp = |b: &[u8]| u32::try_from(b.len()).expect("a nonce shorter than 4 GiB").to_be_bytes();
+    let mut input =
+        Vec::with_capacity(BINDING_V2_DOMAIN.len() + 4 + server_nonce.len() + 16 + 4 + rp_nonce.len());
+    input.extend_from_slice(BINDING_V2_DOMAIN);
+    input.extend_from_slice(&lp(server_nonce));
+    input.extend_from_slice(server_nonce);
+    input.extend_from_slice(&enclave_id.into_bytes());
+    input.extend_from_slice(&lp(rp_nonce.as_bytes()));
+    input.extend_from_slice(rp_nonce.as_bytes());
+    sha256(&input)
+}
+
+/// A v1 block with its head replaced by [`attest_binding_v2`]'s: its tail
+/// (zeros, the key set's digest, or the GPU part) unchanged.
+#[must_use]
+pub fn with_relying_party_nonce(
+    block: [u8; 64],
+    server_nonce: &[u8],
+    enclave_id: Uuid,
+    rp_nonce: &str,
+) -> [u8; 64] {
+    let mut out = block;
+    out[..32].copy_from_slice(&attest_binding_v2(server_nonce, enclave_id, rp_nonce));
+    out
+}
+
+/// The block a quote of `binding` commits to, from the v1 block: the one
+/// function the agent builds its quote with and api-gw verifies with.
+///
+/// `Binding::V1` returns `block` unchanged; `Binding::V2` without a nonce is
+/// not a binding [`declared`] or [`for_agent`] ever gives, and returns the v1
+/// block (nothing to bind).
+#[must_use]
+pub fn bind(
+    binding: Binding,
+    block: [u8; 64],
+    server_nonce: &[u8],
+    enclave_id: Uuid,
+    rp_nonce: Option<&str>,
+) -> [u8; 64] {
+    match (binding, rp_nonce) {
+        (Binding::V2, Some(rp)) => with_relying_party_nonce(block, server_nonce, enclave_id, rp),
+        _ => block,
+    }
+}
+
+#[cfg(test)]
+mod v2_tests {
+    use super::*;
+
+    /// The vectors the SDK's `occam.attest_binding` reads too, written by
+    /// `tools/testdata/attest-binding-v2-vectors.py` with hashlib alone.
+    const FIXTURE: &str = include_str!("../tests/fixtures/attest_binding_v2.json");
+
+    fn fixture() -> serde_json::Value {
+        serde_json::from_str(FIXTURE).expect("the fixture is JSON")
+    }
+
+    fn uuid(v: &serde_json::Value) -> Uuid {
+        v.as_str().and_then(|s| s.parse().ok()).expect("a UUID")
+    }
+
+    fn hex_bytes(v: &serde_json::Value) -> Vec<u8> {
+        let text = v.as_str().expect("hex");
+        (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).expect("hex"))
+            .collect()
+    }
+
+    fn hex64(v: &serde_json::Value) -> [u8; 64] {
+        hex_bytes(v).try_into().expect("64 bytes")
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        use std::fmt::Write as _;
+        bytes.iter().fold(String::new(), |mut out, b| {
+            let _ = write!(out, "{b:02x}");
+            out
+        })
+    }
+
+    #[test]
+    fn the_domain_is_the_fixtures() {
+        assert_eq!(
+            fixture()["domain"].as_str().expect("a domain").as_bytes(),
+            BINDING_V2_DOMAIN,
+            "the fixture spells the NUL as \\u0000"
+        );
+    }
+
+    /// Every head of the fixture is [`attest_binding_v2`]'s, and differs from
+    /// v1's head of the same server nonce and enclave.
+    #[test]
+    fn every_head_is_the_fixtures() {
+        let v = fixture();
+        let heads = v["heads"].as_array().expect("heads");
+        assert!(heads.len() >= 4, "the fixture holds its vectors");
+        for case in heads {
+            let sn = case["server_nonce"].as_str().expect("a server nonce");
+            let id = uuid(&case["enclave_id"]);
+            let rp = case["rp_nonce"].as_str().expect("an RP nonce");
+            let got = attest_binding_v2(sn.as_bytes(), id, rp);
+            assert_eq!(hex(&got), case["head_v2"].as_str().expect("hex"), "{}", case["why"]);
+            assert_eq!(hex(&attest_binding(sn.as_bytes(), id)), case["head_v1"].as_str().expect("hex"));
+            assert_ne!(got, attest_binding(sn.as_bytes(), id), "a v2 head is never the v1 head");
+        }
+    }
+
+    /// Every block of the fixture: v1's block (zero tail, key tail or GPU
+    /// tail) with its head replaced, through [`bind`].
+    #[test]
+    fn every_block_is_the_fixtures() {
+        let v = fixture();
+        for case in v["blocks"].as_array().expect("blocks") {
+            let sn = case["server_nonce"].as_str().expect("a server nonce");
+            let id = uuid(&case["enclave_id"]);
+            let rp = case["rp_nonce"].as_str().expect("an RP nonce");
+            let v1 = hex64(&case["user_data_v1"]);
+            let got = bind(Binding::V2, v1, sn.as_bytes(), id, Some(rp));
+            assert_eq!(got, hex64(&case["user_data_v2"]), "{}", case["why"]);
+            assert_eq!(got[32..], v1[32..], "the tail is v1's");
+            assert_eq!(bind(Binding::V1, v1, sn.as_bytes(), id, Some(rp)), v1, "v1 is the block unchanged");
+            assert_eq!(
+                hex(&crate::quote_report_data::for_user_data(&got)),
+                case["report_data_v2"].as_str().expect("hex")
+            );
+        }
+    }
+
+    /// The fixture's v1 blocks are this module's: zero tail and key tail.
+    #[test]
+    fn the_fixtures_v1_blocks_are_this_modules() {
+        let v = fixture();
+        for case in v["blocks"].as_array().expect("blocks") {
+            let sn = case["server_nonce"].as_str().expect("a server nonce");
+            let id = uuid(&case["enclave_id"]);
+            let want = hex64(&case["user_data_v1"]);
+            match case["tail"].as_str().expect("a tail") {
+                "zeros" => assert_eq!(attest_user_data(sn.as_bytes(), id), want),
+                "key" => {
+                    let key = crate::crypto::base64url_decode(case["encryption_pubkey"].as_str().expect("a key"))
+                        .expect("base64url");
+                    assert_eq!(attest_user_data_with_key(sn.as_bytes(), id, &key), want);
+                }
+                "gpu" => {
+                    let key = crate::crypto::base64url_decode(case["encryption_pubkey"].as_str().expect("a key"))
+                        .expect("base64url");
+                    let digest = hex_bytes(&case["evidence_digest"]);
+                    let d: [u8; 32] = digest.try_into().expect("32 bytes");
+                    assert_eq!(crate::gpu_binding::attest_user_data_with_gpu(sn.as_bytes(), id, &key, &d), want);
+                }
+                other => panic!("unknown tail {other}"),
+            }
+        }
+    }
+
+    /// The Relying Party nonce, the server nonce and the enclave each move
+    /// the head; the nonce's text is what is hashed.
+    #[test]
+    fn each_input_moves_the_head() {
+        let id = Uuid::from_u128(7);
+        let a = attest_binding_v2(b"server-nonce-a", id, "cnAtbm9uY2U");
+        assert_ne!(a, attest_binding_v2(b"server-nonce-a", id, "cnAtbm9uY2V"), "another RP nonce");
+        assert_ne!(a, attest_binding_v2(b"server-nonce-b", id, "cnAtbm9uY2U"), "another server nonce");
+        assert_ne!(a, attest_binding_v2(b"server-nonce-a", Uuid::from_u128(8), "cnAtbm9uY2U"), "another enclave");
+    }
+
+    /// The declared binding: v2 with a nonce, v1 without one, v1 with one
+    /// accepted only under `accept`, every other declaration refused.
+    #[test]
+    fn the_declared_binding_is_judged() {
+        use UnboundNonce::{Accept, Refuse};
+        assert_eq!(declared(Some(2), true, Accept), Ok(Binding::V2));
+        assert_eq!(declared(Some(2), true, Refuse), Ok(Binding::V2));
+        assert_eq!(declared(Some(2), false, Accept), Err(BindingRefusal::V2WithoutNonce));
+        assert_eq!(declared(None, true, Accept), Ok(Binding::V1));
+        assert_eq!(declared(Some(1), true, Accept), Ok(Binding::V1));
+        assert_eq!(declared(None, true, Refuse), Err(BindingRefusal::UnboundNonceRefused));
+        assert_eq!(declared(Some(1), true, Refuse), Err(BindingRefusal::UnboundNonceRefused));
+        assert_eq!(declared(None, false, Refuse), Ok(Binding::V1), "no RP nonce: nothing to bind");
+        assert_eq!(declared(Some(3), true, Accept), Err(BindingRefusal::UnknownVersion));
+        assert_eq!(declared(Some(0), false, Accept), Err(BindingRefusal::UnknownVersion));
+        assert_eq!(for_agent(Some("cnAtbm9uY2U")), Binding::V2);
+        assert_eq!(for_agent(None), Binding::V1);
+    }
+
+    /// The switch reads `accept` or `refuse`, unset or empty `accept`, and
+    /// nothing else.
+    #[test]
+    fn the_switch_reads_two_words() {
+        assert_eq!(unbound_nonce_from(None), Ok(UnboundNonce::Accept));
+        assert_eq!(unbound_nonce_from(Some("")), Ok(UnboundNonce::Accept));
+        assert_eq!(unbound_nonce_from(Some("accept")), Ok(UnboundNonce::Accept));
+        assert_eq!(unbound_nonce_from(Some("refuse")), Ok(UnboundNonce::Refuse));
+        for bad in ["Refuse", " refuse", "deny", "true"] {
+            assert!(unbound_nonce_from(Some(bad)).is_err(), "{bad}");
+        }
+        assert_eq!(UnboundNonce::Accept.as_str(), "accept");
+        assert_eq!(UnboundNonce::Refuse.as_str(), "refuse");
+    }
 }
 
 #[cfg(test)]

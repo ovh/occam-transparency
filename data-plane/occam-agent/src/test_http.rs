@@ -74,6 +74,7 @@ pub fn agent_config(cp_endpoint: &str) -> crate::config::AgentConfig {
         okms: None,
         secret_commitments: occam_shared::key_commitment::Commitments::default(),
         k8s_secrets: std::sync::Arc::default(),
+        split_values: std::sync::Arc::default(),
         agent_socket: None,
         agent_socket_group: None,
         pod_socket: None,

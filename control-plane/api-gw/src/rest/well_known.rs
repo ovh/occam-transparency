@@ -322,6 +322,11 @@ async fn attestation_service_metadata(State(state): State<crate::AppState>) -> i
         // applies (2026-10-06). Per result it is `exp - iat`.
         "result_lifetime": result_lifetime(),
 
+        // S-NONCEROW (2026-12-13, the user's decision; a key added): what a
+        // result's `eat_nonce_bound` means, and whether this deployment still
+        // accepts a Relying Party nonce the quote does not commit to.
+        "eat_nonce_binding": eat_nonce_binding(),
+
         // TCB-POSTURE (2026-11-30, P2; keys added, none changed): the
         // SEV-SNP floor this process reads (X, the one that refuses; null
         // when unset), and the bulletin baseline results are judged against
@@ -509,6 +514,61 @@ static GPU_ROUTE: std::sync::OnceLock<occam_shared::gpu_appraisal::GpuVerdictSou
 /// start, before any document is served. A second call changes nothing.
 pub fn set_gpu_route(route: occam_shared::gpu_appraisal::GpuVerdictSource) {
     let _ = GPU_ROUTE.set(route);
+}
+
+/// What this api-gw does with a Relying Party nonce the quote does not
+/// commit to (binding v1), set once at its start from `OCCAM_UNBOUND_RP_NONCE`
+/// (S-NONCEROW, `occam_shared::attest_binding::unbound_nonce_from_env`):
+/// `accept` until it is set.
+static UNBOUND_RP_NONCE: std::sync::OnceLock<occam_shared::attest_binding::UnboundNonce> =
+    std::sync::OnceLock::new();
+
+/// Set the switch [`unbound_rp_nonce`] answers: called once, at the start,
+/// before any request is served. A second call changes nothing.
+pub fn set_unbound_rp_nonce(setting: occam_shared::attest_binding::UnboundNonce) {
+    let _ = UNBOUND_RP_NONCE.set(setting);
+}
+
+/// The switch `POST /v1/attest` judges a declared binding under, and the
+/// discovery document publishes: `accept` until [`set_unbound_rp_nonce`].
+pub fn unbound_rp_nonce() -> occam_shared::attest_binding::UnboundNonce {
+    UNBOUND_RP_NONCE
+        .get()
+        .copied()
+        .unwrap_or(occam_shared::attest_binding::UnboundNonce::Accept)
+}
+
+/// What a result's `eat_nonce_bound` means and what this deployment does
+/// with a nonce the quote does not commit to (S-NONCEROW, 2026-12-13): the
+/// discovery document's `eat_nonce_binding` and both EAT profiles'
+/// `eat_nonce_bound` (keys added, none changed).
+pub fn eat_nonce_binding() -> serde_json::Value {
+    eat_nonce_binding_for(unbound_rp_nonce())
+}
+
+/// [`eat_nonce_binding`] under `setting`.
+pub fn eat_nonce_binding_for(setting: occam_shared::attest_binding::UnboundNonce) -> serde_json::Value {
+    serde_json::json!({
+        "claim": "eat_nonce_bound",
+        "presence": "true, and only then, when the quote the result was decided on committed to eat_nonce; absent otherwise, never false",
+        "binding": concat!(
+            "attestation binding v2: REPORT_DATA = SHA256(user_data) || 32 zero bytes, user_data's first 32 bytes ",
+            "SHA256(\"occam/attest-binding/v2\\0\" || u32_be(len) || server_nonce || enclave_id (16 bytes) || ",
+            "u32_be(len) || eat_nonce), checked before the result is signed"
+        ),
+        "meaning": concat!(
+            "with eat_nonce_bound the result's freshness toward its Relying Party rests on the TEE's signature ",
+            "over the Relying Party's nonce; without it, on the service's single-use nonce row, which the operator ",
+            "can rewrite: an old genuine quote could then be submitted again under a new nonce"
+        ),
+        "unbound_nonce": setting.as_str(),
+        "unbound_nonce_note": concat!(
+            "accept: a quote that does not commit to its Relying Party nonce (an agent of before, binding v1) is ",
+            "still verified, its result without eat_nonce_bound; refuse: such a request is refused (400). ",
+            "OCCAM_UNBOUND_RP_NONCE, measured in the decision-plane guests"
+        ),
+        "relying_party": "require eat_nonce_bound true beside eat_nonce equal to the nonce you chose (occam-sdk: VerifyOptions(require_bound_nonce=True))"
+    })
 }
 
 /// How the GPUs of a composite attestation are verified (lot B300-09,
@@ -803,6 +863,7 @@ pub fn eat_profile_v3_document(base: &str, result_signer: &str) -> serde_json::V
         },
         "gpu_verification": gpu_verification(),
         "tcb_posture": tcb_posture_description(),
+        "eat_nonce_bound": eat_nonce_binding(),
         "revocation": {
             "uri": format!("{base}/.well-known/revocations/{{jti}}"),
             "note": "the token lifetime is also the revocation window: a Relying Party that \
@@ -868,6 +929,9 @@ async fn eat_profile(State(state): State<crate::AppState>) -> impl IntoResponse 
         // here; no new profile version (the rule `signing` and `intel_tcb`
         // were added under).
         "tcb_posture": tcb_posture_description(),
+        // S-NONCEROW (2026-12-13, the user's decision): a claim added beside
+        // `eat_nonce`, described here; no new profile version.
+        "eat_nonce_bound": eat_nonce_binding(),
         // The bounds and the default (2026-10-06), where `token_lifetime_secs:
         // 3600` stood: a literal that read as every result's lifetime.
         "result_lifetime": result_lifetime(),
@@ -947,6 +1011,28 @@ mod tests {
         // No other source of api-gw sets it either.
         for (name, source) in [("rest/mod.rs", include_str!("mod.rs")), ("rest/attest.rs", include_str!("attest.rs"))] {
             assert!(!source.contains("set_gpu_route("), "{name} sets the route");
+        }
+    }
+
+    /// api-gw judges a declared binding under the switch it was started with
+    /// (S-NONCEROW): `main` reads `OCCAM_UNBOUND_RP_NONCE` with
+    /// `occam_shared::attest_binding`'s one reader and hands the value to
+    /// [`super::set_unbound_rp_nonce`], once, before the listener starts.
+    /// Without that call the switch would stay `accept` whatever the
+    /// deployment set. Read in `main`'s source, as the GPU route's test does.
+    #[test]
+    fn main_sets_the_unbound_nonce_switch_it_reads_before_it_serves() {
+        let main = include_str!("../main.rs");
+        let read = "occam_shared::attest_binding::unbound_nonce_from_env()";
+        let set = "rest::well_known::set_unbound_rp_nonce(unbound_rp_nonce);";
+        let serve = "occam_shared::tls::serve_tls(listen_addr, app).await?;";
+        assert_eq!(main.matches(read).count(), 1, "main reads OCCAM_UNBOUND_RP_NONCE once");
+        assert_eq!(main.matches(set).count(), 1, "main sets the switch it read, once");
+        assert_eq!(main.matches("set_unbound_rp_nonce(").count(), 1, "no other call sets it");
+        let (r, p, s) = (main.find(read), main.find(set), main.find(serve));
+        assert!(r < p && p < s && s.is_some(), "read, then set, then served: {r:?} {p:?} {s:?}");
+        for (name, source) in [("rest/mod.rs", include_str!("mod.rs")), ("rest/attest.rs", include_str!("attest.rs"))] {
+            assert!(!source.contains("set_unbound_rp_nonce("), "{name} sets the switch");
         }
     }
 

@@ -290,7 +290,12 @@ async fn evaluate_policy(
 /// the measurement or two of them: a refusal, with the reason.
 ///
 /// A tenant with no registered key answers `mode: unsigned`, and the caller
-/// keeps its previous rule, saying so in the result.
+/// keeps its previous rule, saying so in the result - unless this process
+/// holds an epoch floor for it (S-KCHAINERASE, the core security audit of
+/// 2026-12-12): that tenant signed, its key chain was erased from the
+/// database, and the attestation is refused. And a set other than the one
+/// this process accepted at the same epoch is refused (S-FLOOREQ, the same
+/// day): `EpochFloor::admit_set`.
 ///
 /// The policy judged is the verified one (`PgPolicyStore::evaluate_signed`,
 /// S-EVALROW, the security assessment of 2026-11-10): every rule comes from
@@ -301,12 +306,13 @@ async fn evaluate_policy(
 /// second load stays: the set is verified again after the evaluation, and the
 /// decision stands only if the epoch and the policy's digest are unchanged,
 /// so no verdict is signed under a set no longer in force.
+#[allow(clippy::too_many_lines, reason = "one decision in order: key, floor, set, policy, verdict, the second load")]
 async fn signed_evaluate(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
     Json(request): Json<PolicyEvaluationRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
-    use occam_shared::policy_set::{policy_digest, select, SignablePolicy};
+    use occam_shared::policy_set::{policy_digest, select, set_digest, SignablePolicy};
     use occam_shared::policy_set_store::{key_thumbprint, load_verified, LoadError};
     use occam_shared::types::{SignedPolicyClaim, SignedPolicyMode, SignedPolicyOutcome};
 
@@ -329,18 +335,26 @@ async fn signed_evaluate(
             fail_reason: Some(reason),
             policy: None,
             posture_compliance: None,
+            attestation_ttl_secs: None,
         })
     };
 
     let set = match load_verified(pool, kms, tenant_id, &region).await {
         Ok(set) => set,
         Err(LoadError::NoKey) => {
+            // A tenant this process holds a floor for signed: no key is its
+            // chain erased from the database, never a tenant that signs
+            // nothing (S-KCHAINERASE, 2026-12-12).
+            if let Err(e) = state.epoch_floor.refuse_keyless(tenant_id) {
+                return Ok(refuse(e.to_string()));
+            }
             return Ok(Json(SignedPolicyOutcome {
                 mode: SignedPolicyMode::Unsigned,
                 pass: false,
                 fail_reason: None,
                 policy: None,
                 posture_compliance: None,
+                attestation_ttl_secs: None,
             }));
         }
         // OKMS (2026-10-05) or the database (2026-10-06) did not answer: a
@@ -348,11 +362,14 @@ async fn signed_evaluate(
         // enclave stale.
         Err(e) => return Ok(refuse(load_refusal(&e).map_err(policy_error_to_response)?)),
     };
-    if let Err(e) = state.epoch_floor.admit(tenant_id, set.epoch) {
+    let plain: Vec<SignablePolicy> = set.policies.iter().map(|(_, p)| p.clone()).collect();
+    // The floor remembers which set it accepted at its epoch, and refuses
+    // another one signed at the same epoch (S-FLOOREQ, 2026-12-12).
+    let admitted = set_digest(tenant_id, set.epoch, &plain)
+        .and_then(|signed| state.epoch_floor.admit_set(tenant_id, set.epoch, signed));
+    if let Err(e) = admitted {
         return Ok(refuse(e.to_string()));
     }
-
-    let plain: Vec<SignablePolicy> = set.policies.iter().map(|(_, p)| p.clone()).collect();
     let chosen = match select(&plain, &result.mrenclave) {
         Ok(p) => p.clone(),
         Err(e) => return Ok(refuse(e.to_string())),
@@ -393,6 +410,10 @@ async fn signed_evaluate(
         ));
     }
 
+    // The lifetime the tenant signed, from `chosen` like every rule judged
+    // (S-EVALROW2, 2026-12-12): api-gw issues the result with it rather than
+    // with the `policies` row read again.
+    let attestation_ttl_secs = Some(chosen.attestation_ttl_secs);
     let claim = SignedPolicyClaim {
         id: policy_id,
         name: chosen.name,
@@ -415,6 +436,7 @@ async fn signed_evaluate(
         fail_reason: outcome.fail_reason,
         policy: Some(claim),
         posture_compliance: outcome.posture_compliance,
+        attestation_ttl_secs,
     }))
 }
 
@@ -1137,6 +1159,36 @@ mod tests {
             .expect("main raises the recorded floor");
         let served = body.find("serve_tls(").expect("main serves");
         assert!(seeded < served, "main serves before it raises the recorded floor");
+    }
+
+    /// S-KCHAINERASE and S-FLOOREQ (the core security audit of 2026-12-12):
+    /// `signed_evaluate` asks this process's floor before it answers
+    /// `mode: unsigned`, and admits a set by its digest, never by its epoch
+    /// alone. The handler needs a database to run, so its text is held; the
+    /// rules are `occam_shared::policy_set`'s
+    /// `a_tenant_with_a_floor_is_never_read_as_keyless` and
+    /// `a_second_set_at_the_epoch_of_the_floor_is_refused`.
+    ///
+    /// To watch it fail: drop the floor's question from the `NoKey` arm, or
+    /// admit the set by its epoch alone.
+    #[test]
+    fn signed_evaluate_asks_the_floor_before_unsigned_and_admits_the_set() {
+        let source = include_str!("main.rs").replace("\r\n", "\n");
+        let body = source
+            .split("\nasync fn signed_evaluate(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .expect("signed_evaluate is in the file");
+        let unsigned = body.find("mode: SignedPolicyMode::Unsigned").expect("the unsigned answer");
+        let asked = body
+            .find("state.epoch_floor.refuse_keyless(tenant_id)")
+            .expect("a tenant with a floor read as unsigned");
+        assert!(asked < unsigned, "the floor is asked after the unsigned answer");
+        assert!(
+            body.contains("state.epoch_floor.admit_set(tenant_id, set.epoch, signed)"),
+            "the set is not admitted by its digest"
+        );
+        assert!(!body.contains("state.epoch_floor.admit(tenant_id"), "the set is admitted by its epoch alone");
     }
 
     /// A signed set that could not be loaded because OKMS did not answer is

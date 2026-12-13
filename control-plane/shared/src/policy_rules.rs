@@ -271,6 +271,31 @@ pub const ATTESTATION_TTL_SECS: std::ops::RangeInclusive<u32> = 60..=86_400;
 /// lifetime.
 pub const DEFAULT_ATTESTATION_TTL_SECS: u32 = 3600;
 
+/// The refusal of a TDX result under a policy that lists no measurement
+/// (S-TDXMROWNER, the core security audit of 2026-12-12).
+///
+/// A TDX result's `mrsigner` is the TD's MROWNER: a value the VMM passes in
+/// `TD_PARAMS` at TD init, which no key signs and which says nothing of the
+/// code the TD runs (SEV-SNP's is `ID_KEY_DIGEST`, proved by the ID key's
+/// signature over the measurement). So an MRSIGNER list alone admits no TDX
+/// result, a composite whose CPU half is TDX included: the TD measurement
+/// has to be listed too. A policy listing a measurement, and every SEV-SNP
+/// result, are judged as before. `fail_code` classifies it
+/// `measurement_not_whitelisted`.
+pub const TDX_SIGNER_ALONE_REFUSAL: &str = "TD measurement required: a TDX result's MRSIGNER is its MROWNER, \
+     which the host chooses, and this policy lists no measurement";
+
+/// [`TDX_SIGNER_ALONE_REFUSAL`] when `tee_type`'s CPU half is TDX and the
+/// deciding policy lists no measurement; `None` otherwise.
+///
+/// The one place the
+/// rule is decided: policy-engine's evaluator (and its in-memory test store)
+/// calls it after the check that a policy identifies something.
+#[must_use]
+pub fn tdx_signer_alone_refusal(tee_type: TeeType, lists_a_measurement: bool) -> Option<String> {
+    (tee_type.cpu_tee() == Some(TeeType::Tdx) && !lists_a_measurement).then(|| TDX_SIGNER_ALONE_REFUSAL.to_owned())
+}
+
 /// Validates a `PolicySpec` before persisting.
 ///
 /// # Errors
@@ -615,5 +640,19 @@ mod tests {
         let schema = crate::schema_fixture::SCHEMA;
         let check = format!("CHECK (((gpu_min_count >= 0) AND (gpu_min_count <= {GPU_MIN_COUNT_MAX})))");
         assert_eq!(schema.matches(&check).count(), 1, "{check}");
+    }
+
+    /// S-TDXMROWNER: an MRSIGNER list alone admits no result whose CPU half
+    /// is TDX; a listed measurement, and every other type, are untouched.
+    #[test]
+    fn s_tdxmrowner_a_tdx_result_needs_a_listed_measurement() {
+        for t in [TeeType::Tdx, TeeType::TdxWithNvidiaGpu] {
+            assert_eq!(tdx_signer_alone_refusal(t, false).as_deref(), Some(TDX_SIGNER_ALONE_REFUSAL), "{t:?}");
+            assert_eq!(tdx_signer_alone_refusal(t, true), None, "{t:?}");
+        }
+        for t in [TeeType::SevSnp, TeeType::SevSnpWithNvidiaGpu, TeeType::NvidiaB300Cc, TeeType::AmdMi300x] {
+            assert_eq!(tdx_signer_alone_refusal(t, false), None, "{t:?}");
+            assert_eq!(tdx_signer_alone_refusal(t, true), None, "{t:?}");
+        }
     }
 }

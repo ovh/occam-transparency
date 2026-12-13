@@ -134,6 +134,19 @@ pub(crate) const CERT_TYPE_QE_REPORT: u16 = 6;
 /// A platform manifest, for multi-package platforms.
 pub(crate) const CERT_TYPE_PLATFORM_MANIFEST: u16 = 7;
 
+/// The largest certification data block read, in bytes, before anything in
+/// it is parsed (S-QUOTESIZE, the core security audit of 2026-12-12).
+///
+/// Its size is the quote's to state, and until that day it was bounded only
+/// by the quote's end, so a quote of a few hundred kilobytes handed its first
+/// PEM block to the certificate parser before any signature was checked, and
+/// the parser's cost grows faster than the bytes (x509-cert 0.2 on der 0.7
+/// sorts a decoded SET OF by insertion). Every genuine quote in
+/// `tests/fixtures/intel/` was measured with Python on 2026-12-12: the
+/// outer type-6 block is 4165 or 4166 bytes, the PCK chain inside it 3677 or
+/// 3678 (three certificates, PEM). 16 KiB is about four times the largest.
+pub(crate) const MAX_CERTIFICATION_DATA_LEN: usize = 16 * 1024;
+
 // ─── PEM delimiters ──────────────────────────────────────────────────────────
 
 const PEM_BEGIN: &[u8] = b"-----BEGIN CERTIFICATE-----";
@@ -297,6 +310,12 @@ fn certification_data(bytes: &[u8], at: usize) -> Result<(u16, &[u8]), Attestati
         header[2], header[3], header[4], header[5],
     ]))
     .map_err(|_| fail("certification data size does not fit this platform's address space"))?;
+    if size > MAX_CERTIFICATION_DATA_LEN {
+        return Err(fail(format!(
+            "certification data declares {size} bytes, more than the {MAX_CERTIFICATION_DATA_LEN} \
+             this verifier reads (a genuine PCK chain is under 4 KiB)"
+        )));
+    }
     let body_at = at + 6;
     let body_end = body_at
         .checked_add(size)
@@ -583,6 +602,43 @@ mod tests {
                 pem_count(CHAIN_PEM) - 1,
                 "trailer {trailer:?}"
             );
+        }
+    }
+
+    /// S-QUOTESIZE (core security audit of 2026-12-12): a certification data
+    /// block larger than [`MAX_CERTIFICATION_DATA_LEN`] is refused before its
+    /// PEM is split or parsed, in the flat layout and in the version-4
+    /// wrapper; one at the bound, and every genuine quote, still parse.
+    #[test]
+    fn s_quotesize_an_oversized_certification_data_block_is_refused_before_it_is_read() {
+        let padded = |len: usize| {
+            let mut data = CHAIN_PEM.to_vec();
+            data.resize(len, b'\n');
+            data
+        };
+        parse_signature_section(
+            &v3_section(32, CERT_TYPE_PCK_CHAIN, &padded(MAX_CERTIFICATION_DATA_LEN)),
+            Layout::V3,
+        )
+        .expect("a block at the bound is read");
+        let refused = parse_signature_section(
+            &v3_section(32, CERT_TYPE_PCK_CHAIN, &padded(MAX_CERTIFICATION_DATA_LEN + 1)),
+            Layout::V3,
+        )
+        .expect_err("a block past the bound is refused");
+        assert!(refused.to_string().contains("more than"), "{refused}");
+
+        // The version-4 wrapper: the real quote's type-6 size raised past the
+        // bound, the quote grown to hold it.
+        let mut sig = REAL_TDX_QUOTE[REAL_SIG_OFFSET..].to_vec();
+        let declared = MAX_CERTIFICATION_DATA_LEN + 1;
+        sig[134..138].copy_from_slice(&u32::try_from(declared).expect("small").to_le_bytes());
+        sig.resize(138 + declared, b'\n');
+        let refused = parse_signature_section(&sig, Layout::V4).expect_err("an oversized wrapper");
+        assert!(refused.to_string().contains("more than"), "{refused}");
+
+        for quote in [REAL_TDX_QUOTE, GNR_TDX_QUOTE] {
+            parse_signature_section(&quote[REAL_SIG_OFFSET..], Layout::V4).expect("a genuine quote still parses");
         }
     }
 

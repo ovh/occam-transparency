@@ -559,8 +559,8 @@ impl TestGateway {
         let addr = listener.local_addr().expect("addr");
         let app = server::router(Arc::clone(&state));
         let header_timeout = state.config.header_timeout;
-        let max_connections = state.config.max_connections;
-        tokio::spawn(server::serve(listener, app, header_timeout, max_connections, std::future::pending::<()>()));
+        let bounds = server::ConnectionBounds::of(&state.config);
+        tokio::spawn(server::serve(listener, app, header_timeout, bounds, std::future::pending::<()>()));
         Self { addr, state, now }
     }
 

@@ -349,13 +349,19 @@ fn build_check_diagnostics(vr: &VerificationResult, detail: &crate::policy::Poli
     // Check 3: MRENCLAVE. The whole value's hex against the stored entries'
     // hex, both lowercase from `Measurement::to_hex`: a 64-character prefix
     // of a 96-character entry is a different string and does not match.
+    // A TDX result needs its TD measurement listed (S-TDXMROWNER): the
+    // evaluator's one function, so this check says what the verdict does.
     let mrenclave_hex = vr.mrenclave.to_hex();
-    let mrenclave_pass = detail.mrenclave_whitelist_hex.is_empty()
-        || detail.mrenclave_whitelist_hex.contains(&mrenclave_hex);
+    let signer_alone = occam_shared::policy_rules::tdx_signer_alone_refusal(
+        vr.tee_type,
+        !detail.mrenclave_whitelist_hex.is_empty(),
+    );
+    let mrenclave_pass = signer_alone.is_none()
+        && (detail.mrenclave_whitelist_hex.is_empty() || detail.mrenclave_whitelist_hex.contains(&mrenclave_hex));
     checks.push(DryRunCheck {
         name: "mrenclave".to_owned(),
         passed: mrenclave_pass,
-        detail: if detail.mrenclave_whitelist_hex.is_empty() {
+        detail: signer_alone.unwrap_or_else(|| if detail.mrenclave_whitelist_hex.is_empty() {
             // Not a wildcard: with this list empty the MRSIGNER list is
             // what constrains the policy, and the check above fails if
             // that one is empty too.
@@ -364,7 +370,7 @@ fn build_check_diagnostics(vr: &VerificationResult, detail: &crate::policy::Poli
             "MRENCLAVE is in the whitelist".to_owned()
         } else {
             "MRENCLAVE is not in the whitelist".to_owned()
-        },
+        }),
     });
 
     // Check 4: MRSIGNER.
@@ -756,5 +762,23 @@ mod tests {
             "the wording is the production evaluator's, so a tenant reading \
              both does not have to work out that it is the same refusal"
         );
+
+        // S-TDXMROWNER: a TDX policy listing a signer and no measurement
+        // fails the `mrenclave` check with the evaluator's sentence; the
+        // same policy under SEV-SNP passes it, as before.
+        let signer_alone = crate::policy::PolicyDetail {
+            mrsigner_whitelist_hex: vec!["bb".repeat(32)],
+            ..names_nothing
+        };
+        let mrenclave = |vr: &VerificationResult| {
+            build_check_diagnostics(vr, &signer_alone)
+                .into_iter()
+                .find(|c| c.name == "mrenclave")
+                .expect("the check is emitted for every policy")
+        };
+        let tdx = mrenclave(&vr);
+        assert!(!tdx.passed);
+        assert_eq!(tdx.detail, occam_shared::policy_rules::TDX_SIGNER_ALONE_REFUSAL);
+        assert!(mrenclave(&VerificationResult { tee_type: TeeType::SevSnp, ..vr }).passed);
     }
 }

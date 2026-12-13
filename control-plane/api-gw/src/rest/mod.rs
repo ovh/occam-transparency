@@ -2922,6 +2922,32 @@ pub mod tests {
         }
     }
 
+    /// S-NONCEROW (the user's decision of 2026-12-13): the discovery document
+    /// says what `eat_nonce_bound` means and what this deployment does with a
+    /// Relying Party nonce the quote does not commit to (`accept` until
+    /// `OCCAM_UNBOUND_RP_NONCE` says otherwise), and both EAT profiles
+    /// describe the claim. Keys added; the frozen tests above are untouched.
+    #[tokio::test]
+    async fn the_discovery_and_the_profiles_describe_eat_nonce_bound() {
+        let (_, _, _, doc) = served("/.well-known/attestation-service").await;
+        assert_eq!(doc["eat_nonce_binding"], well_known::eat_nonce_binding());
+        assert_eq!(doc["eat_nonce_binding"]["claim"], "eat_nonce_bound");
+        assert_eq!(doc["eat_nonce_binding"]["unbound_nonce"], "accept");
+        assert_eq!(
+            well_known::eat_nonce_binding_for(occam_shared::attest_binding::UnboundNonce::Refuse)["unbound_nonce"],
+            "refuse"
+        );
+        for path in ["/eat/profile/v2", "/eat/profile/v3"] {
+            let (_, _, _, profile) = served(path).await;
+            assert_eq!(profile["eat_nonce_bound"], well_known::eat_nonce_binding(), "{path}");
+        }
+        let s = spec();
+        let documented = &s["components"]["schemas"]["DiscoveryDocument"]["properties"];
+        assert!(documented.get("eat_nonce_binding").is_some(), "the OpenAPI document names the key");
+        let request = &s["components"]["schemas"]["AttestRequest"]["properties"];
+        assert!(request.get("binding_version").is_some(), "the OpenAPI document names binding_version");
+    }
+
     /// TCB-POSTURE (P2): the discovery document names the floor this process
     /// reads and the embedded baseline, and both EAT profiles describe
     /// `cpu_claims.tcb_posture`. Keys added; the frozen tests above are

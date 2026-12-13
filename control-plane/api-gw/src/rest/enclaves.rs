@@ -1092,15 +1092,17 @@ pub async fn reinstate(
 pub struct Revocation {
     /// The enclave's owner, as the `UPDATE` matched it.
     pub tenant_id: Uuid,
-    /// Outstanding Attestation Results put on `revocation_list`, or `None`
-    /// when that write failed.
+    /// Outstanding Attestation Results put on `revocation_list`; always
+    /// `Some` since 2026-12-12 (S-LOW1212), the list written in the
+    /// revocation's transaction.
     pub results_blacklisted: Option<u64>,
 }
 
 /// Why [`revoke`] revoked nothing.
 #[derive(Debug)]
 pub enum RevokeError {
-    /// A query failed before the `UPDATE` took effect.
+    /// A query failed: the revocation's transaction (the row, its agent
+    /// certificates, its results' `jti`) was not committed.
     Database(sqlx::Error),
     /// audit-svc did not store the `enclave.revoked` entry, so the enclave
     /// was not touched. The caller answers [`crate::rest::audit_unavailable`].
@@ -1135,14 +1137,17 @@ impl From<sqlx::Error> for RevokeError {
 /// `"dashboard"` with empty details. Both were correct from where each stood.
 ///
 /// In order: the owner is read, the audit entry is **stored**, then
-/// `occam_shared::enclave_revocation::revoke` - the row, the outstanding
-/// results, the metric; the one write, which enrollment-svc's sweep of
-/// enclaves stale too long calls too (2026-10-06) - then this replica's stream
-/// event. Since 2026-09-28 an audit entry is mandatory: when audit-svc does not
-/// store it, nothing is revoked and the answer is
-/// [`RevokeError::AuditUnavailable`]. Until then the entry came last, and a
-/// revocation could stand with its entry missing. A failure after the `UPDATE`
-/// is logged and reported in the returned [`Revocation`], never undone.
+/// `occam_shared::enclave_revocation::revoke` - the row, its agent
+/// certificates (S-ENCREVCERT, 2026-12-12), the outstanding results, in one
+/// transaction (S-LOW1212, 2026-12-12), then the metric; the one write, which
+/// enrollment-svc's sweep of enclaves stale too long calls too (2026-10-06) -
+/// then this replica's stream event. Since 2026-09-28 an audit entry is
+/// mandatory: when audit-svc does not store it, nothing is revoked and the
+/// answer is [`RevokeError::AuditUnavailable`]. Until then the entry came
+/// last, and a revocation could stand with its entry missing. A failure of any
+/// of the transaction's statements revokes nothing and is
+/// [`RevokeError::Database`]; until 2026-12-12 a failure of the results'
+/// listing was logged after the row had committed, and never retried.
 ///
 /// The entry therefore describes the request - the reason - and not how many
 /// results the blacklist then withdrew, which is known only afterwards and is
@@ -1154,7 +1159,7 @@ impl From<sqlx::Error> for RevokeError {
 ///
 /// # Errors
 ///
-/// [`RevokeError::Database`] when a query before or at the `UPDATE` fails,
+/// [`RevokeError::Database`] when a query of the revocation fails,
 /// [`RevokeError::AuditUnavailable`] when the entry was not stored. Nothing
 /// has been revoked in either case.
 pub async fn revoke(

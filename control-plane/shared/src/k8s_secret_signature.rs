@@ -410,7 +410,7 @@ pub fn parse(bytes: &[u8]) -> Result<Envelope, Refusal> {
 }
 
 /// `1` to [`MAX_EPOCH`] in plain decimal: no sign, no leading zero.
-fn parse_epoch(s: &str) -> Option<u64> {
+pub(crate) fn parse_epoch(s: &str) -> Option<u64> {
     if s.is_empty() || s.len() > 19 || s.starts_with('0') || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }

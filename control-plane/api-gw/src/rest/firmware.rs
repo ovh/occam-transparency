@@ -153,8 +153,12 @@ const NAME_SQL: &str = "SELECT name FROM published_firmware WHERE sha256 = $1";
 /// The bytes of one firmware, read when this process does not hold them.
 const IMAGE_SQL: &str = "SELECT image FROM published_firmware WHERE sha256 = $1";
 
-/// How many verified images a process keeps: one per TEE published for today.
-const CACHE_ENTRIES: usize = 2;
+/// How many verified images a process keeps: every firmware published at
+/// once, a superseded one not yet unpublished included (S-LOW1212,
+/// F-feb1be3269 of the audit of 2026-12-12). Two until then, so with a third
+/// published, downloads taken in turn read and hashed every image again. At
+/// most eight images of about four mebibytes, held only once downloaded.
+const CACHE_ENTRIES: usize = 8;
 
 /// The rows a publication could collide with: these bytes, or this name.
 const EXISTING_SQL: &str = concat!(
@@ -368,7 +372,8 @@ async fn list_firmware(State(state): State<AppState>) -> Response {
 /// whether the firmware is published is still asked of the table, without
 /// the image, first: an unpublished firmware (FW-RETIRE) is a 404 even while
 /// this process still holds its bytes. At
-/// most [`CACHE_ENTRIES`] images, the oldest dropped first.
+/// most [`CACHE_ENTRIES`] images, the oldest dropped first; one image read
+/// from the table at a time ([`MISS_TURN`]).
 struct ServedCache {
     entries: Vec<([u8; 32], Bytes)>,
 }
@@ -399,6 +404,11 @@ impl ServedCache {
 
 /// This process's [`ServedCache`].
 static SERVED: Mutex<ServedCache> = Mutex::new(ServedCache::new());
+
+/// The turn to read an image from the table (S-LOW1212): concurrent
+/// downloads of an image this process does not hold read and hash it once,
+/// the others served the copy it kept.
+static MISS_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// The verified bytes this process holds for `address`.
 ///
@@ -481,8 +491,13 @@ async fn published_name(state: &AppState, address: [u8; 32]) -> Result<String, B
 /// The bytes at `address`: the copy this process verified, or the stored ones.
 ///
 /// Stored bytes are hashed again before they are kept and served
-/// ([`rehash`]).
+/// ([`rehash`]), one image at a time ([`MISS_TURN`]), the cache asked again
+/// once the turn is taken.
 async fn served_image(state: &AppState, address: [u8; 32]) -> Result<Bytes, Box<Response>> {
+    if let Some(image) = cached(&address) {
+        return Ok(image);
+    }
+    let _turn = MISS_TURN.lock().await;
     if let Some(image) = cached(&address) {
         return Ok(image);
     }
@@ -1324,11 +1339,42 @@ mod tests {
         cache.put(a, Bytes::from_static(b"A"));
         cache.put(b, Bytes::from_static(b"B"));
         assert_eq!(cache.entries.len(), 2, "each address once");
+        for i in 0..CACHE_ENTRIES {
+            let fill = u8::try_from(i).expect("a few entries");
+            cache.put([fill; 32], Bytes::from_static(b"F"));
+        }
         cache.put(c, Bytes::from_static(b"C"));
         assert_eq!(cache.entries.len(), CACHE_ENTRIES);
         assert_eq!(cache.get(&a), None, "the oldest is dropped first");
-        assert_eq!(cache.get(&b), Some(Bytes::from_static(b"B")));
+        assert_eq!(cache.get(&b), None, "the oldest is dropped first");
         assert_eq!(cache.get(&c), Some(Bytes::from_static(b"C")));
+    }
+
+    /// S-LOW1212 (F-feb1be3269 of the audit of 2026-12-12): a third
+    /// firmware published at once (a superseded one not yet unpublished)
+    /// evicts none, so downloads taken in turn are served from memory.
+    #[test]
+    fn three_firmwares_published_at_once_are_all_held() {
+        let mut cache = ServedCache::new();
+        let addresses = [[0x11_u8; 32], [0x22_u8; 32], [0x33_u8; 32], [0x44_u8; 32]];
+        for address in addresses {
+            cache.put(address, Bytes::copy_from_slice(&address[..1]));
+        }
+        for address in addresses {
+            assert_eq!(cache.get(&address), Some(Bytes::copy_from_slice(&address[..1])), "evicted");
+        }
+    }
+
+    /// S-LOW1212: a download that misses takes the one turn, then asks the
+    /// cache again, so concurrent misses of one image read it once.
+    #[test]
+    fn a_miss_reads_the_table_once_per_image() {
+        let src = include_str!("firmware.rs");
+        let start = src.find("async fn served_image(").expect("served_image");
+        let end = src[start..].find("let row: Result<Option<Vec<u8>>, _>").expect("the read") + start;
+        let before_read = &src[start..end];
+        let turn = before_read.find("let _turn = MISS_TURN.lock().await;").expect("the turn is taken before the read");
+        assert!(before_read[turn..].contains("if let Some(image) = cached(&address) {"), "the cache is asked again once the turn is taken");
     }
 
     /// The statements need no more than the schema grants, and the schema

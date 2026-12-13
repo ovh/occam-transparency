@@ -146,8 +146,8 @@ async fn run() -> Result<(), String> {
         }
     };
     // Not axum::serve, which sets no header read timeout (audit L-6).
-    let max_connections = state.config.max_connections;
-    server::serve(listener, server::router(state), header_timeout, max_connections, shutdown).await;
+    let bounds = server::ConnectionBounds::of(&state.config);
+    server::serve(listener, server::router(state), header_timeout, bounds, shutdown).await;
     Ok(())
 }
 

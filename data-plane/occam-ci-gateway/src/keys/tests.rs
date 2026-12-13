@@ -206,6 +206,21 @@ fn a_request_to_the_previous_key_is_remembered_too() {
     assert_eq!(r.record(&again, enc_of(&request), T0 + DAY), Err(error::REPLAY), "forgotten at rotation");
 }
 
+/// S-LOW1212 (F-48c6485527 of the audit of 2026-12-12): a request found
+/// under the previous key, which is erased before the request is recorded,
+/// is not served, nor is any copy of it.
+#[test]
+fn a_request_whose_key_was_erased_while_it_opened_is_not_served() {
+    let mut r = ring();
+    let request = encapsulate(&r.current().config, b"x");
+    r.maintain(T0 + DAY).expect("rotate");
+    let found = r.find(&request).expect("the previous key");
+    let copy = r.find(&request).expect("the previous key");
+    r.maintain(T0 + DAY + GRACE + 1).expect("erase");
+    assert_eq!(r.record(&found, enc_of(&request), T0 + DAY + GRACE + 1), Err(error::REPLAY_WINDOW_FULL));
+    assert_eq!(r.record(&copy, enc_of(&request), T0 + DAY + GRACE + 1), Err(error::REPLAY_WINDOW_FULL));
+}
+
 #[test]
 fn a_full_current_key_rotates_at_once() {
     let mut r = small_ring(2);

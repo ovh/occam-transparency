@@ -203,6 +203,13 @@
 //! ([`check_floor`]). The database superuser can still lower that floor, and
 //! so can a backup restored from before the newer epoch.
 //!
+//! Since the core security audit of 2026-12-12 (written, not built) the
+//! in-memory floor also remembers which set it accepted at its epoch
+//! ([`set_digest`], [`EpochFloor::admit_set`]) and refuses another set signed
+//! at the same epoch (S-FLOOREQ), and a tenant with a floor whose key is gone
+//! is refused rather than read as unsigned ([`EpochFloor::refuse_keyless`],
+//! and the recorded floor at load: S-KCHAINERASE).
+//!
 //! Both gaps stay visible to a Relying Party that pins the key thumbprint and
 //! a minimum epoch, which is why they travel in the result.
 
@@ -327,6 +334,26 @@ pub enum PolicySetError {
         /// The epoch it was offered.
         offered: i64,
     },
+    /// A second, different set signed at an epoch this process already
+    /// accepted for the tenant (S-FLOOREQ, the core security audit of
+    /// 2026-12-12): the stored set and its signature were swapped for
+    /// another one the tenant signed at the same epoch, one never put in
+    /// force. Only [`EpochFloor::admit_set`] answers it.
+    EpochReused {
+        /// The epoch both sets name.
+        epoch: i64,
+    },
+    /// The tenant has no policy key any more, and a signed set of its was
+    /// accepted at `floor` (S-KCHAINERASE, the core security audit of
+    /// 2026-12-12): its key chain was erased from the database, which no
+    /// service role can do. A tenant that signed is never read as one that
+    /// signs nothing. Answered by [`EpochFloor::refuse_keyless`] and by the
+    /// load against the recorded floor
+    /// (`policy_set_store`'s `to_verify`).
+    KeyGone {
+        /// The floor held for the tenant: the highest epoch accepted.
+        floor: i64,
+    },
 }
 
 impl std::fmt::Display for PolicySetError {
@@ -344,6 +371,17 @@ impl std::fmt::Display for PolicySetError {
                 f,
                 "policy-set epoch {offered} is older than epoch {seen}, already accepted \
                  for this tenant: an older signed set is being replayed"
+            ),
+            Self::EpochReused { epoch } => write!(
+                f,
+                "policy-set epoch {epoch} was already accepted for this tenant over another \
+                 signed set: a second set signed at the same epoch is being substituted"
+            ),
+            Self::KeyGone { floor } => write!(
+                f,
+                "policy-set epoch {floor} was accepted for this tenant under its policy key, \
+                 and that key is gone from the database: a tenant that signed is never read \
+                 as one that signs nothing"
             ),
         }
     }
@@ -606,6 +644,25 @@ pub fn verify_set(
         .map_err(|_| PolicySetError::SignatureMismatch)
 }
 
+/// SHA-256 of [`set_signing_input`]: which set the tenant signed at an epoch.
+///
+/// What [`EpochFloor::admit_set`] remembers with the epoch (S-FLOOREQ, the
+/// core security audit of 2026-12-12), so that a second, different set signed
+/// at the same epoch is refused. Not a wire format: nothing outside a
+/// process's memory holds it. The tenant's key is not in the input, so a set
+/// is the same set whatever key verified it.
+///
+/// # Errors
+///
+/// As [`set_message`].
+pub fn set_digest(
+    tenant_id: Uuid,
+    epoch: i64,
+    policies: &[SignablePolicy],
+) -> Result<[u8; 32], PolicySetError> {
+    Ok(Sha256::digest(set_signing_input(tenant_id, epoch, policies)?).into())
+}
+
 /// Why no single policy governs a measurement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SelectError {
@@ -708,26 +765,92 @@ pub const fn check_floor(floor: i64, epoch: i64) -> Result<(), PolicySetError> {
 /// recorded floor the database superuser lowered, a backup restored from
 /// before the newer epoch - the result's `set_epoch` lets a Relying Party
 /// catch.
+///
+/// Since the core security audit of 2026-12-12 it also remembers, with the
+/// epoch, which set was accepted at it ([`set_digest`], through
+/// [`admit_set`](Self::admit_set)), and refuses a different set at the same
+/// epoch (S-FLOOREQ): every legitimate set is put in force at an epoch above
+/// the one before (`policy_set_store::put_in_force`, one signature row per
+/// epoch), so two sets at one epoch is a substitution. And a tenant it holds
+/// a floor for is a tenant that signed: [`refuse_keyless`](Self::refuse_keyless)
+/// refuses to read it as one that signs nothing once its key is gone
+/// (S-KCHAINERASE). Neither is recorded in the database: a floor seeded at
+/// start ([`raise`](Self::raise)) knows no set until one is admitted at it.
 #[derive(Debug, Default)]
-pub struct EpochFloor(Mutex<HashMap<Uuid, i64>>);
+pub struct EpochFloor(Mutex<HashMap<Uuid, Floor>>);
+
+/// One tenant's floor: the highest epoch accepted, and the set accepted at
+/// it when this process verified one there.
+#[derive(Debug, Clone, Copy)]
+struct Floor {
+    epoch: i64,
+    set: Option<[u8; 32]>,
+}
 
 impl EpochFloor {
+    /// The map. A poisoned lock means a panic while holding it; the map it
+    /// guards is still a map of integers and digests, so taking it is safe,
+    /// and refusing to would turn one panic into a permanent refusal of
+    /// every attestation.
+    fn seen(&self) -> std::sync::MutexGuard<'_, HashMap<Uuid, Floor>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Accept `epoch` for `tenant_id` if it is not older than the floor, and
     /// raise the floor to it.
+    ///
+    /// For a reader that holds the epoch alone (api-gw's release). An epoch
+    /// above the floor forgets the set remembered at the old one; an equal
+    /// epoch keeps it.
     ///
     /// # Errors
     ///
     /// [`PolicySetError::Rollback`].
     pub fn admit(&self, tenant_id: Uuid, epoch: i64) -> Result<(), PolicySetError> {
-        // A poisoned lock means a panic while holding it; the map it guards is
-        // still a map of integers, so taking it is safe and refusing to would
-        // turn one panic into a permanent refusal of every attestation.
-        let mut seen = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let floor = seen.entry(tenant_id).or_insert(epoch);
-        check_floor(*floor, epoch)?;
-        *floor = epoch;
+        let mut seen = self.seen();
+        let floor = seen.entry(tenant_id).or_insert(Floor { epoch, set: None });
+        check_floor(floor.epoch, epoch)?;
+        if epoch > floor.epoch {
+            *floor = Floor { epoch, set: None };
+        }
         drop(seen);
         Ok(())
+    }
+
+    /// [`admit`](Self::admit) for a reader that verified the set: `set` is
+    /// its [`set_digest`]. At the epoch of the floor, a set other than the
+    /// one already accepted there is refused (S-FLOOREQ, 2026-12-12); the
+    /// same set again passes, as every attestation under it does.
+    ///
+    /// # Errors
+    ///
+    /// [`PolicySetError::Rollback`], or [`PolicySetError::EpochReused`].
+    pub fn admit_set(&self, tenant_id: Uuid, epoch: i64, set: [u8; 32]) -> Result<(), PolicySetError> {
+        let mut seen = self.seen();
+        let floor = seen.entry(tenant_id).or_insert(Floor { epoch, set: None });
+        check_floor(floor.epoch, epoch)?;
+        if epoch == floor.epoch && floor.set.is_some_and(|accepted| accepted != set) {
+            return Err(PolicySetError::EpochReused { epoch });
+        }
+        *floor = Floor { epoch, set: Some(set) };
+        drop(seen);
+        Ok(())
+    }
+
+    /// Refuse to read `tenant_id` as a tenant that signs nothing when this
+    /// process holds a floor for it (S-KCHAINERASE, 2026-12-12).
+    ///
+    /// A floor is only ever an epoch verified under the tenant's key, or one
+    /// recorded in the database after such a verification: the tenant had a
+    /// key, and a key is never removed but by the tenant's purge. A load
+    /// that finds no key for it is a key chain erased from the database.
+    ///
+    /// # Errors
+    ///
+    /// [`PolicySetError::KeyGone`], naming the floor.
+    pub fn refuse_keyless(&self, tenant_id: Uuid) -> Result<(), PolicySetError> {
+        let held = self.seen().get(&tenant_id).map(|f| f.epoch);
+        held.map_or(Ok(()), |floor| Err(PolicySetError::KeyGone { floor }))
     }
 
     /// Raise the floor of `tenant_id` to `epoch` when it is below.
@@ -736,9 +859,11 @@ impl EpochFloor {
     /// the database seeds at start (2026-10-06,
     /// [`crate::policy_set_store::seed_epoch_floor`]).
     pub fn raise(&self, tenant_id: Uuid, epoch: i64) {
-        let mut seen = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let floor = seen.entry(tenant_id).or_insert(epoch);
-        *floor = (*floor).max(epoch);
+        let mut seen = self.seen();
+        let floor = seen.entry(tenant_id).or_insert(Floor { epoch, set: None });
+        if epoch > floor.epoch {
+            *floor = Floor { epoch, set: None };
+        }
         drop(seen);
     }
 }
@@ -917,6 +1042,61 @@ mod tests {
         // Per tenant: another tenant's floor is not this one's.
         f.raise(Uuid::nil(), 20);
         f.admit(TENANT, 10).unwrap();
+    }
+
+    /// S-FLOOREQ (the core security audit of 2026-12-12): a set accepted
+    /// at an epoch is the only set accepted at it. The same set again
+    /// passes, as every attestation under it does; another set the tenant
+    /// signed at the same epoch, never put in force, is refused; a newer
+    /// epoch moves on with its own set.
+    #[test]
+    fn a_second_set_at_the_epoch_of_the_floor_is_refused() {
+        let in_force = set_digest(TENANT, 7, &[policy("prod", 0xAB)]).unwrap();
+        let mut weaker = policy("prod", 0xAB);
+        weaker.tcb_policy = "permissive".to_owned();
+        let dropped = set_digest(TENANT, 7, &[weaker]).unwrap();
+        assert_ne!(in_force, dropped);
+
+        let f = EpochFloor::default();
+        f.admit_set(TENANT, 7, in_force).unwrap();
+        f.admit_set(TENANT, 7, in_force).unwrap();
+        let refused = f.admit_set(TENANT, 7, dropped).unwrap_err();
+        assert_eq!(refused, PolicySetError::EpochReused { epoch: 7 });
+        assert!(refused.to_string().starts_with("policy-set epoch 7 "), "{refused}");
+        // Still refused after the refusal, and the set in force still passes.
+        assert!(f.admit_set(TENANT, 7, dropped).is_err());
+        f.admit_set(TENANT, 7, in_force).unwrap();
+        // A reader of the epoch alone passes at it and changes nothing.
+        f.admit(TENANT, 7).unwrap();
+        assert!(f.admit_set(TENANT, 7, dropped).is_err());
+        // The next epoch, with its own set; the old epoch is a rollback.
+        let next = set_digest(TENANT, 8, &[policy("prod", 0xAB)]).unwrap();
+        f.admit_set(TENANT, 8, next).unwrap();
+        assert_eq!(f.admit_set(TENANT, 7, in_force), Err(PolicySetError::Rollback { seen: 8, offered: 7 }));
+        // A floor seeded at start knows no set: the first one at it is taken.
+        let g = EpochFloor::default();
+        g.raise(TENANT, 7);
+        g.admit_set(TENANT, 7, dropped).unwrap();
+        assert!(g.admit_set(TENANT, 7, in_force).is_err());
+        // Per tenant.
+        g.admit_set(Uuid::nil(), 7, in_force).unwrap();
+    }
+
+    /// S-KCHAINERASE (the core security audit of 2026-12-12): a tenant this
+    /// process holds a floor for, admitted or seeded, signed; it is never
+    /// read as one that signs nothing. A tenant with no floor is.
+    #[test]
+    fn a_tenant_with_a_floor_is_never_read_as_keyless() {
+        let f = EpochFloor::default();
+        assert_eq!(f.refuse_keyless(TENANT), Ok(()));
+        f.admit_set(TENANT, 4, [0x11; 32]).unwrap();
+        let refused = f.refuse_keyless(TENANT).unwrap_err();
+        assert_eq!(refused, PolicySetError::KeyGone { floor: 4 });
+        assert!(refused.to_string().starts_with("policy-set epoch 4 "), "{refused}");
+        f.raise(Uuid::nil(), 2);
+        assert_eq!(f.refuse_keyless(Uuid::nil()), Err(PolicySetError::KeyGone { floor: 2 }));
+        let other = Uuid::from_u128(3);
+        assert_eq!(f.refuse_keyless(other), Ok(()));
     }
 
     #[test]

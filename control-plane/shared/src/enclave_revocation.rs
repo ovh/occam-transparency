@@ -17,10 +17,25 @@
 //!   through the two triggers on `enclaves`, the one `revocation_list` row the
 //!   revocation streams re-read and the `node_revocations` row that refuses
 //!   the node's next enrolment until an administrator reinstates it;
+//! - every agent certificate of the enclave not revoked yet, revoked with the
+//!   same reason and actor ([`REVOKE_CERTIFICATES`], S-ENCREVCERT,
+//!   2026-12-12), so the public lookup `/.well-known/revocations/
+//!   certificates/{serial}` answers `revoked` for them and a later `DELETE
+//!   /enclaves/{id}` keeps their rows (it deletes the unrevoked ones only);
+//!   until that day they stayed unrevoked, and that lookup answered
+//!   `not_listed` for a revoked enclave's certificates;
 //! - every Attestation Result the enclave still holds, unexpired, put on
 //!   `revocation_list` by its `jti`, so a Relying Party's lookup answers
 //!   `revoked` for it;
 //! - the revocation counter, by reason.
+//!
+//! The row, the certificates and the `jti` rows are one transaction since
+//! 2026-12-12 (S-LOW1212): until then the `jti` rows were a second statement
+//! after the row had committed, a failure of it was logged and never
+//! retried (a second revocation found the enclave revoked and did nothing),
+//! and the enclave's results stayed releasable until they expired. Now a
+//! failure of any of the three revokes nothing, and the caller's retry does
+//! all three.
 //!
 //! Until 2026-09-24 two routes revoked an enclave with two implementations,
 //! and the second wrote the status and nothing else: no reason, no `jti` on
@@ -234,6 +249,20 @@ pub const BLACKLIST_RESULTS: &str = concat!(
     "WHERE enclave_id = $1 AND jwt_jti IS NOT NULL AND jwt_expires_at > NOW()"
 );
 
+/// Every agent certificate of the enclave `$1` not revoked yet, revoked.
+///
+/// With the enclave's reason (`$2`, its Display form, which the CHECK on
+/// `agent_certificates.revoke_reason` admits for every
+/// [`RevocationReason`]) and who revoked (`$3`, cut to the column's 255
+/// characters so that no actor id refuses a revocation). `revoked_at IS
+/// NULL` keeps the first revocation of a certificate (a supersession, a CA
+/// compromise) as it was. S-ENCREVCERT (2026-12-12): `occam_api_gw` and
+/// `occam_enrollment` both hold UPDATE on `agent_certificates`.
+pub const REVOKE_CERTIFICATES: &str = concat!(
+    "UPDATE agent_certificates SET revoked_at = NOW(), revoke_reason = $2, revoked_by = left($3, 255) ",
+    "WHERE enclave_id = $1 AND revoked_at IS NULL"
+);
+
 /// A value of `auto_revoke_stale_after_secs` outside the bounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SettingOutOfRange(pub i64);
@@ -318,33 +347,40 @@ pub struct EnclaveRevocation<'a> {
 pub struct Revoked {
     /// The owner, as the UPDATE matched it.
     pub tenant_id: Uuid,
-    /// Results put on `revocation_list`, or `None` when that write failed.
+    /// Results put on `revocation_list`. Always `Some` since 2026-12-12
+    /// (S-LOW1212): the `jti` rows are written in the revocation's
+    /// transaction, and a failure of them revokes nothing. `None` meant that
+    /// write had failed after the enclave was revoked.
     pub results_blacklisted: Option<u64>,
 }
 
 /// Revoke an enclave once its caller's audit entry is stored.
 ///
-/// The row, then the outstanding results, then the counter. `Ok(None)` when
-/// the UPDATE matched nothing - not this owner's, already revoked, or, on
-/// [`Grounds::StaleTooLong`], no longer stale too long. A failure after the
-/// UPDATE is logged and reported in [`Revoked`], never undone: the enclave
-/// is revoked.
+/// In one transaction: the row, its agent certificates
+/// ([`REVOKE_CERTIFICATES`]), its outstanding results
+/// ([`BLACKLIST_RESULTS`]); then the counter. `Ok(None)` when the UPDATE
+/// matched nothing - not this owner's, already revoked, or, on
+/// [`Grounds::StaleTooLong`], no longer stale too long.
 ///
 /// # Errors
 ///
-/// The UPDATE's. Nothing was revoked.
+/// Any of the three statements', or the commit's. Nothing was revoked: the
+/// caller may revoke again (2026-12-12; until then a failure after the
+/// UPDATE was logged and left the enclave revoked with its results not
+/// listed).
 pub async fn revoke(db: &PgPool, r: &EnclaveRevocation<'_>) -> Result<Option<Revoked>, sqlx::Error> {
     // Display, not Debug: `{:?}` gives `AdminRevoked`, which the CHECK on
     // `revocation_list.reason` refuses through the trigger - how `POST
     // /enclaves/{id}/revoke` failed every time until 2026-09-19.
     let reason = r.reason.to_string();
+    let mut tx = db.begin().await?;
     let owner: Option<Uuid> = match r.grounds {
         Grounds::Requested => {
             sqlx::query_scalar::<_, Uuid>(REVOKE_ENCLAVE)
                 .bind(r.enclave_id)
                 .bind(&reason)
                 .bind(r.owner)
-                .fetch_optional(db)
+                .fetch_optional(&mut *tx)
                 .await?
         }
         Grounds::StaleTooLong { now } => {
@@ -353,60 +389,57 @@ pub async fn revoke(db: &PgPool, r: &EnclaveRevocation<'_>) -> Result<Option<Rev
                 .bind(&reason)
                 .bind(r.owner)
                 .bind(now)
-                .fetch_optional(db)
+                .fetch_optional(&mut *tx)
                 .await?
         }
     };
     let Some(tenant_id) = owner else {
+        // Nothing written: dropping the transaction rolls it back.
         return Ok(None);
     };
-    let results_blacklisted =
-        blacklist_outstanding_results(db, r.enclave_id, &reason, r.revoked_by, r.region).await;
+    let certificates = sqlx::query(REVOKE_CERTIFICATES)
+        .bind(r.enclave_id)
+        .bind(&reason)
+        .bind(r.revoked_by)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    let results_blacklisted = blacklist_outstanding_results(&mut tx, r.enclave_id, &reason, r.revoked_by, r.region).await?;
+    tx.commit().await?;
+    tracing::info!(
+        enclave_id = %r.enclave_id,
+        certificates_revoked = certificates,
+        jti_blacklisted = results_blacklisted,
+        "Revocation: the enclave, its agent certificates and its outstanding attestation results"
+    );
     // Reason only, never the enclave or the tenant: the series would be
     // unbounded and tenant-identifying.
     crate::metrics::record_revocation(&reason);
     Ok(Some(Revoked {
         tenant_id,
-        results_blacklisted,
+        results_blacklisted: Some(results_blacklisted),
     }))
 }
 
-/// [`BLACKLIST_RESULTS`] for one enclave.
+/// [`BLACKLIST_RESULTS`] for one enclave, on the revocation's connection.
 ///
 /// Only unexpired results: one past its `exp` is refused by any conforming
 /// verifier already, and listing it would grow the list for nothing.
 async fn blacklist_outstanding_results(
-    db: &PgPool,
+    conn: &mut sqlx::PgConnection,
     enclave_id: Uuid,
     reason: &str,
     revoked_by: &str,
     region: &str,
-) -> Option<u64> {
-    match sqlx::query(BLACKLIST_RESULTS)
+) -> Result<u64, sqlx::Error> {
+    sqlx::query(BLACKLIST_RESULTS)
         .bind(enclave_id)
         .bind(reason)
         .bind(revoked_by)
         .bind(region)
-        .execute(db)
+        .execute(conn)
         .await
-    {
-        Ok(done) => {
-            tracing::info!(
-                enclave_id = %enclave_id,
-                jti_blacklisted = done.rows_affected(),
-                "Revocation: outstanding attestation results blacklisted"
-            );
-            Some(done.rows_affected())
-        }
-        Err(e) => {
-            tracing::error!(
-                error = %e,
-                enclave_id = %enclave_id,
-                "Revocation: could not blacklist outstanding results; relying parties will trust them until they expire"
-            );
-            None
-        }
-    }
+        .map(|done| done.rows_affected())
 }
 
 /// One enclave [`DUE_STALE_ENCLAVES`] lists.
@@ -611,6 +644,162 @@ mod tests {
             assert!(held.is_superset(&set(needed)), "occam_api_gw on {table}: {held:?}, needs {needed:?}");
         }
         assert!(BLACKLIST_RESULTS.starts_with("INSERT INTO revocation_list "));
+        // S-ENCREVCERT: the certificates' UPDATE, by both roles that revoke
+        // (api-gw's routes, enrollment-svc's stale sweep).
+        assert!(REVOKE_CERTIFICATES.starts_with("UPDATE agent_certificates SET "));
+        for role in ["occam_api_gw", "occam_enrollment"] {
+            let held = granted(SCHEMA, role, "agent_certificates");
+            assert!(held.is_superset(&set(&["UPDATE"])), "{role} on agent_certificates: {held:?}");
+        }
+    }
+
+    /// The certificates' revocation writes the columns the CHECK
+    /// `agent_certificates_revocation_complete` requires together, and every
+    /// reason an enclave is revoked for is one `revoke_reason` admits.
+    #[test]
+    fn the_certificates_are_revoked_with_a_reason_their_check_admits() {
+        for part in ["revoked_at = NOW()", "revoke_reason = $2", "revoked_by = left($3, 255)", "revoked_at IS NULL"] {
+            assert!(REVOKE_CERTIFICATES.contains(part), "{REVOKE_CERTIFICATES} lacks {part}");
+        }
+        let table = crate::schema_fixture::create_table(SCHEMA, "agent_certificates");
+        for reason in [
+            RevocationReason::AdminRevoked,
+            RevocationReason::TcbOutOfDate,
+            RevocationReason::TcbRevoked,
+            RevocationReason::StaleHeartbeat,
+            RevocationReason::PolicyViolation,
+            RevocationReason::Superseded,
+        ] {
+            assert!(table.contains(&format!("'{reason}'::text")), "{reason} refused by agent_certificates");
+        }
+    }
+
+    /// S-ENCREVCERT and S-LOW1212 (2026-12-12) on a real PostgreSQL, as each
+    /// role that revokes: the enclave's unrevoked certificates are revoked
+    /// with it (an earlier revocation of one kept as it was), its result's
+    /// `jti` listed; and a `jti` write that fails revokes nothing - not the
+    /// row, not a certificate - so a second revocation does all of it.
+    ///
+    /// To watch it fail: `tools/watch-new-tests-fail.py --only S-ENCREVCERT:`
+    /// and `--only S-LOW1212:`.
+    #[tokio::test]
+    #[ignore = "pg_integration: needs OCCAM_TEST_DATABASE_URL (a superuser)"]
+    #[allow(clippy::too_many_lines, reason = "two roles, one path each, in order")]
+    async fn pg_integration_a_revocation_revokes_the_certificates_and_lists_the_results_or_nothing() {
+        use crate::service_identity::Service;
+        use crate::service_roles_fixture::{test_url, ScratchDb};
+        let Some(url) = test_url() else { return };
+        let db = ScratchDb::new(&url).await;
+        for (tag, service) in [(1_u8, Service::ApiGw), (2_u8, Service::EnrollmentSvc)] {
+            let tenant = Uuid::new_v4();
+            let s = tenant.simple().to_string();
+            sqlx::query(
+                "INSERT INTO tenants (id, name, home_region, encryption_key_ref, pki_ca_key_ref) \
+                 VALUES ($1, $2, 'GRA', $3, $4)",
+            )
+            .bind(tenant)
+            .bind(format!("t-{s}"))
+            .bind(format!("T_{s}_ENC"))
+            .bind(format!("T_{s}_PKI"))
+            .execute(&db.admin)
+            .await
+            .expect("the tenant");
+            let enclave = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO enclaves (id, tenant_id, node_id, region, tee_type, status, cert_expires_at) \
+                 VALUES ($1, $2, 'node-rev', 'GRA', 'SEV_SNP', 'verified', NOW() + INTERVAL '1 hour')",
+            )
+            .bind(enclave)
+            .bind(tenant)
+            .execute(&db.admin)
+            .await
+            .expect("an enclave");
+            for (serial, superseded) in [(1_u8, true), (2, false), (3, false)] {
+                sqlx::query(
+                    "INSERT INTO agent_certificates (serial, enclave_id, tenant_id, region, subject_dn, \
+                     not_before, not_after, revoked_at, revoke_reason, revoked_by) \
+                     VALUES ($1, $2, $3, 'GRA', 'CN=x', NOW(), NOW() + INTERVAL '4 hours', \
+                     CASE WHEN $4 THEN NOW() - INTERVAL '1 hour' END, CASE WHEN $4 THEN 'superseded' END, \
+                     CASE WHEN $4 THEN 'supersession' END)",
+                )
+                .bind(vec![tag, serial])
+                .bind(enclave)
+                .bind(tenant)
+                .bind(superseded)
+                .execute(&db.admin)
+                .await
+                .expect("a certificate");
+            }
+            let jti = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO attestation_records (enclave_id, tenant_id, result, tcb_status, tee_type, jwt_jti, jwt_expires_at) \
+                 VALUES ($1, $2, 'pass', 'UpToDate', 'SEV_SNP', $3, NOW() + INTERVAL '1 hour')",
+            )
+            .bind(enclave)
+            .bind(tenant)
+            .bind(jti)
+            .execute(&db.admin)
+            .await
+            .expect("a result");
+            let pool = db.pool_as(service).await;
+            let revocation = EnclaveRevocation {
+                enclave_id: enclave,
+                owner: tenant,
+                reason: RevocationReason::PolicyViolation,
+                grounds: Grounds::Requested,
+                revoked_by: "rev-test",
+                region: "GRA",
+            };
+            let state = |admin: PgPool| async move {
+                sqlx::query_as::<_, (String, i64, i64, i64)>(
+                    "SELECT (SELECT status FROM enclaves WHERE id = $1), \
+                     (SELECT count(*) FROM agent_certificates WHERE enclave_id = $1 AND revoked_at IS NULL), \
+                     (SELECT count(*) FROM agent_certificates WHERE enclave_id = $1 \
+                        AND revoke_reason = 'policy_violation' AND revoked_by = 'rev-test'), \
+                     (SELECT count(*) FROM revocation_list WHERE jti = $2)",
+                )
+                .bind(enclave)
+                .bind(jti)
+                .fetch_one(&admin)
+                .await
+                .expect("the state")
+            };
+
+            // The `jti` write refused: nothing of the revocation stands.
+            sqlx::query("ALTER TABLE revocation_list ADD CONSTRAINT s_low1212_no_jti CHECK (jti IS NULL) NOT VALID")
+                .execute(&db.admin)
+                .await
+                .expect("a CHECK that refuses the jti rows");
+            let refused = revoke(&pool, &revocation).await;
+            assert!(refused.is_err(), "{service:?}: the jti write was refused, yet {refused:?}");
+            assert_eq!(
+                state(db.admin.clone()).await,
+                ("verified".to_owned(), 2, 0, 0),
+                "{service:?}: a revocation whose jti write failed left something behind"
+            );
+            sqlx::query("ALTER TABLE revocation_list DROP CONSTRAINT s_low1212_no_jti")
+                .execute(&db.admin)
+                .await
+                .expect("the CHECK dropped");
+
+            // Again: all of it, the superseded certificate kept as it was.
+            let done = revoke(&pool, &revocation).await.expect("the revocation").expect("revoked");
+            assert_eq!(done.tenant_id, tenant);
+            assert_eq!(done.results_blacklisted, Some(1));
+            assert_eq!(
+                state(db.admin.clone()).await,
+                ("revoked".to_owned(), 0, 2, 1),
+                "{service:?}: the certificates or the jti of a revoked enclave"
+            );
+            let kept: String = sqlx::query_scalar("SELECT revoke_reason FROM agent_certificates WHERE serial = $1")
+                .bind(vec![tag, 1])
+                .fetch_one(&db.admin)
+                .await
+                .expect("the superseded certificate");
+            assert_eq!(kept, "superseded", "an earlier revocation of a certificate rewritten");
+            pool.close().await;
+        }
+        db.drop().await;
     }
 
     /// "Heard" is a row an agent moved: `enrolled` or `verified`, changed

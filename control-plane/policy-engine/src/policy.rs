@@ -454,6 +454,7 @@ impl<K: KmsClient> PolicyStore<K> {
     ///
     /// Returns `PolicyError::NotFound` if the policy does not exist.
     /// Returns `PolicyError::Internal` if KMS decryption fails.
+    #[allow(clippy::too_many_lines, reason = "the test store's rules in the evaluator's order")]
     pub async fn evaluate(
         &self,
         tenant_id: Uuid,
@@ -496,6 +497,18 @@ impl<K: KmsClient> PolicyStore<K> {
                 fail_reason: Some(
                     "Policy has neither MRENCLAVE nor MRSIGNER whitelist (fail-closed)".to_owned(),
                 ),
+                posture_compliance: None,
+            });
+        }
+
+        // S-TDXMROWNER: the production store's rule, by its one function.
+        if let Some(reason) =
+            occam_shared::policy_rules::tdx_signer_alone_refusal(result.tee_type, !mrenclave_whitelist.is_empty())
+        {
+            return Ok(PolicyResult {
+                pass: false,
+                policy_id,
+                fail_reason: Some(reason),
                 posture_compliance: None,
             });
         }
@@ -1064,16 +1077,20 @@ mod tests {
         let store = PolicyStore::new(MockKmsClient::new());
         let tenant = Uuid::new_v4();
 
+        // SEV-SNP: its MRSIGNER is the ID key's digest, which a key proves.
+        // A TDX result is never admitted on its MRSIGNER (MROWNER) alone,
+        // S-TDXMROWNER (`pg_store`'s `s_tdxmrowner_*` test).
         let mut spec = make_spec("empty-mrenclave");
+        spec.tee_types = vec![TeeType::SevSnp];
         spec.mrenclave_whitelist = vec![]; // Empty: must rely on MRSIGNER
         let req = CreatePolicyRequest { spec };
 
         let created = store.create(tenant, &req).await.unwrap();
-        let vr = make_passing_result();
+        let vr = VerificationResult { tee_type: TeeType::SevSnp, ..make_passing_result() };
         let result = store.evaluate(tenant, created.id, &vr).await.unwrap();
         assert!(result.pass, "should pass via MRSIGNER whitelist");
 
-        let mut vr_bad = make_passing_result();
+        let mut vr_bad = VerificationResult { tee_type: TeeType::SevSnp, ..make_passing_result() };
         vr_bad.mrsigner = m32(0xFF);
         let result = store.evaluate(tenant, created.id, &vr_bad).await.unwrap();
         assert!(!result.pass, "MRSIGNER mismatch must fail-closed");

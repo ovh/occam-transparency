@@ -282,6 +282,81 @@ impl AfterComposite {
     }
 }
 
+/// The refreshes of the inference gateway's API key list
+/// (`<image id>-ci-api-keys`) that failed in a row before it is removed
+/// (S-LOW1212, X-41e35486db, the core security audit of 2026-12-12; the
+/// user's decision of 2026-12-13): two, so the list a refresh could not
+/// claim again stays in force at most two intervals.
+const MAX_FAILED_API_KEY_LIST_REFRESHES: u32 = 2;
+
+/// The consecutive failed refreshes of each API key list of
+/// `OCCAM_REFRESH_SECRETS`, by path (S-LOW1212, X-41e35486db).
+///
+/// A failed refresh keeps the previous file in place, which is right for a
+/// join or network secret a reader is using; for the API key list it meant
+/// that a key the tenant removed stayed valid at the gateway, with no time
+/// limit, for as long as the refresh failed (the host dropping the agent's
+/// traffic, the release refused, the secret deleted). Now, after
+/// [`MAX_FAILED_API_KEY_LIST_REFRESHES`] failures in a row, the list is
+/// removed: `occam-ci-api-keys.path` sees it and removes the gateway's copy,
+/// and the gateway answers every request `503 api_keys_unavailable` until a
+/// refresh succeeds and writes the list again. Any other secret keeps its
+/// file. Pure: the caller removes the files it is handed.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct ApiKeyListBound {
+    /// Failed refreshes in a row, per list path; absent is none.
+    failures: std::collections::BTreeMap<String, u32>,
+}
+
+impl ApiKeyListBound {
+    /// Whether the secret stored as `name` is an inference gateway's API
+    /// key list, read by the one parser of stored names.
+    fn is_api_key_list(name: &str) -> bool {
+        matches!(
+            occam_shared::k8s_secret_signature::Kind::of_stored_name(name),
+            Some((_, occam_shared::k8s_secret_signature::Kind::CiApiKeys))
+        )
+    }
+
+    /// One refresh of `refreshed` (the `(name, path)` pairs claimed again)
+    /// came to `failed_paths`: the API key lists to remove now, each one
+    /// whose refresh failed [`MAX_FAILED_API_KEY_LIST_REFRESHES`] times in a
+    /// row or more (removed again while it keeps failing: a no-op once
+    /// gone). A list claimed again starts its count over.
+    fn record(&mut self, refreshed: &[(String, String)], failed_paths: &[String]) -> Vec<String> {
+        let mut remove = Vec::new();
+        for (name, path) in refreshed.iter().filter(|(name, _)| Self::is_api_key_list(name)) {
+            if failed_paths.iter().any(|p| p == path) {
+                let count = self.failures.entry(path.clone()).or_insert(0);
+                *count = count.saturating_add(1);
+                if *count >= MAX_FAILED_API_KEY_LIST_REFRESHES {
+                    tracing::error!(
+                        secret = %name,
+                        path = %path,
+                        failed_refreshes = *count,
+                        "the API key list could not be claimed again {MAX_FAILED_API_KEY_LIST_REFRESHES} times in a row: \
+                         removed, the gateway refuses every request (503) until a refresh succeeds (S-LOW1212)"
+                    );
+                    remove.push(path.clone());
+                }
+            } else {
+                self.failures.remove(path);
+            }
+        }
+        remove
+    }
+}
+
+/// Remove the API key list at `path`, as [`ApiKeyListBound::record`] says:
+/// a list already gone is no error.
+fn remove_api_key_list(path: &str) {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => tracing::error!(path = %path, error = %e, "the API key list could not be removed"),
+    }
+}
+
 /// When the secrets of `OCCAM_REFRESH_SECRETS` are claimed again (K8S-2,
 /// K8S-JOIN-04): every `every`, the first one `every` after the loop starts
 /// (the claim at start has just written them), never when none is
@@ -355,6 +430,8 @@ pub struct HeartbeatLoop {
     after_composite: AfterComposite,
     /// The secrets claimed again while the agent runs (K8S-2).
     secret_refresh: SecretRefresh,
+    /// The API key lists' failed refreshes in a row (S-LOW1212).
+    api_key_lists: ApiKeyListBound,
 }
 
 impl HeartbeatLoop {
@@ -394,6 +471,7 @@ impl HeartbeatLoop {
             composite_passed: AtomicBool::new(false),
             after_composite: AfterComposite::new(config_has_weights),
             secret_refresh,
+            api_key_lists: ApiKeyListBound::default(),
         }
     }
 
@@ -731,7 +809,9 @@ impl HeartbeatLoop {
     /// Step 2d of the loop (K8S-2, K8S-JOIN-04): claims the secrets of
     /// `OCCAM_REFRESH_SECRETS` again when [`SecretRefresh`] says so, with the
     /// claim at start's loop, each file replaced only when its bytes changed
-    /// and kept when its claim fails. Whether the agent stops: an
+    /// and kept when its claim fails, except an inference gateway's API key
+    /// list, removed at its second failed refresh in a row
+    /// ([`ApiKeyListBound`], S-LOW1212). Whether the agent stops: an
     /// attestation of the claim refused under a retired policy, the identity
     /// then cleared and the process told to stop, as the weights claim's
     /// refusal does (the agent then exits 77).
@@ -749,6 +829,11 @@ impl HeartbeatLoop {
         )
         .await;
         self.secret_refresh.record(std::time::Instant::now());
+        // S-LOW1212: an API key list not claimed again twice in a row is
+        // removed, the gateway then failing closed.
+        for path in self.api_key_lists.record(&self.config.refresh_secrets, &outcome.failed_paths) {
+            remove_api_key_list(&path);
+        }
         if outcome.failed > 0 {
             tracing::warn!(
                 failed = outcome.failed,
@@ -2042,14 +2127,27 @@ mod tests {
     /// refreshed every second (below the configuration's bound: the
     /// interval is set on the configuration itself).
     async fn refreshing_loop(stub: &Stub, dir: &std::path::Path, der: Vec<u8>) -> (HeartbeatLoop, watch::Receiver<bool>) {
+        refreshing_loop_of(stub, dir, der, &[]).await
+    }
+
+    /// [`refreshing_loop`], with the `(name, file)` pairs of `more` refreshed
+    /// beside the join secret, each file in `dir`.
+    async fn refreshing_loop_of(
+        stub: &Stub,
+        dir: &std::path::Path,
+        der: Vec<u8>,
+        more: &[(&str, &str)],
+    ) -> (HeartbeatLoop, watch::Receiver<bool>) {
         let mut config = crate::test_http::agent_config(&stub.url);
         let pair = (JOIN_NAME.to_owned(), dir.join("k8s-join").to_string_lossy().into_owned());
         // A secret claimed at start and never refreshed (an image's disk
         // key): the loop must leave it alone (the review of 2026-10-20 found
         // `config.secrets` handed to the refresh green on every test).
         let root_key = (ROOT_KEY_NAME.to_owned(), dir.join("root-key").to_string_lossy().into_owned());
-        config.secrets = vec![root_key, pair.clone()];
-        config.refresh_secrets = vec![pair];
+        let more: Vec<(String, String)> =
+            more.iter().map(|(name, file)| ((*name).to_owned(), dir.join(file).to_string_lossy().into_owned())).collect();
+        config.secrets = [vec![root_key, pair.clone()], more.clone()].concat();
+        config.refresh_secrets = [vec![pair], more].concat();
         config.secret_refresh_secs = 1;
         config.k8s_secrets = Arc::new(crate::k8s_secret::test_support::guard("abcdef012345"));
         let http = reqwest::Client::new();
@@ -2146,6 +2244,70 @@ mod tests {
         assert_eq!(attests, 3, "{:?}", stub.asked());
         assert!(releases(&stub).is_empty(), "{:?}", stub.asked());
         assert_eq!(std::fs::read(&file).expect("kept"), b"join v0");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- S-LOW1212 (2026-12-13): the API key list's bound --------------
+
+    const CI_NAME: &str = "abcdef012345-ci-api-keys";
+
+    /// An API key list is removed at its second failed refresh in a row and
+    /// at each one after; a refresh that succeeds starts the count over; a
+    /// join secret that fails as often is never handed back, nor a list that
+    /// is not in the refresh.
+    #[test]
+    fn s_low1212_an_api_key_list_is_removed_after_two_failed_refreshes_in_a_row() {
+        let refreshed = vec![
+            (JOIN_NAME.to_owned(), "/run/occam/secrets/k8s-join".to_owned()),
+            (CI_NAME.to_owned(), "/run/occam/secrets/ci-api-keys".to_owned()),
+        ];
+        let both: Vec<String> = refreshed.iter().map(|(_, p)| p.clone()).collect();
+        let list = vec!["/run/occam/secrets/ci-api-keys".to_owned()];
+        let mut bound = ApiKeyListBound::default();
+        assert!(bound.record(&refreshed, &both).is_empty(), "removed at the first failure");
+        assert_eq!(bound.record(&refreshed, &both), list, "kept at the second failure in a row");
+        assert_eq!(bound.record(&refreshed, &both), list, "kept at the third");
+        assert!(bound.record(&refreshed, &[]).is_empty(), "removed after a refresh that succeeded");
+        assert!(bound.record(&refreshed, &both).is_empty(), "the count not started over by a success");
+        assert_eq!(bound.record(&refreshed, &both), list);
+        let join_only = vec![refreshed[0].clone()];
+        let mut joins = ApiKeyListBound::default();
+        for _ in 0..4 {
+            assert!(joins.record(&join_only, &both).is_empty(), "a join secret removed");
+        }
+    }
+
+    /// The real loop, its releases failing (503) at every refresh: the API
+    /// key list claimed at start is removed once two refreshes in a row
+    /// failed, so the gateway fails closed; the join secret beside it, which
+    /// failed as often, keeps its file.
+    ///
+    /// To watch it fail: `tools/watch-new-tests-fail.py --only S-LOW1212:`.
+    #[tokio::test]
+    async fn s_low1212_the_real_loop_removes_an_api_key_list_it_cannot_claim_again() {
+        let (der, _point) = encryption_key();
+        let heartbeat = serde_json::to_string(&HeartbeatResponse { ok: true, next_attest_in_secs: 1 }).expect("serialises");
+        let stub = serve(vec![
+            ("/v1/heartbeat", "200 OK", heartbeat),
+            ("/v1/nonce", "200 OK", crate::test_http::attestation_nonce()),
+            ("/v1/attest", "200 OK", passing()),
+            ("/v1/secrets/", "503 Service Unavailable", "{}".to_owned()),
+        ])
+        .await;
+        let dir = scratch("s-low1212-cikeys");
+        let (join, list) = (dir.join("k8s-join"), dir.join("ci-api-keys"));
+        crate::write_secret_file(&join.to_string_lossy(), b"join v0").expect("the claim at start");
+        crate::write_secret_file(&list.to_string_lossy(), b"the list claimed at start\n").expect("the claim at start");
+        let (mut looped, stop) = refreshing_loop_of(&stub, &dir, der, &[(CI_NAME, "ci-api-keys")]).await;
+        run_for(&mut looped, &stop, 6).await;
+        let claims = releases(&stub);
+        assert!(
+            claims.iter().filter(|p| p.contains(CI_NAME)).count() >= 2,
+            "fewer than two refreshes of the list: {:?}",
+            stub.asked()
+        );
+        assert!(!list.exists(), "the API key list kept after two failed refreshes in a row");
+        assert_eq!(std::fs::read(&join).expect("the join secret kept"), b"join v0");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

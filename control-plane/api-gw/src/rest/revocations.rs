@@ -89,7 +89,9 @@
 //! are bounded ([`STREAM_LIMITS`]: [`StreamSlots`]): 512 in all, 16 a
 //! tenant's bearer holders may open, 4 per enclave for agents (one is enough,
 //! the others cover a reconnection whose old connection the server has not
-//! seen close yet). One more is answered `429` with `Retry-After` (30 s), and
+//! seen close yet), and 256, half the replica's, for one tenant's agents
+//! together (S-LOW1212, F-bf6e8f6fd0 of the audit of 2026-12-12: until then
+//! one tenant's 128 enclaves could hold every place of a replica). One more is answered `429` with `Retry-After` (30 s), and
 //! a stream ends when the credential that opened it expires (a bearer's
 //! `exp`, an agent certificate's `notAfter`) or after
 //! [`MAX_STREAM_LIFETIME`], whichever comes first: until then a stream
@@ -252,6 +254,9 @@ pub struct StreamLimits {
     pub per_tenant: usize,
     /// The streams of one enclave's agent.
     pub per_enclave: usize,
+    /// The streams of one tenant's agents together (S-LOW1212): one
+    /// tenant's fleet never holds more than this share of `global`.
+    pub per_tenant_agents: usize,
 }
 
 /// The bounds in force: see the module documentation.
@@ -259,6 +264,7 @@ pub const STREAM_LIMITS: StreamLimits = StreamLimits {
     global: 512,
     per_tenant: 16,
     per_enclave: 4,
+    per_tenant_agents: 256,
 };
 
 /// The open streams of this replica, counted against [`StreamLimits`]
@@ -274,6 +280,7 @@ struct SlotCounts {
     open: usize,
     tenants: HashMap<Uuid, usize>,
     enclaves: HashMap<Uuid, usize>,
+    tenant_agents: HashMap<Uuid, usize>,
 }
 
 impl Default for StreamSlots {
@@ -316,12 +323,17 @@ impl StreamSlots {
                 }
                 *n += 1;
             }
-            StreamScope::Enclave { enclave_id, .. } => {
+            StreamScope::Enclave { tenant_id, enclave_id } => {
+                let fleet = counts.tenant_agents.get(&tenant_id).copied().unwrap_or(0);
+                if fleet >= self.limits.per_tenant_agents {
+                    return None;
+                }
                 let n = counts.enclaves.entry(enclave_id).or_insert(0);
                 if *n >= self.limits.per_enclave {
                     return None;
                 }
                 *n += 1;
+                *counts.tenant_agents.entry(tenant_id).or_insert(0) += 1;
             }
         }
         counts.open += 1;
@@ -348,10 +360,18 @@ impl Drop for StreamSlot {
 /// Give one stream of `scope` back to `counts`.
 fn release(counts: &mut SlotCounts, scope: StreamScope) {
     counts.open = counts.open.saturating_sub(1);
+    if let StreamScope::Enclave { tenant_id, .. } = scope {
+        give_back(&mut counts.tenant_agents, tenant_id);
+    }
     let (map, key) = match scope {
         StreamScope::Tenant(tenant) => (&mut counts.tenants, tenant),
         StreamScope::Enclave { enclave_id, .. } => (&mut counts.enclaves, enclave_id),
     };
+    give_back(map, key);
+}
+
+/// One less under `key` in `map`, the key dropped at zero.
+fn give_back(map: &mut HashMap<Uuid, usize>, key: Uuid) {
     if let Some(n) = map.get_mut(&key) {
         *n = n.saturating_sub(1);
         if *n == 0 {
@@ -2206,12 +2226,16 @@ mod stream_bound_tests {
             global: 4,
             per_tenant: 2,
             per_enclave: 1,
+            per_tenant_agents: 3,
         }))
     }
 
     #[test]
     fn the_limits_in_force_are_the_documented_ones() {
-        assert_eq!(STREAM_LIMITS, StreamLimits { global: 512, per_tenant: 16, per_enclave: 4 });
+        assert_eq!(
+            STREAM_LIMITS,
+            StreamLimits { global: 512, per_tenant: 16, per_enclave: 4, per_tenant_agents: 256 }
+        );
         assert_eq!(MAX_STREAM_LIFETIME, Duration::from_secs(900));
         assert_eq!(STREAM_RETRY_AFTER_SECS, 30);
     }
@@ -2238,6 +2262,40 @@ mod stream_bound_tests {
         drop((b, e, again));
         assert_eq!(slots.open(), 0);
         assert!(slots.try_open(enclave).is_some(), "the enclave's slot was not given back");
+    }
+
+    /// S-LOW1212 (F-bf6e8f6fd0 of the audit of 2026-12-12): one tenant's
+    /// agents together hold at most `per_tenant_agents` streams, so another
+    /// tenant's agent still gets one; a slot given back counts again.
+    #[test]
+    fn one_tenants_agents_cannot_take_every_stream_of_the_replica() {
+        let slots = Arc::new(StreamSlots::with_limits(StreamLimits {
+            global: 8,
+            per_tenant: 2,
+            per_enclave: 4,
+            per_tenant_agents: 3,
+        }));
+        let fleet: Vec<_> = (1..=3_u128)
+            .map(|e| {
+                slots
+                    .try_open(StreamScope::Enclave { tenant_id: TENANT, enclave_id: Uuid::from_u128(e) })
+                    .expect("within the tenant's share")
+            })
+            .collect();
+        assert!(
+            slots.try_open(StreamScope::Enclave { tenant_id: TENANT, enclave_id: Uuid::from_u128(4) }).is_none(),
+            "a fourth enclave of the same tenant beyond its share"
+        );
+        let other = slots
+            .try_open(StreamScope::Enclave { tenant_id: Uuid::from_u128(0xB5), enclave_id: Uuid::from_u128(5) })
+            .expect("another tenant's agent");
+        drop(fleet);
+        assert_eq!(slots.open(), 1);
+        let again = slots
+            .try_open(StreamScope::Enclave { tenant_id: TENANT, enclave_id: Uuid::from_u128(4) })
+            .expect("the tenant's slots were given back");
+        drop((other, again));
+        assert_eq!(slots.open(), 0);
     }
 
     #[test]

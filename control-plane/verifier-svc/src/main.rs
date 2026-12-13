@@ -631,8 +631,9 @@ impl<A: nras::GpuRoute, B: nras::GpuRoute> nras::GpuRoute for SelectedRoute<'_, 
 /// without a genuine quote whose collateral is current, and sees which
 /// verifier each type reaches (B300-03, 2026-10-12; B300-13, 2026-10-14).
 ///
-/// The guards come first, in this order: a request with no `user_data`
-/// ([`binds_nothing`]); `co_attestation` without `gpu_nonce` or the reverse
+/// The guards come first, in this order: a quote larger than any genuine
+/// one ([`quote_too_large`], S-QUOTESIZE, 2026-12-12); a request with no
+/// `user_data` ([`binds_nothing`]); `co_attestation` without `gpu_nonce` or the reverse
 /// ([`evidence_halves_apart`]); GPU evidence under a type that is not a
 /// composite ([`gpu_evidence_not_admitted`]), refused rather than ignored,
 /// which the SEV-SNP and TDX arms did with a bundle until B300-03. Then:
@@ -649,6 +650,7 @@ async fn verify_with<S: QuoteVerifier, T: QuoteVerifier, G: nras::GpuRoute>(
     ctx: &VerifyContext,
 ) -> Result<VerificationResult, AttestationError> {
     match req.tee_type {
+        _ if quote_too_large(req) => Err(quote_too_large_refused(req.quote.len())),
         _ if binds_nothing(req) => Err(empty_user_data_refused()),
         _ if evidence_halves_apart(req) => Err(evidence_halves_refused()),
         tee if carries_gpu_evidence(req) && !occam_shared::gpu_evidence::admits_gpu_evidence(tee) => {
@@ -1466,6 +1468,39 @@ fn gpu_alone_refused(tee_type: TeeType) -> AttestationError {
         reason: format!(
             "{tee_type} alone is not attested: a GPU report binds no nonce of this service; \
              send it inside a co-attestation (SEV_SNP_WITH_NVIDIA_GPU or TDX_WITH_NVIDIA_GPU)"
+        ),
+    }
+}
+
+/// The largest quote `/verify` reads, in bytes (S-QUOTESIZE, the core
+/// security audit of 2026-12-12).
+///
+/// The route's body may reach axum's 2 MiB, and a TDX quote's certification
+/// data was bounded only by the quote's end, so an enrolled agent could hand
+/// the certificate parser a PCK "leaf" of hundreds of kilobytes before any
+/// signature was checked, a cost that grows faster than its size. Measured
+/// with Python on 2026-12-12 on every genuine quote and report in
+/// `tests/fixtures/`: the TDX quotes are 4974 to 5243 bytes (versions 4 and
+/// 5, the live Xeon 6527P's 5243), the SEV-SNP reports 1184. 32 KiB is six
+/// times the largest; `qe_cert_data::MAX_CERTIFICATION_DATA_LEN` bounds the
+/// certification data inside it. api-gw's `/v1/attest` is not changed: its
+/// refusals are recorded attestations with frozen audit bytes, and this
+/// bound, one hop later, refuses the same quotes before they are parsed.
+const MAX_QUOTE_LEN: usize = 32 * 1024;
+
+/// Whether a `/verify` request's quote is larger than [`MAX_QUOTE_LEN`].
+const fn quote_too_large(req: &VerifyRequest) -> bool {
+    req.quote.len() > MAX_QUOTE_LEN
+}
+
+/// The refusal of a `/verify` request whose quote is larger than
+/// [`MAX_QUOTE_LEN`], before any verifier reads it.
+fn quote_too_large_refused(len: usize) -> AttestationError {
+    AttestationError::QuoteVerificationFailed {
+        enclave_id: Uuid::nil(),
+        reason: format!(
+            "the quote is {len} bytes, more than the {MAX_QUOTE_LEN} this verifier reads \
+             (a genuine quote is under 6 KiB)"
         ),
     }
 }
@@ -2745,6 +2780,39 @@ mod composite_tests {
             assert!(snp.asked().is_empty(), "{t}: the SEV-SNP verifier was asked");
             assert!(tdx.asked().is_empty(), "{t}: the TDX verifier was asked");
             assert_eq!(gpu.transport().attests(), 0, "{t}: NRAS was asked");
+        }
+    }
+
+    /// S-QUOTESIZE (core security audit of 2026-12-12): a quote larger than
+    /// [`MAX_QUOTE_LEN`] is refused before any verifier reads it, under every
+    /// type; one at the bound reaches its verifier, and so does each genuine
+    /// TDX quote of `tests/fixtures/intel/` (5243 bytes the largest).
+    #[tokio::test]
+    async fn s_quotesize_a_quote_past_the_bound_reaches_no_verifier() {
+        const GENUINE: [&[u8]; 3] = [
+            include_bytes!("../tests/fixtures/intel/live/tdx-quote-v4-gnr-6527p.dat"),
+            include_bytes!("../tests/fixtures/intel/v5/tdx-quote-v5-emr.dat"),
+            include_bytes!("../tests/fixtures/intel/pcs/tdx-quote-v4-spr-e4.dat"),
+        ];
+        for tee in ["SEV_SNP", "TDX", "SEV_SNP_WITH_NVIDIA_GPU", "TDX_WITH_NVIDIA_GPU"] {
+            let snp = Answers::new(TeeType::SevSnp);
+            let tdx = Answers::new(TeeType::Tdx);
+            let gpu = idle_nras();
+            let mut req = request(tee, &[7; 64], None);
+            req.quote = vec![0; MAX_QUOTE_LEN + 1];
+            let got = verify_with(&snp, &tdx, &gpu, &req, &ctx()).await;
+            let Err(AttestationError::QuoteVerificationFailed { reason, .. }) = got else {
+                panic!("{tee}: an oversized quote was not refused: {got:?}");
+            };
+            assert!(reason.contains("more than"), "{tee}: {reason}");
+            assert!(snp.asked().is_empty() && tdx.asked().is_empty(), "{tee}: a verifier was asked");
+
+            for quote in GENUINE.iter().map(|q| q.to_vec()).chain([vec![0; MAX_QUOTE_LEN]]) {
+                req.quote = quote;
+                verify_with(&snp, &tdx, &gpu, &req, &ctx())
+                    .await
+                    .unwrap_or_else(|e| panic!("{tee}: a quote within the bound was refused: {e}"));
+            }
         }
     }
 

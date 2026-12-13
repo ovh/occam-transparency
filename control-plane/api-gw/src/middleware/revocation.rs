@@ -271,6 +271,14 @@ enum Lookup {
     Unavailable,
 }
 
+/// The enclave's status and whether its tenant is serving: `active`, the
+/// rule of `tenant_ctx`'s `tenant_is_serving`. One bind, the enclave. A LEFT
+/// JOIN, so an enclave whose tenant row is missing is found and refused (its
+/// tenant is not `active`), not answered `Unknown`. `occam_api_gw` holds
+/// SELECT on both tables.
+const ADMISSION_LOOKUP: &str = "SELECT e.status, COALESCE(t.status = 'active', false) \
+     FROM enclaves e LEFT JOIN tenants t ON t.id = e.tenant_id WHERE e.id = $1";
+
 /// The one place this product asks whether an enclave is revoked on the
 /// authentication path.
 ///
@@ -278,14 +286,26 @@ enum Lookup {
 /// its own statement; this is the admission decision. Adding a second one is
 /// how the two come to disagree - see the `cert_lifetime` entry in CLAUDE.md
 /// for what that costs.
+///
+/// An enclave of a tenant that is not `active` is refused like a revoked
+/// one (S-LOW1212, 2026-12-12): a tenant's deletion revokes its enclaves one
+/// by one and counts, without undoing the deletion, the ones it could not
+/// revoke; until that day such an enclave's agent went on attesting and
+/// releasing its deleted tenant's secrets. The 2026-12-12 fix refused only
+/// `deleted`; since 2026-12-13 (the user's decision) every status but
+/// `active` is refused, `suspended` and `pending_deletion` (which no code
+/// writes) included, the same rule as the tenant API's `tenant_ctx`.
 async fn lookup(db: &PgPool, enclave_id: Uuid) -> Lookup {
-    let query = sqlx::query_scalar::<_, String>("SELECT status FROM enclaves WHERE id = $1")
+    let query = sqlx::query_as::<_, (String, bool)>(ADMISSION_LOOKUP)
         .bind(enclave_id)
         .fetch_optional(db);
 
     match tokio::time::timeout(LOOKUP_TIMEOUT, query).await {
-        Ok(Ok(Some(status))) => {
+        Ok(Ok(Some((status, tenant_serving)))) => {
             if status == REVOKED_STATUS {
+                Lookup::Revoked
+            } else if !tenant_serving {
+                warn!(%enclave_id, "the enclave's tenant is not active: refused as revoked");
                 Lookup::Revoked
             } else {
                 Lookup::Active
@@ -977,6 +997,70 @@ mod tests {
             1,
             "expired entries are dropped before the insert, for either key type"
         );
+    }
+
+    /// S-LOW1212 (2026-12-12, widened 2026-12-13), as `occam_api_gw`: an
+    /// enclave not revoked is admitted while its tenant is `active` only,
+    /// refused once its tenant is `suspended`, `pending_deletion` or
+    /// `deleted`, admitted again when it is `active` again, and a revoked one
+    /// stays refused.
+    ///
+    /// To watch it fail: `tools/watch-new-tests-fail.py --only S-LOW1212:`.
+    #[tokio::test]
+    #[ignore = "pg_integration: needs OCCAM_TEST_DATABASE_URL (a superuser)"]
+    async fn pg_integration_an_agent_of_a_tenant_not_active_is_refused() {
+        use occam_shared::service_identity::Service;
+        use occam_shared::service_roles_fixture::{test_url, ScratchDb};
+        let Some(url) = test_url() else { return };
+        let db = ScratchDb::new(&url).await;
+        let tenant = Uuid::new_v4();
+        let s = tenant.simple().to_string();
+        sqlx::query(
+            "INSERT INTO tenants (id, name, home_region, encryption_key_ref, pki_ca_key_ref) \
+             VALUES ($1, $2, 'GRA', $3, $4)",
+        )
+        .bind(tenant)
+        .bind(format!("t-{s}"))
+        .bind(format!("T_{s}_ENC"))
+        .bind(format!("T_{s}_PKI"))
+        .execute(&db.admin)
+        .await
+        .expect("the tenant");
+        let (live, revoked) = (Uuid::new_v4(), Uuid::new_v4());
+        for (id, node, status) in [(live, "node-live", "verified"), (revoked, "node-revoked", "revoked")] {
+            sqlx::query(
+                "INSERT INTO enclaves (id, tenant_id, node_id, region, tee_type, status, cert_expires_at) \
+                 VALUES ($1, $2, $3, 'GRA', 'SEV_SNP', $4, NOW() + INTERVAL '1 hour')",
+            )
+            .bind(id)
+            .bind(tenant)
+            .bind(node)
+            .bind(status)
+            .execute(&db.admin)
+            .await
+            .expect("an enclave");
+        }
+        let pool = db.pool_as(Service::ApiGw).await;
+        assert_eq!(lookup(&pool, live).await, Lookup::Active);
+        assert_eq!(lookup(&pool, revoked).await, Lookup::Revoked);
+        assert_eq!(lookup(&pool, Uuid::new_v4()).await, Lookup::Unknown);
+        for (status, expected) in [
+            ("suspended", Lookup::Revoked),
+            ("pending_deletion", Lookup::Revoked),
+            ("deleted", Lookup::Revoked),
+            ("active", Lookup::Active),
+        ] {
+            sqlx::query("UPDATE tenants SET status = $2 WHERE id = $1")
+                .bind(tenant)
+                .bind(status)
+                .execute(&db.admin)
+                .await
+                .expect("the tenant's status");
+            assert_eq!(lookup(&pool, live).await, expected, "an enclave of a {status} tenant");
+            assert_eq!(lookup(&pool, revoked).await, Lookup::Revoked);
+        }
+        pool.close().await;
+        db.drop().await;
     }
 
     /// The presentation mark is written once, on the certificate admitted,

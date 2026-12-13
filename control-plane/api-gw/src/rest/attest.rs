@@ -21,8 +21,9 @@
 //! nothing recorded, nothing audited), then bound: the quote must commit to
 //! the evidence through `gpu_binding::attest_user_data_with_gpu`
 //! (`expected_binding`). The steps, in order: the identity, the Relying
-//! Party nonce, the GPU evidence, the server nonce spent, the key, the
-//! binding, the enclave, then the verifier unless decided before it
+//! Party nonce, the declared binding (S-NONCEROW, `declared_binding`), the
+//! GPU evidence, the server nonce spent, the key, the binding, the enclave,
+//! then the verifier unless decided before it
 //! (`decided_before_the_verifier`). Only the two composite types admit
 //! evidence, and since B300-13 (2026-10-14) verifier-svc verifies it: the
 //! CPU quote, then the GPUs by NVIDIA's NRAS (route A), whose refusal's
@@ -113,6 +114,19 @@ pub fn result_ttl_secs(policy_ttl: Option<i32>) -> u32 {
     })
 }
 
+/// The lifetime a signed decision was issued under, in the form
+/// [`result_ttl_secs`] takes (S-EVALROW2, 2026-12-12): the deciding policy's
+/// `attestation_ttl_secs` as the tenant signed it, which policy-engine read
+/// from the verified policy and carried in
+/// `SignedPolicyOutcome::attestation_ttl_secs`. `None` when the answer
+/// carried none. A value no `i32` holds is a value above a day, and
+/// [`result_ttl_secs`] clamps it to a day as it clamps a row's.
+#[must_use]
+#[allow(clippy::single_option_map, reason = "the handler's arm and its tests name the Option, the absence being the old answer")]
+fn signed_policy_ttl(signed_ttl: Option<u32>) -> Option<i32> {
+    signed_ttl.map(|t| i32::try_from(t).unwrap_or(i32::MAX))
+}
+
 /// `policies.attestation_ttl_secs` of the policy that decided, if one did.
 ///
 /// Scoped to the tenant, like every other read on this path. `Ok(None)`
@@ -123,12 +137,16 @@ pub fn result_ttl_secs(policy_ttl: Option<i32>) -> u32 {
 /// that asked for a minute got a result living the default hour, its
 /// shorter revocation window silently lost.
 ///
-/// On the signed path this reads the stored row after `policy-engine` has
-/// verified the signed set that contains it, so the value is the one the
-/// tenant signed unless the row is rewritten between the two reads - and a
-/// rewritten row fails the signature at the very next attestation. Carrying
-/// the TTL in `SignedPolicyOutcome` would close that interval; it is a change
-/// to `occam_shared::types` and `policy-engine`, not made here.
+/// The unsigned path's read. A signed decision does not come here
+/// (S-EVALROW2, the core security audit of 2026-12-12): its lifetime is the
+/// one the tenant signed, which policy-engine reads from the verified policy
+/// and carries in `SignedPolicyOutcome::attestation_ttl_secs`
+/// ([`signed_policy_ttl`]). Until then the signed path read this row again
+/// after the set was verified, and a database that answered this statement
+/// otherwise than the signed-set loader's (a view keyed on the statement, a
+/// row rewritten between the two reads) gave the result a lifetime the
+/// tenant never signed, up to a day. Only an answer without the field (a
+/// policy-engine older than that fix, during a roll-out) still reads the row.
 async fn governing_policy_ttl(state: &AppState, tenant_id: Uuid, policy_id: Uuid) -> Result<Option<i32>, sqlx::Error> {
     if policy_id.is_nil() {
         return Ok(None);
@@ -190,6 +208,17 @@ pub struct AttestRequest {
     /// signed into the result as sent.
     #[serde(default)]
     pub nonce: Option<String>,
+    /// The binding the quote commits to (S-NONCEROW, the user's decision of
+    /// 2026-12-13): absent or 1, binding v1, `SHA256(server_nonce ‖
+    /// enclave_id)`, which leaves `nonce` out of what the hardware signs; 2,
+    /// binding v2 (`occam_shared::attest_binding::with_relying_party_nonce`),
+    /// which commits the quote to `nonce` too. Sent 2 by an agent that relays
+    /// a Relying Party nonce, absent otherwise. Judged before the server nonce
+    /// is spent ([`declared_binding`]): v2 without `nonce`, an unknown value,
+    /// and v1 with `nonce` under `OCCAM_UNBOUND_RP_NONCE=refuse` are refused
+    /// 400. Only a v2 result says `eat_nonce_bound`.
+    #[serde(default)]
+    pub binding_version: Option<u8>,
     /// The enclave's encryption public key, uncompressed SEC1 P-256,
     /// base64url - the key it generated at enrolment.
     ///
@@ -320,6 +349,31 @@ fn relying_party_nonce_refusal(req: &AttestRequest) -> Option<axum::response::Re
     ))
 }
 
+/// The binding a request's quote commits to, judged before the server nonce
+/// is spent (S-NONCEROW): `occam_shared::attest_binding::declared` of its
+/// `binding_version`, whether it carries a Relying Party nonce, and the
+/// deployment's `OCCAM_UNBOUND_RP_NONCE`. A refusal is a 400
+/// `OCCAM_ERR_014` with the binding's sentence, nothing spent, recorded or
+/// audited (no attestation took place), like [`relying_party_nonce_refusal`].
+fn declared_binding(
+    req: &AttestRequest,
+    unbound: occam_shared::attest_binding::UnboundNonce,
+) -> Result<occam_shared::attest_binding::Binding, Box<axum::response::Response>> {
+    occam_shared::attest_binding::declared(req.binding_version, req.nonce.is_some(), unbound).map_err(|refused| {
+        tracing::warn!(
+            enclave_id = %req.enclave_id,
+            binding_version = ?req.binding_version,
+            refusal = ?refused,
+            "attest: refused the declared binding before spending the nonce"
+        );
+        Box::new(error_response(
+            StatusCode::BAD_REQUEST,
+            OccamErrorCode::ValidationFailed,
+            refused.sentence(),
+        ))
+    })
+}
+
 /// The body `POST /v1/attest` sends verifier-svc's `/verify`: the quote, the
 /// TEE type, the binding this service computed (`expected_binding`, never the
 /// caller's `user_data`), the tenant and the enclave. A function since
@@ -425,6 +479,29 @@ fn expected_binding(
         )),
         (Some(_), None) => Err(BindingRefusal::Evidence(occam_shared::gpu_evidence::Refusal::KeyMissing)),
     }
+}
+
+/// [`expected_binding`] under the binding the request declared (S-NONCEROW):
+/// binding v1's block unchanged, or under binding v2 the same block with its
+/// head replaced by `attest_binding::with_relying_party_nonce` over the
+/// request's Relying Party nonce (`attest_binding::bind`, the function the
+/// agent builds its quote with). A sister of [`expected_binding`], whose tests
+/// keep its signature and its bytes.
+fn expected_binding_under(
+    binding: occam_shared::attest_binding::Binding,
+    req: &AttestRequest,
+    key: Option<&[u8]>,
+    gpu: Option<&occam_shared::gpu_evidence::Checked>,
+) -> Result<[u8; 64], BindingRefusal> {
+    expected_binding(req, key, gpu).map(|block| {
+        occam_shared::attest_binding::bind(
+            binding,
+            block,
+            req.server_nonce.as_bytes(),
+            req.enclave_id,
+            req.nonce.as_deref(),
+        )
+    })
 }
 
 /// Why [`expected_binding`] computes no binding.
@@ -759,6 +836,15 @@ async fn attest_handler(
         return refused;
     }
 
+    // The binding the quote commits to (S-NONCEROW): v2 puts the Relying
+    // Party nonce in what the hardware signs. Judged before the server nonce
+    // is spent; a v1 request carrying a Relying Party nonce is refused once
+    // the deployment sets OCCAM_UNBOUND_RP_NONCE=refuse.
+    let binding = match declared_binding(&req, crate::rest::well_known::unbound_rp_nonce()) {
+        Ok(binding) => binding,
+        Err(refused) => return *refused,
+    };
+
     // GPU evidence is checked before the nonce is spent too (B300-05): its
     // type, the key it needs (D13), its bounds (D12), its order, its
     // architecture and its declared nonce. Nothing recorded on a refusal.
@@ -853,7 +939,7 @@ async fn attest_handler(
     let committed = encryption_key.as_deref().map(|p256| {
         occam_shared::attest_binding::committed_keys(p256, xwing_key.as_deref(), mlkem_key.as_deref())
     });
-    let expected_binding = match expected_binding(&req, committed.as_deref(), gpu.as_ref()) {
+    let expected_binding = match expected_binding_under(binding, &req, committed.as_deref(), gpu.as_ref()) {
         Ok(binding) => binding,
         Err(BindingRefusal::Evidence(refused)) => {
             return error_response(StatusCode::BAD_REQUEST, OccamErrorCode::ValidationFailed, &refused.to_string());
@@ -1015,6 +1101,9 @@ async fn attest_handler(
     // decides (`unsigned_decision`): neither policy path runs below.
     let mut policy: Option<(Uuid, PolicyResult)> = type_refusal;
     let mut signed_policy: Option<SignedPolicyClaim> = None;
+    // The lifetime the tenant signed, when a signed policy decided
+    // (S-EVALROW2): never the `policies` row read again.
+    let mut signed_ttl: Option<u32> = None;
 
     // Phase 3, piece A: a tenant that has registered a policy key is decided
     // ONLY by the policy it signed - selected by the measurement in the quote,
@@ -1044,6 +1133,7 @@ async fn attest_handler(
                         posture_compliance: outcome.posture_compliance,
                     },
                 ));
+                signed_ttl = outcome.attestation_ttl_secs;
                 signed_policy = outcome.policy;
             }
             Ok(_) => {}
@@ -1096,8 +1186,11 @@ async fn attest_handler(
 
     // The result's lifetime: the deciding policy's, bounded, or the fallback.
     // Computed once, so the JWT's `exp` and the response's `ttl_secs` cannot
-    // disagree.
+    // disagree. A signed decision's is the one the tenant signed, carried by
+    // policy-engine from the verified policy (S-EVALROW2); only an unsigned
+    // decision, or an answer without it, reads the row.
     let policy_ttl = match policy.as_ref() {
+        Some(_) if verify_success && signed_ttl.is_some() => signed_policy_ttl(signed_ttl),
         Some((policy_id, _)) if verify_success => match governing_policy_ttl(&state, tenant_id, *policy_id).await {
             Ok(ttl) => ttl,
             Err(e) => return crate::rest::read_unavailable("policy's attestation_ttl_secs", &e),
@@ -1124,6 +1217,9 @@ async fn attest_handler(
                 encryption_key_xwing: xwing_key.as_deref(),
                 encryption_key_mlkem1024p384: mlkem_key.as_deref(),
                 nonce: req.nonce.clone(),
+                // Binding v2 only: the quote verified above committed to
+                // this nonce (S-NONCEROW).
+                nonce_bound: binding == occam_shared::attest_binding::Binding::V2,
                 ttl_secs,
             },
         )
@@ -2264,6 +2360,9 @@ struct ResultInputs<'a> {
     encryption_key_mlkem1024p384: Option<&'a [u8]>,
     /// Nonce echoed from the request.
     nonce: Option<String>,
+    /// Whether the quote, verified before this result is built, committed to
+    /// `nonce` (binding v2, S-NONCEROW): the result's `eat_nonce_bound`.
+    nonce_bound: bool,
     /// Lifetime of the result, from [`result_ttl_secs`].
     ttl_secs: u32,
 }
@@ -2337,6 +2436,10 @@ fn result_claims(
     claims.enclave_encryption_key_xwing = inputs.encryption_key_xwing.map(occam_shared::crypto::base64url_encode);
     claims.enclave_encryption_key_mlkem1024p384 =
         inputs.encryption_key_mlkem1024p384.map(occam_shared::crypto::base64url_encode);
+    // Only reached with a quote verified against binding v2 when this is
+    // true (S-NONCEROW): the hardware signed the Relying Party's nonce. Never
+    // written without a nonce to vouch for.
+    claims.eat_nonce_bound = inputs.nonce_bound && claims.eat_nonce.is_some();
     if let Some(gpu) = gpu {
         if let Err(refused) = into_composite(&mut claims, issuer, gpu) {
             tracing::error!(%enclave_id, %refused, "attest: no result issued - the composite's GPU claims are refused");
@@ -3059,6 +3162,84 @@ mod policy_ttl_tests {
         let issued = tail.find("issue_result(").expect("the result issued after");
         assert!(refused < issued, "refused before any result is issued");
     }
+
+    /// S-EVALROW2 (the core security audit of 2026-12-12): a signed
+    /// decision's lifetime is the one policy-engine carried from the verified
+    /// policy, bounded as a row's, and never the `policies` row read again.
+    /// The handler keeps what the signed answer carried and takes it before
+    /// the row's arm (read in the handler, which needs a database and a
+    /// verifier to run); the conversion keeps every value `result_ttl_secs`
+    /// would give the same row.
+    ///
+    /// To watch it fail: drop `signed_ttl.is_some()`'s arm from the
+    /// handler's lifetime, or keep `None` for the signed answer's lifetime.
+    #[test]
+    fn s_evalrow2_a_signed_decision_takes_the_signed_lifetime_not_the_row() {
+        let src = include_str!("attest.rs").replace("\r\n", "\n");
+        let kept = src
+            .find("                signed_ttl = outcome.attestation_ttl_secs;\n                signed_policy = outcome.policy;\n")
+            .expect("the signed answer's lifetime is kept");
+        let lifetime = src
+            .find("    let policy_ttl = match policy.as_ref() {\n")
+            .expect("the handler computes the result's lifetime");
+        let signed_arm = src
+            .find("        Some(_) if verify_success && signed_ttl.is_some() => signed_policy_ttl(signed_ttl),\n")
+            .expect("a signed decision takes the signed lifetime");
+        let row_arm = src
+            .find("        Some((policy_id, _)) if verify_success => match governing_policy_ttl(")
+            .expect("an unsigned decision reads the row");
+        assert!(kept < lifetime, "the signed lifetime kept before the result's lifetime is computed");
+        assert!(lifetime < signed_arm && signed_arm < row_arm, "the signed arm comes first");
+
+        assert_eq!(signed_policy_ttl(None), None);
+        for ttl in [60_u32, 120, 3600, 7200, 86_400] {
+            let as_row = i32::try_from(ttl).expect("in range");
+            assert_eq!(signed_policy_ttl(Some(ttl)), Some(as_row));
+            assert_eq!(result_ttl_secs(signed_policy_ttl(Some(ttl))), result_ttl_secs(Some(as_row)));
+        }
+        assert_eq!(result_ttl_secs(signed_policy_ttl(Some(0))), 60, "a zero clamped as a row's");
+        assert_eq!(result_ttl_secs(signed_policy_ttl(Some(u32::MAX))), 86_400, "above a day clamped to a day");
+    }
+
+    /// S-EVALROW2: policy-engine's answer is read with its lifetime, and an
+    /// answer without it (a policy-engine of before) reads as none, so the
+    /// row is read as before. Through the client the handler calls, against
+    /// a stub on 127.0.0.1.
+    #[tokio::test]
+    async fn s_evalrow2_the_signed_answer_is_read_with_its_lifetime() {
+        for (answer, expected) in [
+            (
+                serde_json::json!({ "mode": "signed", "pass": true, "fail_reason": null, "policy": null, "attestation_ttl_secs": 120 }),
+                Some(120_u32),
+            ),
+            (serde_json::json!({ "mode": "signed", "pass": true, "fail_reason": null, "policy": null }), None),
+        ] {
+            let app = axum::Router::new().fallback(move || {
+                let answer = answer.clone();
+                async move { axum::Json(answer) }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("a local port binds");
+            let url = format!("http://{}", listener.local_addr().expect("a bound address"));
+            tokio::spawn(async move { axum::serve(listener, app).await });
+            let mut state = crate::rest::tests::test_state();
+            state.policy_engine_url = url;
+            let outcome = evaluate_signed_policy(&state, Uuid::from_u128(7), &verifier_answer_for_ttl(), None)
+                .await
+                .expect("the signed path answered");
+            assert_eq!(outcome.attestation_ttl_secs, expected);
+        }
+    }
+
+    /// A verifier's passing answer for a 48-byte measurement, as the
+    /// handler hands it to the evaluation.
+    fn verifier_answer_for_ttl() -> serde_json::Value {
+        serde_json::json!({
+            "measurement_id": occam_shared::crypto::base64url_encode(&[0xAB; 48]),
+            "signer_id": occam_shared::crypto::base64url_encode(&[0x11; 48]),
+            "tee_type": "SEV_SNP",
+            "tcb_status": "NotPublished",
+        })
+    }
 }
 
 /// Q-NONCE503 (2026-11-13): a database that does not answer while the
@@ -3647,6 +3828,7 @@ mod refused_tee_type_tests {
             encryption_key_xwing: None,
             encryption_key_mlkem1024p384: None,
             nonce: None,
+            nonce_bound: false,
             ttl_secs: 3600,
         }
     }
@@ -4207,6 +4389,7 @@ mod composite_bytes_tests {
             encryption_key_xwing: None,
             encryption_key_mlkem1024p384: None,
             nonce: f["nonce"].as_str().map(str::to_owned),
+            nonce_bound: false,
             ttl_secs: 3600,
         };
         let audience = [f["audience"].as_str().expect("an audience").to_owned()];
@@ -4584,7 +4767,8 @@ mod xwing_key_tests {
         let production = source.split("#[cfg(test)]").next().expect("the production part");
         for line in [
             "occam_shared::attest_binding::committed_keys(p256, xwing_key.as_deref(), mlkem_key.as_deref())",
-            "expected_binding(&req, committed.as_deref(), gpu.as_ref())",
+            // Since S-NONCEROW through its sister, under the declared binding.
+            "expected_binding_under(binding, &req, committed.as_deref(), gpu.as_ref())",
             "xwing_key_agrees(xwing_key.as_deref(), enclave.encryption_pubkey_xwing.as_deref())",
             "encryption_key_xwing: xwing_key.as_deref(),",
             "claims.enclave_encryption_key_xwing = inputs.encryption_key_xwing.map(",
@@ -4646,5 +4830,178 @@ mod xwing_key_tests {
         ] {
             assert_eq!(production.matches(line).count(), 1, "{line}");
         }
+    }
+}
+
+/// S-NONCEROW (the user's decision of 2026-12-13): the Relying Party nonce in
+/// the quote. A request declares binding v2 with a nonce; this service then
+/// verifies the quote against the v2 block, and only that result says
+/// `eat_nonce_bound`. An agent of before (binding v1) still attests while
+/// `OCCAM_UNBOUND_RP_NONCE` is `accept`, its result without the claim, and is
+/// refused once the switch says `refuse`.
+#[cfg(test)]
+mod nonce_binding_tests {
+    use super::{declared_binding, expected_binding_under, result_claims, AttestRequest, ResultInputs};
+    use axum::http::StatusCode;
+    use occam_shared::attest_binding::{Binding, UnboundNonce};
+    use occam_shared::types::{PolicyResult, TcbStatus, TeeType};
+    use uuid::Uuid;
+
+    /// The v2 vectors (`tools/testdata/attest-binding-v2-vectors.py`).
+    const FIXTURE: &str = include_str!("../../../shared/tests/fixtures/attest_binding_v2.json");
+
+    /// The body an agent sends with a Relying Party nonce: binding v2.
+    fn v2_body() -> serde_json::Value {
+        let v: serde_json::Value = serde_json::from_str(FIXTURE).expect("the fixture is JSON");
+        v["attest_request"]["body"].clone()
+    }
+
+    fn request(body: serde_json::Value) -> AttestRequest {
+        serde_json::from_value(body).expect("api-gw reads the agent's body")
+    }
+
+    fn refusal(req: &AttestRequest, unbound: UnboundNonce) -> Option<StatusCode> {
+        declared_binding(req, unbound).err().map(|r| r.status())
+    }
+
+    #[test]
+    fn a_v2_request_with_a_nonce_is_binding_v2_under_both_settings() {
+        let req = request(v2_body());
+        assert_eq!(req.binding_version, Some(2));
+        for unbound in [UnboundNonce::Accept, UnboundNonce::Refuse] {
+            assert_eq!(declared_binding(&req, unbound).ok(), Some(Binding::V2));
+        }
+    }
+
+    /// An agent of before: no `binding_version`, a Relying Party nonce.
+    /// Accepted as v1 by default, refused 400 once the switch says refuse.
+    #[test]
+    fn an_old_agents_nonce_is_accepted_unbound_until_the_switch_refuses_it() {
+        let mut body = v2_body();
+        body.as_object_mut().expect("an object").remove("binding_version");
+        let req = request(body);
+        assert_eq!(declared_binding(&req, UnboundNonce::Accept).ok(), Some(Binding::V1));
+        assert_eq!(refusal(&req, UnboundNonce::Refuse), Some(StatusCode::BAD_REQUEST));
+        // Without a Relying Party nonce there is nothing to bind: v1 under both.
+        let mut body = v2_body();
+        body.as_object_mut().expect("an object").remove("binding_version");
+        body.as_object_mut().expect("an object").remove("nonce");
+        let req = request(body);
+        assert_eq!(declared_binding(&req, UnboundNonce::Refuse).ok(), Some(Binding::V1));
+    }
+
+    #[test]
+    fn v2_without_a_nonce_and_an_unknown_version_are_refused() {
+        let mut body = v2_body();
+        body.as_object_mut().expect("an object").remove("nonce");
+        assert_eq!(refusal(&request(body), UnboundNonce::Accept), Some(StatusCode::BAD_REQUEST));
+        let mut body = v2_body();
+        body["binding_version"] = serde_json::json!(3);
+        assert_eq!(refusal(&request(body), UnboundNonce::Accept), Some(StatusCode::BAD_REQUEST));
+    }
+
+    /// The block the quote is verified against under v2 is the fixture's,
+    /// computed outside the Rust; under v1 it is the keyed v1 block, and the
+    /// two differ: a v2 quote never verifies as v1, nor the reverse.
+    #[test]
+    fn the_expected_v2_block_is_the_fixtures() {
+        let body = v2_body();
+        let req = request(body.clone());
+        let key = occam_shared::crypto::base64url_decode(req.encryption_pubkey.as_deref().expect("a key"))
+            .expect("base64url");
+        let want: Vec<u8> = serde_json::from_value(body["user_data"].clone()).expect("bytes");
+        let v2 = expected_binding_under(Binding::V2, &req, Some(&key), None).expect("a block");
+        assert_eq!(v2.to_vec(), want);
+        let v1 = expected_binding_under(Binding::V1, &req, Some(&key), None).expect("a block");
+        assert_eq!(
+            v1,
+            occam_shared::attest_binding::attest_user_data_with_key(req.server_nonce.as_bytes(), req.enclave_id, &key)
+        );
+        assert_ne!(v1[..32], v2[..32], "the head moves");
+        assert_eq!(v1[32..], v2[32..], "the tail is v1's");
+    }
+
+    fn answer() -> serde_json::Value {
+        let level = serde_json::json!({ "fmc": 0, "bl": 9, "tee": 0, "snp": 23, "ucode": 72 });
+        serde_json::json!({
+            "measurement_id": occam_shared::crypto::base64url_encode(&[0xAB; 48]),
+            "signer_id": occam_shared::crypto::base64url_encode(&[0x11; 48]),
+            "tee_type": "SEV_SNP",
+            "tcb_status": "NotPublished",
+            "snp_tcb": { "reported": level, "current": level, "committed": level, "launch": level },
+        })
+    }
+
+    fn inputs<'a>(answer: &'a serde_json::Value, nonce: Option<&str>, nonce_bound: bool) -> ResultInputs<'a> {
+        ResultInputs {
+            enclave_id: Uuid::from_u128(9),
+            tenant_id: Uuid::from_u128(3),
+            tee_type: TeeType::SevSnp,
+            tcb_status: TcbStatus::NotPublished,
+            verify_json: answer,
+            gpu: Ok(None),
+            policy: Some((
+                Uuid::from_u128(0x11),
+                PolicyResult { pass: true, policy_id: Uuid::from_u128(0x11), fail_reason: None, posture_compliance: None },
+            )),
+            signed_policy: None,
+            encryption_key: None,
+            encryption_key_xwing: None,
+            encryption_key_mlkem1024p384: None,
+            nonce: nonce.map(str::to_owned),
+            nonce_bound,
+            ttl_secs: 3600,
+        }
+    }
+
+    fn wire(c: &occam_shared::types::AttestationClaims) -> serde_json::Value {
+        serde_json::from_str(&serde_json::to_string(c).expect("serialises")).expect("JSON")
+    }
+
+    /// `eat_nonce_bound` is written `true` on a v2 result with a nonce, and
+    /// never otherwise: absent from a v1 result (an agent of before) and from
+    /// a result without a nonce, so their bytes are those of before.
+    #[test]
+    fn only_a_v2_result_with_a_nonce_says_eat_nonce_bound() {
+        let a = answer();
+        let issuer = "https://cp.test.invalid/api";
+        let bound = result_claims(issuer, "test", &[], &inputs(&a, Some("cnAtbm9uY2U"), true)).expect("a result");
+        assert!(bound.eat_nonce_bound);
+        assert_eq!(wire(&bound)["eat_nonce_bound"], serde_json::json!(true));
+        assert_eq!(wire(&bound)["eat_nonce"], "cnAtbm9uY2U");
+        let unbound = result_claims(issuer, "test", &[], &inputs(&a, Some("cnAtbm9uY2U"), false)).expect("a result");
+        assert!(wire(&unbound).get("eat_nonce_bound").is_none(), "an agent of before claims no binding");
+        let no_nonce = result_claims(issuer, "test", &[], &inputs(&a, None, true)).expect("a result");
+        assert!(wire(&no_nonce).get("eat_nonce_bound").is_none(), "no nonce, nothing bound");
+        // The claim reads back; a result of before reads as not bound.
+        let back: occam_shared::types::AttestationClaims =
+            serde_json::from_value(wire(&unbound)).expect("reads back");
+        assert!(!back.eat_nonce_bound);
+    }
+
+    /// The handler's wiring, read in its source: the binding judged once,
+    /// before the server nonce is spent, under the deployment's switch; the
+    /// quote verified against the declared binding's block; the result's
+    /// claim from that same binding.
+    #[test]
+    fn the_handler_judges_the_binding_before_the_nonce_and_claims_it_from_the_verified_block() {
+        let source = include_str!("attest.rs").replace("\r\n", "\n");
+        let body = source
+            .split("\nasync fn attest_handler(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .expect("attest_handler is in the file");
+        let judged = "let binding = match declared_binding(&req, crate::rest::well_known::unbound_rp_nonce()) {";
+        assert_eq!(body.matches("declared_binding(").count(), 1, "judged once");
+        assert_eq!(body.matches(judged).count(), 1, "judged under the deployment's switch");
+        let spent = body.find("consume_nonce(").expect("the nonce is spent");
+        assert!(body.find(judged).expect("judged") < spent, "judged before the nonce is spent");
+        assert_eq!(body.matches("expected_binding_under(binding, &req,").count(), 1, "verified under it");
+        assert_eq!(body.matches("expected_binding(").count(), 0, "never the v1 block alone");
+        assert_eq!(
+            body.matches("nonce_bound: binding == occam_shared::attest_binding::Binding::V2,").count(),
+            1,
+            "the claim from the binding the quote was verified under"
+        );
     }
 }

@@ -15,7 +15,7 @@
 //! socket's group in an inference image (CI-1a writes that drop-in).
 
 use std::collections::{HashMap, VecDeque};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -43,8 +43,26 @@ pub const QUEUE_MAX: usize = 11;
 pub const PER_ADDRESS: usize = 3;
 /// The per-address window.
 pub const PER_ADDRESS_WINDOW: Duration = Duration::from_secs(60);
-/// Addresses remembered at most before the oldest windows are dropped.
+/// Addresses remembered at most: past it the expired windows are dropped,
+/// then, still full, the one used longest ago (S-LOW1212, F-ab98fd1770 of the
+/// audit of 2026-12-12: until then only the expired ones went, and the map
+/// grew past this bound while its windows were fresh).
 const ADDRESSES_MAX: usize = 10_000;
+
+/// The address a per-address bound counts (S-LOW1212): an IPv4 address as it
+/// is, an IPv4-mapped IPv6 one as its IPv4 address, any other IPv6 address
+/// as its /64, the block one subscriber is given. Until then each IPv6
+/// address of a /64 had a bound of its own.
+#[must_use]
+pub fn bound_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or_else(
+            || IpAddr::V6(Ipv6Addr::from(u128::from(v6) & !u128::from(u64::MAX))),
+            IpAddr::V4,
+        ),
+    }
+}
 
 /// The nonce the EAT must carry for `key` and `nonce`: the base64url of
 /// `ci_key_nonce`, 43 characters.
@@ -217,11 +235,13 @@ impl Default for AttestQueue {
     }
 }
 
-/// At most `PER_ADDRESS` attestations from one address per window.
+/// At most `PER_ADDRESS` attestations from one address ([`bound_key`]) per
+/// window, `ADDRESSES_MAX` addresses remembered.
 pub struct RateLimit {
     seen: std::sync::Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
     per: usize,
     window: Duration,
+    addresses_max: usize,
 }
 
 impl RateLimit {
@@ -238,21 +258,41 @@ impl RateLimit {
             seen: std::sync::Mutex::new(HashMap::new()),
             per,
             window,
+            addresses_max: ADDRESSES_MAX,
         }
     }
 
-    /// Count one from `ip`, or say how long it must wait.
+    /// Other bounds and another number of addresses remembered (tests).
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_addresses(per: usize, window: Duration, addresses_max: usize) -> Self {
+        Self {
+            addresses_max,
+            ..Self::with(per, window)
+        }
+    }
+
+    /// Count one from `ip` ([`bound_key`]), or say how long it must wait.
     ///
     /// # Errors
     ///
     /// `rate_limited` with `Retry-After`.
     pub fn admit(&self, ip: IpAddr) -> Result<(), Refusal> {
+        let key = bound_key(ip);
         let now = Instant::now();
         let mut seen = self.seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if seen.len() >= ADDRESSES_MAX {
+        if seen.len() >= self.addresses_max && !seen.contains_key(&key) {
             seen.retain(|_, times| times.back().is_some_and(|t| now.duration_since(*t) < self.window));
+            if seen.len() >= self.addresses_max {
+                // Still full: the address used longest ago is forgotten, a
+                // fresh window for it, never a refusal of a new address.
+                let oldest = seen.iter().min_by_key(|(_, times)| times.back().copied()).map(|(k, _)| *k);
+                if let Some(oldest) = oldest {
+                    seen.remove(&oldest);
+                }
+            }
         }
-        let times = seen.entry(ip).or_default();
+        let times = seen.entry(key).or_default();
         while times.front().is_some_and(|t| now.duration_since(*t) >= self.window) {
             times.pop_front();
         }

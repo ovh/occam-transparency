@@ -51,6 +51,22 @@
 //! answers only `wrapped` since 2026-09-24, and refusing the plain form here
 //! is what stops a customer's own releaser from reopening that path.
 //!
+//! **A value the tenant did not sign, where the image pins its key
+//! (S-SPLITCOMMIT, 2026-12-13).** XOR carries no integrity: the operator, who
+//! holds one share, can XOR a delta of its choice into it, and `combine`
+//! hands back the changed value; it can also answer `is_share: false` with a
+//! value of its own. With `OCCAM_SPLIT_SIGNER` measured (an image built with
+//! `--split-signer`, a disk-bound node built with it), every value released
+//! outside the key modes `okms` and `customer` (combined, or released whole)
+//! goes through [`crate::split_value::Guard::admit`] before the commitment
+//! check: unless its name is committed, is a Kubernetes join, network or pod
+//! secret or the API key list (held to the tenant's signature in their own
+//! format, `k8s_secret_signature`) or the image's weights key (held by its
+//! pinned verity root), it must be `occam_shared::split_signature`'s envelope
+//! signed by the pinned key for the name claimed, at an epoch not below the
+//! last one this process took; the payload is what is written. Without the
+//! variable nothing changes: images built before keep working, unsigned.
+//!
 //! # The releaser's nonce (2026-09-24)
 //!
 //! A result lives an hour, and a releaser that accepts any valid one accepts
@@ -226,6 +242,11 @@ pub struct SecretClient {
     /// none is configured, `Some(Err)` when its client did not build (every
     /// claim under okms then refused, naming why).
     okms: Option<Result<crate::okms_source::OkmsClient, String>>,
+    /// The tenant's signature on a value no commitment names
+    /// (S-SPLITCOMMIT, 2026-12-13), on an image or node that pins the
+    /// tenant's key: held by [`Self::claim_keys_with_nonce`] after the value
+    /// is whole and before its commitment is checked.
+    split_values: std::sync::Arc<crate::split_value::Guard>,
 }
 
 /// `value`, released for `name`, held to its measured commitment
@@ -290,6 +311,7 @@ impl SecretClient {
             source: crate::config::SecretSource::ControlPlane,
             commitments: occam_shared::key_commitment::Commitments::default(),
             okms: None,
+            split_values: std::sync::Arc::default(),
         }
     }
 
@@ -341,6 +363,16 @@ impl SecretClient {
     #[must_use]
     pub fn with_commitments(mut self, commitments: occam_shared::key_commitment::Commitments) -> Self {
         self.commitments = commitments;
+        self
+    }
+
+    /// This client with the guard of the values no commitment names
+    /// (S-SPLITCOMMIT, 2026-12-13): on an image or node that pins the
+    /// tenant's key, every such value [`Self::claim_keys_with_nonce`] returns
+    /// was signed by that key for its name.
+    #[must_use]
+    pub fn with_split_values(mut self, split_values: std::sync::Arc<crate::split_value::Guard>) -> Self {
+        self.split_values = split_values;
         self
     }
 
@@ -460,6 +492,13 @@ impl SecretClient {
         if self.source == crate::config::SecretSource::Okms {
             return held_to_commitment_okms(&self.commitments, name, value);
         }
+        // S-SPLITCOMMIT: a value no commitment names, recombined or released
+        // whole, is taken only signed by the pinned tenant key on an image or
+        // node that pins one; its payload alone goes on.
+        let value = self
+            .split_values
+            .admit(name, self.commitments.contains(name), value)
+            .map_err(|reason| AgentError::BootstrapFailed { reason })?;
         held_to_commitment(&self.commitments, name, value)
     }
 
@@ -1004,6 +1043,116 @@ mod tests {
             let got = client.claim("img-data", "eat", &der).await;
             assert_eq!(got.is_ok(), ok, "{got:?}");
         }
+    }
+
+    const SPLIT_FIXTURE: &str = include_str!("../../../control-plane/shared/tests/fixtures/split_signature.json");
+
+    /// The split guard of an image that pins the fixture's tenant key, and
+    /// the fixture's first signed value: its stored name, envelope, payload.
+    fn split_pinned() -> (std::sync::Arc<crate::split_value::Guard>, String, Vec<u8>, Vec<u8>) {
+        let v: serde_json::Value = serde_json::from_str(SPLIT_FIXTURE).expect("JSON");
+        let signer = v["pinned_thumbprint"].as_str().expect("thumbprint").to_owned();
+        let guard = crate::split_value::Guard::from_vars(
+            |k| (k == occam_shared::split_signature::SIGNER_VAR).then(|| signer.clone()),
+            None,
+        )
+        .expect("a pin");
+        let c = &v["accepted"][0];
+        let hex = c["payload_hex"].as_str().expect("hex");
+        let payload = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("hex")).collect();
+        (
+            std::sync::Arc::new(guard),
+            c["stored_name"].as_str().expect("name").to_owned(),
+            c["envelope"].as_str().expect("envelope").as_bytes().to_vec(),
+            payload,
+        )
+    }
+
+    /// The control plane answering `held` (wrapped to `point`, `is_share`),
+    /// the releaser answering `kept`.
+    async fn split_servers(
+        point: &[u8],
+        held: &[u8],
+        kept: &[u8],
+        is_share: bool,
+    ) -> (crate::test_http::Stub, crate::test_http::Stub) {
+        let cp = crate::test_http::serve(vec![(
+            "/v1/secrets/",
+            "200 OK",
+            serde_json::json!({ "wrapped": occam_shared::secret_wrap::wrap(point, held).expect("wrap"), "is_share": is_share })
+                .to_string(),
+        )])
+        .await;
+        let releaser = crate::test_http::serve(vec![(
+            "/share",
+            "200 OK",
+            serde_json::json!({ "wrapped": occam_shared::secret_wrap::wrap(point, kept).expect("wrap") }).to_string(),
+        )])
+        .await;
+        (cp, releaser)
+    }
+
+    /// S-SPLITCOMMIT: on an image that pins the tenant's key, a split value
+    /// no commitment names is recombined, verified, and its payload alone
+    /// returned.
+    #[tokio::test]
+    async fn split_signed_a_signed_split_value_gives_its_payload() {
+        let (der, point) = enclave_key(0x11);
+        let (guard, name, env, payload) = split_pinned();
+        let shares = occam_shared::secret_split::split(&env).expect("splits");
+        let (cp, releaser) = split_servers(&point, &shares.held, &shares.kept, true).await;
+        let client = SecretClient::new(reqwest::Client::new(), &cp.url, Some(&releaser.url)).with_split_values(guard);
+        let got = client.claim(&name, "eat", &der).await.expect("signed");
+        assert_eq!(got.as_slice(), payload.as_slice());
+    }
+
+    /// S-SPLITCOMMIT, finding X-a31fbb6838: the operator wraps its share XOR
+    /// a delta to the enclave's public key, so the enclave recombines the
+    /// value XOR that delta. Taken unchanged on an image that pins no key
+    /// (built before), refused on one that does.
+    #[tokio::test]
+    async fn split_signed_the_operators_xor_delta_is_refused() {
+        let (der, point) = enclave_key(0x11);
+        let (guard, name, env, _) = split_pinned();
+        let shares = occam_shared::secret_split::split(&env).expect("splits");
+        let at = env.windows(8).position(|w| w == b"payload=").expect("a payload line") + 8 + 3;
+        let mut held = shares.held.to_vec();
+        held[at] ^= env[at] ^ if env[at] == b'A' { b'B' } else { b'A' };
+        let (cp, releaser) = split_servers(&point, &held, &shares.kept, true).await;
+        let before = SecretClient::new(reqwest::Client::new(), &cp.url, Some(&releaser.url));
+        let changed = before.claim(&name, "eat", &der).await.expect("an image built before takes it");
+        assert_ne!(changed.as_slice(), env.as_slice());
+        let (cp, releaser) = split_servers(&point, &held, &shares.kept, true).await;
+        let client = SecretClient::new(reqwest::Client::new(), &cp.url, Some(&releaser.url)).with_split_values(guard);
+        let err = client.claim(&name, "eat", &der).await.expect_err("refused");
+        assert!(format!("{err:?}").contains("S-SPLITCOMMIT"), "{err:?}");
+    }
+
+    /// S-SPLITCOMMIT: the operator answering `is_share: false` with a value
+    /// of its own skips the recombination; refused all the same.
+    #[tokio::test]
+    async fn split_signed_a_whole_value_the_operator_chose_is_refused() {
+        let (der, point) = enclave_key(0x11);
+        let (guard, name, _, _) = split_pinned();
+        let (cp, releaser) = split_servers(&point, b"api-token=the-operator's\n", b"x", false).await;
+        let client = SecretClient::new(reqwest::Client::new(), &cp.url, Some(&releaser.url)).with_split_values(guard);
+        let err = client.claim(&name, "eat", &der).await.expect_err("refused");
+        assert!(format!("{err:?}").contains("unsigned value"), "{err:?}");
+    }
+
+    /// S-SPLITCOMMIT: a committed name keeps its commitment check, its value
+    /// raw (the builder commits to the value, never to an envelope).
+    #[tokio::test]
+    async fn split_signed_a_committed_name_keeps_its_commitment() {
+        let (der, point) = enclave_key(0x11);
+        let (guard, _, _, _) = split_pinned();
+        let shares = occam_shared::secret_split::split(b"the builder's key").expect("splits");
+        let (cp, releaser) = split_servers(&point, &shares.held, &shares.kept, true).await;
+        let client = SecretClient::new(reqwest::Client::new(), &cp.url, Some(&releaser.url))
+            .with_split_values(guard)
+            .with_commitments(committed("img-data", b"the builder's key"));
+        let got = client.claim("img-data", "eat", &der).await.expect("committed");
+        assert_eq!(got.as_slice(), b"the builder's key");
     }
 
     /// S-KEYCOMMIT: a name no commitment carries is claimed as before (a pod

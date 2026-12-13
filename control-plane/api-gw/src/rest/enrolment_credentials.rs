@@ -601,6 +601,12 @@ async fn revoke(
     }
     let mut enclaves_revoked = 0_u64;
     if q.revoke_enclaves {
+        // Every certificate of an enclave the credential admitted names it,
+        // renewals included, and none is recorded once the UPDATE above has
+        // committed (S-CREDREVOKE, 2026-12-12: enrollment-svc's
+        // `AGENT_CERTIFICATE_INSERT`). Until then only the first certificate
+        // named it, the retention sweep deleted that row 90 days after it
+        // expired, and an enrolment in flight was recorded after this read.
         let admitted: Result<Vec<Uuid>, _> = sqlx::query_scalar(
             "SELECT DISTINCT enclave_id FROM agent_certificates WHERE enrolment_credential_id = $1",
         )

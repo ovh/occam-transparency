@@ -474,6 +474,26 @@ fn reseal_details(count: i64) -> String {
 }
 
 impl PgEnclaveStore {
+    /// Whether the credential `record` was admitted with is revoked (or its
+    /// row gone), read after [`AGENT_CERTIFICATE_INSERT`] recorded nothing:
+    /// what tells that refusal from a CA rotated meanwhile. `false` for a
+    /// record no credential admitted.
+    ///
+    /// # Errors
+    ///
+    /// The SELECT's.
+    async fn admitting_credential_revoked(&self, record: &AgentCertificateRecord) -> Result<bool, EnrollmentError> {
+        let Some(id) = record.enrolment_credential_id else {
+            return Ok(false);
+        };
+        let revoked: Option<bool> = sqlx::query_scalar(CREDENTIAL_REVOKED)
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| EnrollmentError::DatabaseError(Box::new(e)))?;
+        Ok(revoked != Some(false))
+    }
+
     /// Seal one format-1 column, or keep it as it is when it holds nothing.
     ///
     /// # Errors
@@ -675,13 +695,24 @@ impl EnclaveStore for PgEnclaveStore {
         // column inserted mid-statement shifts every `$N` after it and this
         // repository has paid for that before. $1..$11 are untouched; the new
         // column is $12 and is bound last.
+        //
+        // S-LOW1212 (2026-12-12): the row is written only while the node has
+        // no outstanding revocation, in the statement itself. Step 2b of the
+        // enrolment reads `node_revocations` once, before the whitelist and
+        // the signature; a revocation of the node's enclave committed after
+        // that read made `find_by_node` skip the revoked row, and the node
+        // was enrolled again as a new enclave. A revocation that step 4 saw
+        // committed is visible here, so that window is closed; zero rows is
+        // answered as step 2b answers.
         let res = sqlx::query(
             "INSERT INTO enclaves \
              (id, tenant_id, node_id, region, tee_type, status, cert_expires_at, \
               created_at, updated_at, mrenclave_enc, mrsigner_enc, \
               encryption_pubkey, measurement_format, encryption_pubkey_xwing, \
               encryption_pubkey_mlkem1024p384) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, $9, $10, $11, $12, $13, $14)",
+             SELECT $1, $2, $3, $4, $5, $6, $7, $8, $8, $9, $10, $11, $12, $13, $14 \
+             WHERE NOT EXISTS (SELECT 1 FROM node_revocations r \
+                 WHERE r.tenant_id = $2 AND r.node_id = $3 AND r.reinstated_at IS NULL)",
         )
         .bind(record.enclave_id)
         .bind(record.tenant_id)
@@ -705,7 +736,19 @@ impl EnclaveStore for PgEnclaveStore {
         .await;
 
         match res {
-            Ok(_) => Ok(()),
+            Ok(done) if done.rows_affected() == 1 => Ok(()),
+            Ok(_) => {
+                let revoked = self.outstanding_node_revocation(record.tenant_id, &record.node_id).await?;
+                tracing::warn!(
+                    tenant_id = %record.tenant_id,
+                    node_id = %record.node_id,
+                    revoked_enclave = ?revoked,
+                    "Enrolment refused at the insert: this node was revoked meanwhile and has not been reinstated"
+                );
+                Err(EnrollmentError::EnclaveRevoked {
+                    enclave_id: revoked.unwrap_or_else(Uuid::nil),
+                })
+            }
             Err(e) => {
                 // SQLSTATE 23505 = unique_violation - two concurrent requests raced past the
                 // pre-check and both tried to INSERT. The DB constraint wins.
@@ -954,6 +997,21 @@ impl EnclaveStore for PgEnclaveStore {
             .execute(&self.pool)
             .await;
 
+        if matches!(&res, Ok(done) if done.rows_affected() == 0) && self.admitting_credential_revoked(record).await? {
+            // S-CREDREVOKE (2026-12-12): the credential this admission
+            // consumed was revoked since. Recording the certificate would
+            // leave an enclave `revoke_enclaves=true` had not seen; the agent
+            // is answered as a retry would be, the credential refused.
+            tracing::warn!(
+                enclave_id = %record.enclave_id,
+                credential_id = ?record.enrolment_credential_id,
+                serial = %hex::encode_upper(&record.serial),
+                "The admitting enrolment credential was revoked while this certificate was issued: not recorded"
+            );
+            return Err(EnrollmentError::CredentialRefused {
+                cause: occam_shared::enrolment_credential::Refusal::Revoked.cause(),
+            });
+        }
         match res {
             Ok(done) if done.rows_affected() == 1 => Ok(()),
             Ok(_) => {
@@ -1183,15 +1241,47 @@ impl EnclaveStore for PgEnclaveStore {
 /// revokes it for a compromise - or commits first, and then the row no
 /// longer qualifies and nothing is inserted: zero rows, which the caller
 /// refuses. No certificate of a retired CA is recorded after the rotation
-/// that retired it, whichever replica signed it. `occam` holds SELECT,
-/// INSERT, UPDATE and DELETE on both tables; `FOR SHARE` needs UPDATE on
-/// `pki_certificates`.
+/// that retired it, whichever replica signed it. `occam_enrollment` holds
+/// SELECT, INSERT, UPDATE and DELETE on both tables; `FOR SHARE` needs UPDATE
+/// on `pki_certificates`.
+///
+/// S-CREDREVOKE (2026-12-12), two more rules, both for `DELETE
+/// /enrolment-credentials/{id}?revoke_enclaves=true`, which finds the
+/// enclaves a credential admitted by `enrolment_credential_id`:
+///
+/// - A certificate no credential admitted (`$10` NULL: a renewal over mTLS, a
+///   re-issue on a tenant header) carries the credential of the enclave's
+///   latest certificate that names one. Until that day only the first
+///   certificate named it, the retention sweep deletes that row 90 days after
+///   it expired, and the revocation then found nothing to revoke while the
+///   enclave renewed on.
+/// - A certificate a credential admitted (`$10` set) is recorded only while
+///   that credential is unrevoked: the CTE `admitting` takes its row `FOR
+///   SHARE`, and the credential's revocation (`UPDATE ... SET revoked_at`)
+///   either waits for this INSERT to commit, and then lists the certificate,
+///   or commits first, and then nothing is recorded: zero rows, which the
+///   caller refuses as the credential refused (`admitting_credential_revoked`).
+///   `FOR SHARE` needs UPDATE on one column of `enrolment_credentials`:
+///   `occam_enrollment` holds UPDATE on `nodes_admitted` and `last_used_at`.
+///   A renewal (`$10` NULL) takes no lock and is never refused this way: the
+///   enclaves of a credential revoked without `revoke_enclaves` renew on.
 const AGENT_CERTIFICATE_INSERT: &str = "WITH issuer AS ( \
          SELECT id FROM pki_certificates WHERE id = $11 AND superseded_at IS NULL FOR SHARE) \
+     , admitting AS ( \
+         SELECT id FROM enrolment_credentials WHERE id = $10 AND revoked_at IS NULL FOR SHARE) \
      INSERT INTO agent_certificates \
          (serial, enclave_id, tenant_id, region, subject_dn, \
           not_before, not_after, issued_at, issued_via, enrolment_credential_id, issuer_ca_id) \
-     SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, issuer.id FROM issuer";
+     SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, \
+            COALESCE($10, (SELECT p.enrolment_credential_id FROM agent_certificates p \
+                            WHERE p.enclave_id = $2 AND p.enrolment_credential_id IS NOT NULL \
+                            ORDER BY p.issued_at DESC LIMIT 1)), \
+            issuer.id FROM issuer \
+     WHERE $10::uuid IS NULL OR EXISTS (SELECT 1 FROM admitting)";
+
+/// After [`AGENT_CERTIFICATE_INSERT`] recorded nothing for a certificate a
+/// credential admitted: is that credential revoked? One bind, its id.
+const CREDENTIAL_REVOKED: &str = "SELECT revoked_at IS NOT NULL FROM enrolment_credentials WHERE id = $1";
 
 /// One `enrolment_credentials` row as [`ENROLMENT_CREDENTIAL_SELECT`] reads
 /// it: `occam_shared::enrolment_credential::StoredRow`, api-gw's reading too.
@@ -4922,7 +5012,15 @@ mod grants {
             ),
             "{sql}"
         );
-        assert!(sql.ends_with(", issuer_ca_id) SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, issuer.id FROM issuer"), "{sql}");
+        // S-CREDREVOKE (2026-12-12): the credential carried to a renewal,
+        // and a certificate of a revoked credential not recorded.
+        assert!(sql.contains(", issuer_ca_id) SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, COALESCE($10, (SELECT "), "{sql}");
+        assert!(
+            sql.contains(", admitting AS ( SELECT id FROM enrolment_credentials WHERE id = $10 AND revoked_at IS NULL FOR SHARE)"),
+            "{sql}"
+        );
+        assert!(sql.ends_with(", issuer.id FROM issuer WHERE $10::uuid IS NULL OR EXISTS (SELECT 1 FROM admitting)"), "{sql}");
+        assert!(held("enrolment_credentials").contains("SELECT"), "the credential's row read FOR SHARE");
         assert!(
             declares("agent_certificates", "    issuer_ca_id uuid,"),
             "agent_certificates.issuer_ca_id must be a column of the CREATE TABLE"
@@ -5340,6 +5438,218 @@ mod db_role_tests {
             let r = sqlx::query(sqlx::AssertSqlSafe(&*refused)).execute(&pool).await;
             assert!(is_permission_denied(&r), "occam_enrollment ran `{refused}`: {r:?}");
         }
+        pool.close().await;
+        db.drop().await;
+    }
+
+    /// As `occam_enrollment`: a tenant created, its live CA (written as the
+    /// superuser, as the role test above does) and a store.
+    async fn tenant_with_a_ca(db: &ScratchDb, pool: &sqlx::PgPool) -> (Uuid, Uuid) {
+        let tenant_id = Uuid::new_v4();
+        PgTenantStore::new(pool.clone())
+            .create(&TenantRecord { id: tenant_id, name: format!("t-{}", tenant_id.simple()), region: "GRA".to_owned() })
+            .await
+            .expect("a tenant created as occam_enrollment");
+        let ca_id = Uuid::new_v4();
+        let now = Utc::now();
+        sqlx::query(
+            "INSERT INTO pki_certificates (id, kind, region, tenant_id, key_ref, subject_dn, key_id, cert_der, \
+             not_before, not_after, epoch) VALUES ($1, 'tenant_ca', 'GRA', $2, $3, $4, $5, $6, $7, $8, 1)",
+        )
+        .bind(ca_id)
+        .bind(tenant_id)
+        .bind(occam_shared::types::KeyRef::pki_ca_at(tenant_id, "GRA", 1).as_str().to_owned())
+        .bind(occam_shared::ca_rotation::tenant_ca_subject_dn(tenant_id, 1))
+        .bind(vec![0x01_u8; 20])
+        .bind(vec![0x30_u8, 0x00])
+        .bind(now)
+        .bind(now + chrono::Duration::days(1825))
+        .execute(&db.admin)
+        .await
+        .expect("a tenant CA");
+        (tenant_id, ca_id)
+    }
+
+    /// An enclave record of `node`, as step 5 builds one.
+    fn an_enclave(tenant_id: Uuid, node: &str) -> EnclaveRecord {
+        let now = Utc::now();
+        EnclaveRecord {
+            enclave_id: Uuid::new_v4(),
+            tenant_id,
+            node_id: node.to_owned(),
+            tee_type: TeeType::SevSnp,
+            status: EnclaveStatus::Enrolled,
+            enrolled_at: now,
+            cert_expires_at: now + chrono::Duration::hours(4),
+            mrenclave: Measurement::from([0xAA_u8; 48]),
+            mrsigner: Measurement::from([0xBB_u8; 48]),
+            encryption_pubkey: None,
+            encryption_pubkey_xwing: None,
+            encryption_pubkey_mlkem1024p384: None,
+        }
+    }
+
+    /// A certificate of `enclave`: admitted by `credential`, or a renewal
+    /// over mTLS when none.
+    fn a_certificate(serial: u8, enclave: &EnclaveRecord, ca_id: Uuid, credential: Option<Uuid>) -> AgentCertificateRecord {
+        let now = Utc::now();
+        AgentCertificateRecord {
+            serial: vec![0x5C, serial],
+            enclave_id: enclave.enclave_id,
+            tenant_id: enclave.tenant_id,
+            region: "GRA".to_owned(),
+            subject_dn: format!("CN={}", enclave.enclave_id),
+            not_before: now,
+            not_after: now + chrono::Duration::hours(4),
+            issued_via: if credential.is_some() {
+                crate::enrollment::IssuedVia::Credential
+            } else {
+                crate::enrollment::IssuedVia::RenewalMtls
+            },
+            enrolment_credential_id: credential,
+            issuer_ca_id: ca_id,
+        }
+    }
+
+    /// S-CREDREVOKE (2026-12-12), as `occam_enrollment`: a renewal carries
+    /// the credential that admitted the enclave, so api-gw's `revoke_enclaves`
+    /// read (`agent_certificates.enrolment_credential_id`, the statement
+    /// below is its text) still finds the enclave once the retention sweep
+    /// has deleted the first certificate; and once the credential is revoked
+    /// a certificate it admitted is not recorded (refused as the credential
+    /// refused), while a renewal of the enclave still is.
+    ///
+    /// To watch it fail: `tools/watch-new-tests-fail.py --only S-CREDREVOKE:`.
+    #[tokio::test]
+    #[ignore = "pg_integration: needs OCCAM_TEST_DATABASE_URL (a superuser)"]
+    async fn pg_integration_a_credentials_enclaves_are_found_after_retention_and_none_recorded_once_revoked() {
+        const ADMITTED: &str = "SELECT DISTINCT enclave_id FROM agent_certificates WHERE enrolment_credential_id = $1";
+        let Some(url) = test_url() else { return };
+        let db = ScratchDb::new(&url).await;
+        let pool = db.pool_as(Service::EnrollmentSvc).await;
+        let kms: Arc<dyn KmsClient> = Arc::new(EncryptingMockKmsClient::new());
+        let (tenant_id, ca_id) = tenant_with_a_ca(&db, &pool).await;
+        let credential = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO enrolment_credentials (id, tenant_id, public_key, expires_at, tenant_signature, created_by) \
+             VALUES ($1, $2, $3, NOW() + INTERVAL '1 day', $4, 'test')",
+        )
+        .bind(credential)
+        .bind(tenant_id)
+        .bind(vec![0x04_u8; 65])
+        .bind(vec![0x01_u8; 64])
+        .execute(&db.admin)
+        .await
+        .expect("a credential");
+        let enclaves = PgEnclaveStore::new(pool.clone(), "GRA".to_owned(), Arc::clone(&kms));
+        let enclave = an_enclave(tenant_id, "node-cred");
+        enclaves.insert(&enclave).await.expect("an enclave");
+
+        enclaves
+            .record_agent_certificate(&a_certificate(1, &enclave, ca_id, Some(credential)))
+            .await
+            .expect("the first certificate, the credential's");
+        enclaves
+            .record_agent_certificate(&a_certificate(2, &enclave, ca_id, None))
+            .await
+            .expect("a renewal");
+        let carried: Option<Uuid> =
+            sqlx::query_scalar("SELECT enrolment_credential_id FROM agent_certificates WHERE serial = $1")
+                .bind(vec![0x5C_u8, 2])
+                .fetch_one(&db.admin)
+                .await
+                .expect("the renewal's row");
+        assert_eq!(carried, Some(credential), "a renewal lost the credential that admitted its enclave");
+        // The retention sweep deletes the first certificate's row.
+        sqlx::query("DELETE FROM agent_certificates WHERE serial = $1")
+            .bind(vec![0x5C_u8, 1])
+            .execute(&db.admin)
+            .await
+            .expect("the first row swept");
+        let admitted: Vec<Uuid> =
+            sqlx::query_scalar(ADMITTED).bind(credential).fetch_all(&db.admin).await.expect("api-gw's read");
+        assert_eq!(admitted, vec![enclave.enclave_id], "revoke_enclaves would revoke nothing");
+
+        // The tenant revokes the credential (api-gw's CREDENTIAL_REVOKE_UPDATE).
+        sqlx::query("UPDATE enrolment_credentials SET revoked_at = NOW(), revoked_by = 'test' WHERE id = $1")
+            .bind(credential)
+            .execute(&db.admin)
+            .await
+            .expect("the credential revoked");
+        let refused = enclaves
+            .record_agent_certificate(&a_certificate(3, &enclave, ca_id, Some(credential)))
+            .await;
+        assert!(
+            matches!(refused, Err(occam_shared::errors::EnrollmentError::CredentialRefused { cause: "revoked" })),
+            "a certificate of a revoked credential: {refused:?}"
+        );
+        let recorded: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_certificates WHERE serial = $1")
+            .bind(vec![0x5C_u8, 3])
+            .fetch_one(&db.admin)
+            .await
+            .expect("count");
+        assert_eq!(recorded, 0, "a certificate recorded after its credential's revocation");
+        enclaves
+            .record_agent_certificate(&a_certificate(4, &enclave, ca_id, None))
+            .await
+            .expect("a renewal of an enclave whose credential was revoked alone goes on");
+        pool.close().await;
+        db.drop().await;
+    }
+
+    /// S-LOW1212 (2026-12-12), as `occam_enrollment`: a node whose enclave
+    /// was revoked after step 2b read `node_revocations` is not enrolled
+    /// again as a new enclave at the insert, which answers as step 2b would,
+    /// naming the revoked enclave; once an administrator reinstates the node
+    /// it is.
+    ///
+    /// To watch it fail: `tools/watch-new-tests-fail.py --only S-LOW1212:`.
+    #[tokio::test]
+    #[ignore = "pg_integration: needs OCCAM_TEST_DATABASE_URL (a superuser)"]
+    async fn pg_integration_a_node_revoked_meanwhile_is_not_inserted_as_a_new_enclave() {
+        let Some(url) = test_url() else { return };
+        let db = ScratchDb::new(&url).await;
+        let pool = db.pool_as(Service::EnrollmentSvc).await;
+        let kms: Arc<dyn KmsClient> = Arc::new(EncryptingMockKmsClient::new());
+        let (tenant_id, _) = tenant_with_a_ca(&db, &pool).await;
+        let enclaves = PgEnclaveStore::new(pool.clone(), "GRA".to_owned(), Arc::clone(&kms));
+        let first = an_enclave(tenant_id, "node-race");
+        enclaves.insert(&first).await.expect("the node's enclave");
+        let revoked = occam_shared::enclave_revocation::revoke(
+            &pool,
+            &occam_shared::enclave_revocation::EnclaveRevocation {
+                enclave_id: first.enclave_id,
+                owner: tenant_id,
+                reason: occam_shared::types::RevocationReason::AdminRevoked,
+                grounds: occam_shared::enclave_revocation::Grounds::Requested,
+                revoked_by: "race-test",
+                region: "GRA",
+            },
+        )
+        .await
+        .expect("the revocation");
+        assert!(revoked.is_some());
+        assert!(enclaves.find_by_node(tenant_id, "node-race").await.expect("read").is_none(), "step 4 finds nothing");
+
+        let second = an_enclave(tenant_id, "node-race");
+        let refused = enclaves.insert(&second).await;
+        assert!(
+            matches!(refused, Err(occam_shared::errors::EnrollmentError::EnclaveRevoked { enclave_id }) if enclave_id == first.enclave_id),
+            "a revoked node enrolled as a new enclave: {refused:?}"
+        );
+        assert!(enclaves.find_by_id(second.enclave_id).await.expect("read").is_none(), "the row was written");
+        // Another node of the tenant is not refused.
+        enclaves.insert(&an_enclave(tenant_id, "node-other")).await.expect("another node");
+
+        sqlx::query(
+            "UPDATE node_revocations SET reinstated_at = NOW(), reinstated_by = 'test' \
+             WHERE tenant_id = $1 AND node_id = 'node-race' AND reinstated_at IS NULL",
+        )
+        .bind(tenant_id)
+        .execute(&db.admin)
+        .await
+        .expect("the reinstatement");
+        enclaves.insert(&an_enclave(tenant_id, "node-race")).await.expect("a reinstated node enrols");
         pool.close().await;
         db.drop().await;
     }

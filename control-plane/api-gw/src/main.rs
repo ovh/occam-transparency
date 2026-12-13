@@ -241,6 +241,14 @@ async fn main() -> anyhow::Result<()> {
     let gpu_route = occam_shared::gpu_appraisal::route_from_env().map_err(|e| anyhow::anyhow!("{e}"))?;
     rest::well_known::set_gpu_route(gpu_route);
     info!(route = %gpu_route, "GPU route published (OCCAM_GPU_ROUTE)");
+    // ── Unbound Relying Party nonces (S-NONCEROW) ───────────────────────
+    // OCCAM_UNBOUND_RP_NONCE: accept (unset) or refuse a Relying Party nonce
+    // the quote does not commit to (binding v1). Any other value stops the
+    // start. Measured in the decision-plane guests.
+    let unbound_rp_nonce =
+        occam_shared::attest_binding::unbound_nonce_from_env().map_err(|e| anyhow::anyhow!("{e}"))?;
+    rest::well_known::set_unbound_rp_nonce(unbound_rp_nonce);
+    info!(setting = unbound_rp_nonce.as_str(), "unbound Relying Party nonces (OCCAM_UNBOUND_RP_NONCE)");
     // The release log the discovery document names (2026-10-30, lot
     // TRANSPARENCY): https or unset, refused at start otherwise. In the
     // decision-plane guests it is measured.

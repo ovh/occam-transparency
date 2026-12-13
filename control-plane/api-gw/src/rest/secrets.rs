@@ -62,7 +62,11 @@
 //!     of the policy by the table's owner within a result's TTL - clearing
 //!     `retired_at` after a signed retirement, dropping
 //!     `require_split_secret` - was not caught. One policy row and the
-//!     tenant's epoch, not the whole set.
+//!     tenant's epoch, not the whole set. Conditions 10 and 13 are then held
+//!     to that signed policy as well ([`signed_release_refusal`],
+//!     S-EVALROW2, 2026-12-12): until then they read `require_split_secret`
+//!     and `gpu_min_count` only from the release row's own JOIN, a second
+//!     statement the digest never covered.
 //! 13. when the secret requires GPU evidence (`require_gpu_evidence`, B300-10,
 //!     AI-REL-01), the result is of a composite type and carries `gpu_claims`,
 //!     at least as many as the deciding policy's `gpu_min_count` and at least
@@ -70,12 +74,27 @@
 //!     only when NVIDIA's NRAS verified every GPU of it (B300-09, B300-13); a
 //!     composite attestation without GPU evidence is a CPU-only result
 //!     (AI-EVD-06, B300-10), which this condition refuses. Checked after 12,
-//!     so that under a signed policy the `gpu_min_count` read is the one the
-//!     result's digest covers. `occam-image register` sets the requirement on
+//!     against the release row's `gpu_min_count` and, under a signed policy,
+//!     against the signed one too (S-EVALROW2): the row read is not the one
+//!     the result's digest covers. `occam-image register` sets the requirement on
 //!     a GPU image's weights key, so that the image's initramfs, which
 //!     attests without a driver, unlocks the root and `/data` and never the
 //!     weights: the two-step release. A store never lowers it (D16,
 //!     [`gpu_requirement_on_store`]).
+//! 14. the result was not issued before its policy's row last changed
+//!     (`policies.updated_at`, compared at the second,
+//!     [`issued_before_the_policy_changed`]; S-LOW1212, X-f110d9990d, the
+//!     core security audit of 2026-12-12): every UPDATE of the row moves it
+//!     (`trg_policies_updated_at`), the tenant's `PUT /policies/{id}` above
+//!     all. Until 2026-12-13 a tenant that does not sign its policies
+//!     tightened one and the results issued under the old rules kept
+//!     releasing until they expired. The agent attests again within a
+//!     minute; a result presented by a Relying Party must be taken again.
+//! 15. when the result names a signed policy, its `signer` is the thumbprint
+//!     of the tenant's key in force now (`claim_signed_by_key_in_force`,
+//!     checked in [`signed_policy_refusal`]; S-LOW1212, X-c56b894219): a key
+//!     rotation moves neither the epoch nor the rows, and until 2026-12-13 a
+//!     result issued under the set the retired key signed kept releasing.
 //!
 //! Its `iss` is checked too, in `verify_attestation`, since audit H1
 //! (2026-10-03). And `protect_for_enclave` refuses an enclave the tenant does
@@ -87,7 +106,7 @@
 //! caller's business, and saying would turn this into an oracle. (A database
 //! or KMS fault is a 503, not a 403.) This list said "six conditions" until
 //! 2026-09-24, and eight until 2026-10-05, when it reached twelve; thirteen
-//! since B300-10 (2026-10-14).
+//! since B300-10 (2026-10-14), fifteen since 2026-12-13 (S-LOW1212).
 //!
 //! A caller of another tenant gets that same 403 for every name - a name its
 //! own tenant holds, a name the result's tenant holds, a name nobody holds -
@@ -178,7 +197,7 @@ pub fn routes() -> Router<AppState> {
 /// admin token, because the enclave could not make the call.
 ///
 /// Mounted beside `/v1/heartbeat` and `/v1/attest`, behind the same client
-/// certificate verification. Same handler, so the thirteen conditions of the
+/// certificate verification. Same handler, so the fifteen conditions of the
 /// module documentation are the same on both paths; condition 9 is the
 /// caller binding, which on this path holds an agent to its own enclave.
 pub fn agent_routes() -> Router<AppState> {
@@ -1400,16 +1419,19 @@ struct ReleaseRow {
     /// The fewest GPUs the deciding policy admits (condition 13): the policy
     /// joined is the secret's, which condition 6 holds equal to the result's.
     gpu_min_count: i16,
+    /// When the policy's row last changed (condition 14, S-LOW1212): every
+    /// UPDATE of `policies` moves it (`trg_policies_updated_at`).
+    policy_updated_at: chrono::DateTime<chrono::Utc>,
 }
 
-/// The release's one read (conditions 5, 6, 10, 11 and 13): the secret's row
+/// The release's one read (conditions 5, 6, 10, 11, 13 and 14): the secret's row
 /// and its policy's, an INNER JOIN on the secret's own tenant, so that a
 /// secret whose policy is gone, or is another tenant's, releases nothing.
 /// Read by column name into [`ReleaseRow`]; `pg_integration::the_release_reads_what_was_stored`
 /// runs it against the reference schema, as a role holding only its grants.
 const RELEASE_SECRET_SQL: &str = "SELECT s.policy_id, s.ciphertext, s.is_share, \
             p.require_split_secret, p.name AS policy_name, p.retired_at, \
-            s.require_gpu_evidence, p.gpu_min_count \
+            s.require_gpu_evidence, p.gpu_min_count, p.updated_at AS policy_updated_at \
      FROM released_secrets s \
      JOIN policies p ON p.id = s.policy_id AND p.tenant_id = s.tenant_id \
      WHERE s.tenant_id = $1 AND s.name = $2";
@@ -1426,11 +1448,23 @@ async fn fetch_release_row(
     sqlx::query_as(RELEASE_SECRET_SQL).bind(tenant).bind(name).fetch_optional(db).await
 }
 
+/// Condition 14 (S-LOW1212, X-f110d9990d): whether a result issued at `iat`
+/// (seconds, the JWT's) predates the last change of its policy's row.
+///
+/// Compared at the second: `iat` has no finer resolution, so `updated_at` is
+/// truncated to its second first, and a result issued in the same second as
+/// the change is not refused (it may have been decided under the new row).
+/// The two clocks are not one: `iat` is the decision-plane guest's,
+/// `updated_at` the database's `NOW()`.
+const fn issued_before_the_policy_changed(iat: i64, policy_updated_at: chrono::DateTime<chrono::Utc>) -> bool {
+    iat < policy_updated_at.timestamp()
+}
+
 /// `POST /api/v1/secrets/:name/release` - release a secret against an
 /// Attestation Result.
 ///
 /// SECURITY: every refusal answers the same 403. Which of the conditions
-/// (thirteen - see the module doc) failed is not the caller's business, and distinguishing them would let an
+/// (fifteen - see the module doc) failed is not the caller's business, and distinguishing them would let an
 /// attacker probe policies, tenants and secret names one request at a time.
 /// A fault is no refusal: a read of the secret's row that fails is a 503, as
 /// the module doc says (the handler answered it 403 until B300-10's review).
@@ -1518,6 +1552,7 @@ async fn release_secret(
         retired_at,
         require_gpu_evidence,
         gpu_min_count,
+        policy_updated_at,
     } = match fetch_release_row(&state.db, claims.tenant_id, &name).await {
         Ok(Some(row)) => row,
         Ok(None) => return refused(),
@@ -1534,6 +1569,22 @@ async fn release_secret(
             tenant_id = %claims.tenant_id,
             name = %name,
             "secrets: attestation passed a different policy, or did not pass"
+        );
+        return refused();
+    }
+    // 14. A result issued before its policy's row last changed releases
+    // nothing (S-LOW1212, X-f110d9990d, the core security audit of
+    // 2026-12-12): until then a tenant that does not sign its policies
+    // tightened one (a measurement removed, `tcb_policy` raised) and every
+    // result issued under the old rules kept releasing its secrets until it
+    // expired; a signed tenant's edit was already caught by 12.
+    if issued_before_the_policy_changed(claims.iat, policy_updated_at) {
+        tracing::warn!(
+            tenant_id = %claims.tenant_id,
+            name = %name,
+            iat = claims.iat,
+            policy_updated_at = %policy_updated_at,
+            "secrets: the result was issued before its policy last changed"
         );
         return refused();
     }
@@ -1567,13 +1618,26 @@ async fn release_secret(
     };
 
     // 12. The signed policy the result names is still the one in force.
-    if let Some(refusal) = signed_policy_refusal(&state, &claims, &region, &name, refused).await {
-        return refusal;
+    let signed_now = match signed_policy_refusal(&state, &claims, &region, &name, refused).await {
+        Ok(policy) => policy,
+        Err(refusal) => return *refusal,
+    };
+    // 10 and 13 again under that signed policy (S-EVALROW2, 2026-12-12): its
+    // `require_split_secret` and its GPU minimum as the tenant signed them,
+    // from the policy whose digest 12 matched, not from the release row's
+    // JOIN, a statement of its own the database can answer otherwise. In
+    // addition to the row's checks, never in place of them.
+    if let Some(reason) = signed_now
+        .as_ref()
+        .and_then(|policy| signed_release_refusal(policy, is_share, require_gpu_evidence, &claims))
+    {
+        tracing::warn!(tenant_id = %claims.tenant_id, name = %name, %reason, "secrets: release refused");
+        return refused();
     }
     // 13. A secret that requires GPU evidence is released only on a result
     // whose GPUs NRAS verified, as many as the deciding policy's minimum
-    // (B300-10, AI-REL-01). After 12, which re-encoded the policy row this
-    // minimum was read from against the result's digest.
+    // (B300-10, AI-REL-01), as the release row reads it; under a signed
+    // policy the signed minimum is held just above as well.
     if let Some(reason) = gpu_evidence_refusal(require_gpu_evidence, gpu_min_count, &claims) {
         tracing::warn!(tenant_id = %claims.tenant_id, name = %name, %reason, "secrets: release refused");
         return refused();
@@ -2005,15 +2069,23 @@ pub async fn seed_release_epoch_floor(pool: &sqlx::PgPool) {
 /// [`RELEASE_EPOCH_FLOOR`], and the policy row as it is now encodes to the
 /// result's digest
 /// (`occam_shared::policy_set_store::claim_still_in_force`, the one reading
-/// of that rule).
+/// of that rule). And since 2026-12-13 (S-LOW1212, X-c56b894219) the claim's
+/// `signer` is the thumbprint of the tenant's key in force now
+/// (`claim_signed_by_key_in_force`): after a key rotation, a result issued
+/// under the set the retired key signed releases nothing.
 ///
-/// `None` lets the release go on: so does a result naming no signed policy,
-/// which [`signed_policy_allows`] has already refused for a tenant with a
-/// key. A database or OKMS fault is a 503, as everywhere in this handler; a
-/// row that cannot be read as the tenant signs it is the uniform 403.
+/// `Ok` lets the release go on, with the signed policy whose digest matched
+/// (S-EVALROW2: the release then holds conditions 10 and 13 to it too,
+/// [`signed_release_refusal`]); `Ok(None)` for a result naming no signed
+/// policy, which [`signed_policy_allows`] has already refused for a tenant
+/// with a key. A database or OKMS fault is a 503, as everywhere in this
+/// handler; a row that cannot be read as the tenant signs it is the uniform
+/// 403. Both are the `Err`, boxed as [`protect_for_enclave`]'s
+/// (`clippy::result_large_err`).
 ///
-/// It costs one `tenants` read and one `policies` row with at most its two
-/// whitelists, whose openings `policy_set_store` caches for a minute; the
+/// It costs one `tenants` read, one read of the key chain (`signature_state`:
+/// the tenant's column and its `whitelist_keys` links) and one `policies` row
+/// with at most its two whitelists, whose openings `policy_set_store` caches for a minute; the
 /// whole set is not re-verified here - policy-engine verified it when the
 /// result was issued, and the epoch is what says nothing was re-signed since.
 async fn signed_policy_refusal(
@@ -2022,10 +2094,14 @@ async fn signed_policy_refusal(
     region: &str,
     name: &str,
     refused: impl FnOnce() -> axum::response::Response,
-) -> Option<axum::response::Response> {
-    use occam_shared::policy_set_store::{claim_still_in_force, epoch_in_force, load_signable_policy};
+) -> Result<Option<occam_shared::policy_set::SignablePolicy>, Box<axum::response::Response>> {
+    use occam_shared::policy_set_store::{
+        claim_signed_by_key_in_force, claim_still_in_force, epoch_in_force, load_signable_policy, signature_state,
+    };
 
-    let claim = claims.policy.as_ref()?;
+    let Some(claim) = claims.policy.as_ref() else {
+        return Ok(None);
+    };
     let unavailable = || {
         error_response(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -2037,31 +2113,56 @@ async fn signed_policy_refusal(
         Ok(epoch) => epoch,
         Err(e) if e.is_transient() => {
             tracing::error!(error = %e, "secrets: the policy-set epoch could not be read; nothing released");
-            return Some(unavailable());
+            return Err(Box::new(unavailable()));
         }
         Err(e) => {
             tracing::warn!(tenant_id = %claims.tenant_id, name = %name, error = %e, "secrets: release refused");
-            return Some(refused());
+            return Err(Box::new(refused()));
         }
     };
     if let Err(e) = RELEASE_EPOCH_FLOOR.admit(claims.tenant_id, epoch_now) {
         tracing::warn!(tenant_id = %claims.tenant_id, name = %name, error = %e, "secrets: release refused");
-        return Some(refused());
+        return Err(Box::new(refused()));
+    }
+    // 12b. The key that signed the set the result names is the tenant's key
+    // in force now (S-LOW1212, X-c56b894219, the core security audit of
+    // 2026-12-12): a rotation moves neither the epoch nor the rows, so a
+    // result issued under the set the retired key signed released the
+    // tenant's secrets until it expired. One read of the key chain, through
+    // the reader every signed path uses (`signature_state`).
+    let key_now = match signature_state(&state.db, claims.tenant_id).await {
+        Ok(signature) => signature.public_key,
+        Err(e) if e.is_transient() => {
+            tracing::error!(error = %e, "secrets: the tenant's key could not be read; nothing released");
+            return Err(Box::new(unavailable()));
+        }
+        Err(e) => {
+            tracing::warn!(tenant_id = %claims.tenant_id, name = %name, error = %e, "secrets: release refused");
+            return Err(Box::new(refused()));
+        }
+    };
+    if !claim_signed_by_key_in_force(claim, key_now.as_deref()) {
+        tracing::warn!(
+            tenant_id = %claims.tenant_id,
+            name = %name,
+            "secrets: the result names a set signed by a key that is no longer the tenant's key in force"
+        );
+        return Err(Box::new(refused()));
     }
     let policy_now =
         match load_signable_policy(&state.db, &*state.kms, claims.tenant_id, region, claim.id).await {
             Ok(policy) => policy,
             Err(e) if e.is_transient() => {
                 tracing::warn!(error = %e, "secrets: the signed policy could not be re-read; nothing released");
-                return Some(unavailable());
+                return Err(Box::new(unavailable()));
             }
             Err(e) => {
                 tracing::warn!(tenant_id = %claims.tenant_id, name = %name, error = %e, "secrets: release refused");
-                return Some(refused());
+                return Err(Box::new(refused()));
             }
         };
     if claim_still_in_force(claim, epoch_now, policy_now.as_ref()) {
-        return None;
+        return Ok(policy_now);
     }
     tracing::warn!(
         tenant_id = %claims.tenant_id,
@@ -2070,7 +2171,34 @@ async fn signed_policy_refusal(
         epoch_now,
         "secrets: the signed policy the result names is no longer the one in force"
     );
-    Some(refused())
+    Err(Box::new(refused()))
+}
+
+/// Conditions 10 and 13 under the signed policy whose digest condition 12
+/// matched (S-EVALROW2, the core security audit of 2026-12-12): its
+/// `require_split_secret` and its GPU part's `min_count` as the tenant
+/// signed them. `None` lets the release go on.
+///
+/// The release row's JOIN reads the same two columns in a statement of its
+/// own, which the digest check never held: a database that answers that
+/// statement otherwise than the signed policy's re-read (a view keyed on the
+/// statement, a row rewritten between the two) released a whole value of
+/// its choosing under a policy the tenant signed split-only. This is held
+/// in addition to the row's checks: in a database that answers truly both
+/// read the same values, so this refuses nothing the row's checks let
+/// through. A policy without a GPU part signs no minimum, read as 0
+/// (the row's own minimum is still held by condition 13).
+fn signed_release_refusal(
+    policy: &occam_shared::policy_set::SignablePolicy,
+    is_share: bool,
+    require_gpu_evidence: bool,
+    claims: &AttestationClaims,
+) -> Option<&'static str> {
+    if !release_kind_allowed(policy.require_split_secret, is_share) {
+        return Some("the signed policy requires a split secret and this one is stored whole");
+    }
+    let signed_min = policy.gpu.as_ref().map_or(0, |gpu| gpu.min_count);
+    gpu_evidence_refusal(require_gpu_evidence, i16::from(signed_min), claims)
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -2689,9 +2817,9 @@ mod frozen_audit_details_tests {
 #[cfg(test)]
 mod gpu_requirement_tests {
     use super::{
-        gpu_evidence_refusal, gpu_requirement_on_store, release_audit_details, release_audit_details_gpu,
-        release_gpu_count, stored_audit_details, stored_audit_details_gpu, GpuRequirementLowered, SecretSummary, SECRET_PAGE,
-        STORE_SECRET_SQL,
+        gpu_evidence_refusal, gpu_requirement_on_store, issued_before_the_policy_changed, release_audit_details,
+        release_audit_details_gpu, release_gpu_count, signed_release_refusal, stored_audit_details, stored_audit_details_gpu, GpuRequirementLowered,
+        SecretSummary, SECRET_PAGE, STORE_SECRET_SQL,
     };
     use occam_shared::types::{AttestationClaims, TeeType};
     use uuid::Uuid;
@@ -2736,6 +2864,55 @@ mod gpu_requirement_tests {
         cpu.tee_type = TeeType::SevSnp;
         cpu.gpu_claims = None;
         assert_eq!(gpu_evidence_refusal(false, 0, &cpu), None);
+    }
+
+    /// S-EVALROW2 (the core security audit of 2026-12-12): under a signed
+    /// policy, conditions 10 and 13 hold to the policy whose digest
+    /// condition 12 matched, whatever the release row's JOIN read: a whole
+    /// secret under a policy signed split-only, and fewer GPUs than the
+    /// signed minimum, are refused; a share, or a policy signed without the
+    /// requirement, goes on. The release calls it after 12, in addition to
+    /// the row's checks.
+    ///
+    /// To watch it fail: read `false` for `policy.require_split_secret`, or
+    /// `0` for the signed minimum, in `signed_release_refusal`.
+    #[test]
+    fn s_evalrow2_the_signed_policy_holds_conditions_10_and_13() {
+        use occam_shared::policy_set::{SignableGpu, SignablePolicy};
+        let split = SignablePolicy { require_split_secret: true, ..SignablePolicy::default() };
+        let cpu = {
+            let mut c = composite();
+            c.tee_type = TeeType::SevSnp;
+            c.gpu_claims = None;
+            c
+        };
+        assert_eq!(
+            signed_release_refusal(&split, false, false, &cpu),
+            Some("the signed policy requires a split secret and this one is stored whole"),
+            "a whole secret under a policy signed split-only"
+        );
+        assert_eq!(signed_release_refusal(&split, true, false, &cpu), None, "a share under it");
+        let whole = SignablePolicy::default();
+        assert_eq!(signed_release_refusal(&whole, false, false, &cpu), None, "no requirement signed");
+
+        let three = SignablePolicy {
+            gpu: Some(SignableGpu { min_count: 3, ..SignableGpu::default() }),
+            ..SignablePolicy::default()
+        };
+        assert_eq!(
+            signed_release_refusal(&three, true, true, &with_gpus(2)),
+            Some("the secret requires GPU evidence and the result carries fewer GPUs than the deciding policy's gpu_min_count"),
+            "fewer GPUs than the signed minimum"
+        );
+        assert_eq!(signed_release_refusal(&three, true, true, &with_gpus(3)), None, "as many as signed");
+        assert_eq!(signed_release_refusal(&three, true, false, &with_gpus(2)), None, "a secret without the requirement");
+        assert_eq!(signed_release_refusal(&whole, true, true, &with_gpus(1)), None, "no GPU part signed: no minimum");
+        let source = include_str!("secrets.rs").replace("\r\n", "\n");
+        let release = &source[source.find("async fn release_secret(").expect("the handler")..];
+        let twelve = release.find("match signed_policy_refusal(&state, &claims, &region, &name, refused).await {").expect("12");
+        let signed = release.find("signed_release_refusal(policy, is_share, require_gpu_evidence, &claims)").expect("the signed rules");
+        let opened = release.find("occam_shared::column_binding::open_for_tenant(").expect("the secret opened");
+        assert!(twelve < signed && signed < opened, "after 12, before the secret is opened");
     }
 
     #[test]
@@ -2895,7 +3072,9 @@ mod gpu_requirement_tests {
             "a failed read is a 503"
         );
         // The handler's code, comments removed: each value is named twice,
-        // where the read's row is taken apart and where condition 13 is asked.
+        // where the read's row is taken apart and where condition 13 is asked;
+        // require_gpu_evidence a third time, handed to the signed policy's own
+        // check after condition 12 (S-EVALROW2).
         let code: String = release
             .lines()
             .map(|l| l.split("//").next().unwrap_or(""))
@@ -2911,8 +3090,69 @@ mod gpu_requirement_tests {
                 })
                 .count()
         };
-        assert_eq!(named("require_gpu_evidence"), 2, "require_gpu_evidence bound or read again in the handler");
+        assert_eq!(named("require_gpu_evidence"), 3, "require_gpu_evidence bound or read again in the handler");
         assert_eq!(named("gpu_min_count"), 2, "gpu_min_count bound or read again in the handler");
+    }
+
+    /// S-LOW1212 (X-f110d9990d): condition 14 is asked in the handler, on
+    /// the result's `iat` and the `updated_at` the release row read, after
+    /// the read and before the secret is opened. Read from the source; the
+    /// comparison itself runs against a real row in
+    /// `pg_integration::pg_integration_a_policy_edit_ends_the_results_issued_before_it`.
+    ///
+    /// To watch it fail: `tools/watch-new-tests-fail.py --only S-LOW1212:`.
+    #[test]
+    fn s_low1212_condition_14_is_asked_before_the_secret_is_opened() {
+        let source = include_str!("secrets.rs").replace("\r\n", "\n");
+        let release = body_of(&source, "async fn release_secret(");
+        let at = |needle: &str| release.find(needle).unwrap_or_else(|| panic!("not in release_secret: {needle}"));
+        let read = at("match fetch_release_row(&state.db, claims.tenant_id, &name).await {");
+        let fourteen = at("if issued_before_the_policy_changed(claims.iat, policy_updated_at) {");
+        let opened = at("occam_shared::column_binding::open_for_tenant(");
+        assert!(read < fourteen && fourteen < opened, "the order: {read} {fourteen} {opened}");
+        assert!(
+            release[fourteen..].lines().take(9).any(|l| l.trim() == "return refused();"),
+            "condition 14 refuses"
+        );
+    }
+
+    /// S-LOW1212 (X-c56b894219): the release holds a signed claim's `signer`
+    /// to the tenant's key in force, read through `signature_state`, after
+    /// the epoch and before the policy row is re-read; a key that cannot be
+    /// read is a 503, never a release. Read from the source; the check itself
+    /// runs against a rotated chain in occam-shared's
+    /// `pg_integration_a_rotated_key_ends_the_claims_its_predecessor_signed`.
+    ///
+    /// To watch it fail: `tools/watch-new-tests-fail.py --only S-LOW1212:`.
+    #[test]
+    fn s_low1212_a_signed_claim_is_held_to_the_key_in_force() {
+        let source = include_str!("secrets.rs").replace("\r\n", "\n");
+        let refusal = body_of(&source, "async fn signed_policy_refusal(");
+        let at = |needle: &str| refusal.find(needle).unwrap_or_else(|| panic!("not in signed_policy_refusal: {needle}"));
+        let epoch = at("RELEASE_EPOCH_FLOOR.admit(claims.tenant_id, epoch_now)");
+        let key = at("let key_now = match signature_state(&state.db, claims.tenant_id).await {");
+        let check = at("if !claim_signed_by_key_in_force(claim, key_now.as_deref()) {");
+        let row = at("load_signable_policy(&state.db, &*state.kms, claims.tenant_id, region, claim.id)");
+        assert!(epoch < key && key < check && check < row, "the order: {epoch} {key} {check} {row}");
+        assert!(
+            refusal[key..check].contains("Err(e) if e.is_transient() => {") && refusal[key..check].contains("unavailable()"),
+            "a key that cannot be read is a 503"
+        );
+        assert!(
+            refusal[check..row].contains("return Err(Box::new(refused()));"),
+            "a claim of another key is refused"
+        );
+    }
+
+    /// S-LOW1212 (X-f110d9990d): condition 14 at the second. A result issued
+    /// in the second its policy changed, or later, is not refused; one issued
+    /// a second before is.
+    #[test]
+    fn s_low1212_a_result_of_the_second_its_policy_changed_is_not_refused() {
+        let changed = chrono::DateTime::from_timestamp(1_760_000_000, 999_000_000).expect("a time");
+        assert!(!issued_before_the_policy_changed(1_760_000_000, changed), "the same second refused");
+        assert!(!issued_before_the_policy_changed(1_760_000_001, changed));
+        assert!(issued_before_the_policy_changed(1_759_999_999, changed), "a second before admitted");
     }
 
     /// The store reads the stored requirement and applies D16 before it
@@ -3148,7 +3388,7 @@ mod receipt_tests {
 
 #[cfg(test)]
 mod pg_integration {
-    use super::{fetch_release_row, store_receipt, ReleaseRow, STORE_SECRET_SQL};
+    use super::{fetch_release_row, issued_before_the_policy_changed, store_receipt, ReleaseRow, STORE_SECRET_SQL};
     use sqlx::postgres::PgPoolOptions;
     use uuid::Uuid;
 
@@ -3351,7 +3591,11 @@ mod pg_integration {
                 retired_at,
                 require_gpu_evidence,
                 gpu_min_count,
+                policy_updated_at,
             } = weights;
+            if policy_updated_at.timestamp() <= 0 {
+                return Err(format!("the policy's updated_at read back as {policy_updated_at}").into());
+            }
             let got = (policy_id, ciphertext, is_share, require_split_secret, policy_name, retired_at.is_some());
             if got != (gpu, b"weights".to_vec(), true, true, "image-gpu".to_owned(), false) {
                 return Err(format!("the weights read back as {got:?}").into());
@@ -3389,6 +3633,97 @@ mod pg_integration {
             panic!("{e}");
         }
         if let Err(e) = unconverged {
+            panic!("{e}");
+        }
+    }
+
+    /// `update_updated_at()` and `trg_policies_updated_at`, read out of the
+    /// migration: the fixture's DDL has no trigger, and every UPDATE of
+    /// `policies` moves `updated_at` only through it.
+    async fn policies_updated_at_trigger(admin: &sqlx::PgPool, schema: &str) {
+        let function = occam_shared::schema_fixture::function(schema, "update_updated_at");
+        let trigger = occam_shared::schema_fixture::statements(schema)
+            .into_iter()
+            .find(|s| s.starts_with("CREATE TRIGGER trg_policies_updated_at "))
+            .expect("the trigger is in the migration");
+        for statement in [function, trigger] {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(statement)).execute(admin).await.expect("the trigger applies");
+        }
+    }
+
+    /// S-LOW1212 (X-f110d9990d of the core security audit of 2026-12-12),
+    /// as a role holding only api-gw's grants: the release row carries the
+    /// policy's `updated_at`; a result issued in the second the row was
+    /// read is not refused by condition 14; the tenant's edit of the policy
+    /// (an UPDATE that names no `updated_at`, which the migration's trigger
+    /// moves) a second later makes that result refused, and a result issued
+    /// in the second of the edit is not.
+    ///
+    /// To watch it fail: `tools/watch-new-tests-fail.py --only S-LOW1212:`.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL superuser: set OCCAM_TEST_DATABASE_URL"]
+    async fn pg_integration_a_policy_edit_ends_the_results_issued_before_it() {
+        let url = std::env::var("OCCAM_TEST_DATABASE_URL")
+            .expect("OCCAM_TEST_DATABASE_URL: this test was asked for and has no database");
+        let scratch = format!("occam_release_edit_{}", Uuid::new_v4().simple());
+        let bootstrap = PgPoolOptions::new().max_connections(1).connect(&url).await.expect("connects");
+        run(&bootstrap, &format!("CREATE SCHEMA {scratch}")).await;
+        bootstrap.close().await;
+
+        let admin = pool_in(&url, &scratch, None).await;
+        let current: String =
+            sqlx::query_scalar("SELECT current_schema()").fetch_one(&admin).await.expect("current_schema()");
+        assert_eq!(current, scratch, "search_path did not take; refusing to apply DDL");
+        for statement in occam_shared::schema_fixture::ddl(SCHEMA) {
+            run(&admin, &statement).await;
+        }
+        policies_updated_at_trigger(&admin, SCHEMA).await;
+        run(&admin, &format!("CREATE ROLE {scratch} NOLOGIN")).await;
+        run(&admin, &format!("GRANT USAGE ON SCHEMA {scratch} TO {scratch}")).await;
+        for grant in grants(&TABLES, &scratch) {
+            run(&admin, &grant).await;
+        }
+        let tenant = Uuid::new_v4();
+        run(&admin, &format!(
+            "INSERT INTO tenants (id, name, home_region, encryption_key_ref, pki_ca_key_ref) \
+             VALUES ('{tenant}', 'release-{tenant}', 'eu-west-gra', 'E-{tenant}', 'P-{tenant}')"
+        ))
+        .await;
+        let policy = a_policy(&admin, tenant, "image-cpu", false, 0, false).await;
+        a_secret(&admin, tenant, "root", policy, false, false).await;
+
+        let app = pool_in(&url, &scratch, Some(&scratch)).await;
+        let outcome = async {
+            let before = fetch_release_row(&app, tenant, "root").await?.ok_or("no row for the root")?.policy_updated_at;
+            let issued = before.timestamp();
+            if issued_before_the_policy_changed(issued, before) {
+                return Err("a result of the second the row was read is refused".into());
+            }
+            // The edit a second later, as api-gw's role: the trigger moves
+            // `updated_at`, the statement does not name it.
+            tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+            sqlx::query("UPDATE policies SET require_split_secret = true WHERE id = $1")
+                .bind(policy)
+                .execute(&app)
+                .await?;
+            let after = fetch_release_row(&app, tenant, "root").await?.ok_or("no row after the edit")?.policy_updated_at;
+            if after <= before {
+                return Err(format!("the edit did not move updated_at: {before} then {after}").into());
+            }
+            if !issued_before_the_policy_changed(issued, after) {
+                return Err(format!("a result issued at {issued} still releases after the edit at {after}").into());
+            }
+            if issued_before_the_policy_changed(after.timestamp(), after) {
+                return Err("a result of the edit's second is refused".into());
+            }
+            Ok::<(), Box<dyn std::error::Error>>(())
+        }
+        .await;
+        app.close().await;
+        run(&admin, &format!("DROP SCHEMA {scratch} CASCADE")).await;
+        run(&admin, &format!("DROP OWNED BY {scratch}")).await;
+        run(&admin, &format!("DROP ROLE {scratch}")).await;
+        if let Err(e) = outcome {
             panic!("{e}");
         }
     }

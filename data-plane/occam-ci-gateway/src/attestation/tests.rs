@@ -166,6 +166,42 @@ async fn three_per_address_per_minute_then_rate_limited() {
     limit.admit(a).expect("the window passed");
 }
 
+/// S-LOW1212 (F-ab98fd1770 of the audit of 2026-12-12): the addresses of
+/// one IPv6 /64 share one bound, an IPv4-mapped address is its IPv4 one, and
+/// another /64 has its own.
+#[tokio::test(start_paused = true)]
+async fn one_ipv6_slash_64_is_one_address() {
+    let limit = RateLimit::new();
+    for host in ["2001:db8:1:2::1", "2001:db8:1:2::2", "2001:db8:1:2:ffff:ffff:ffff:ffff"] {
+        limit.admit(host.parse().expect("ip")).expect("within the /64's three");
+    }
+    let refused = limit.admit("2001:db8:1:2:abcd::9".parse().expect("ip")).expect_err("the /64's fourth");
+    assert_eq!((refused.status, refused.code), (429, "rate_limited"));
+    limit.admit("2001:db8:1:3::1".parse().expect("ip")).expect("another /64");
+    let v4: IpAddr = "203.0.113.9".parse().expect("ip");
+    for _ in 0..3 {
+        limit.admit(v4).expect("admitted");
+    }
+    limit.admit("::ffff:203.0.113.9".parse().expect("ip")).expect_err("the mapped address is the IPv4 one");
+    assert_eq!(bound_key("2001:db8:1:2:3:4:5:6".parse().expect("ip")), "2001:db8:1:2::".parse::<IpAddr>().expect("ip"));
+}
+
+/// S-LOW1212: the addresses remembered never pass their bound, the one used
+/// longest ago forgotten when every window is fresh.
+#[tokio::test(start_paused = true)]
+async fn the_addresses_remembered_never_pass_their_bound() {
+    let limit = RateLimit::with_addresses(3, Duration::from_secs(60), 4);
+    for i in 1..=10_u8 {
+        limit.admit(IpAddr::from([198, 51, 100, i])).expect("a new address");
+        tokio::time::advance(Duration::from_millis(10)).await;
+    }
+    let seen = limit.seen.lock().expect("lock");
+    assert_eq!(seen.len(), 4);
+    assert!(seen.contains_key(&IpAddr::from([198, 51, 100, 10])), "the newest kept");
+    assert!(!seen.contains_key(&IpAddr::from([198, 51, 100, 1])), "the oldest forgotten");
+    drop(seen);
+}
+
 #[test]
 fn the_address_is_the_peers_unless_a_trusted_proxy_forwards() {
     let peer: SocketAddr = "10.42.0.9:5555".parse().expect("peer");

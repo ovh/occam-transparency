@@ -30,9 +30,11 @@
 //!    none: anybody able to answer for KDS could revoke every enclave in a
 //!    region, or none. Until that day the list was accepted when ANY
 //!    certificate of the chain verified it, whatever issuer it named.
-//! 2. Freshness. A list past its `nextUpdate` is refused rather than used,
-//!    because a stale list trusted silently is a revocation that never
-//!    arrives.
+//! 2. Freshness. A list past its `nextUpdate` is refused rather than used
+//!    ([`check_at`]), because a stale list trusted silently is a revocation
+//!    that never arrives. Its revocations are not stale, though: since
+//!    2026-12-12 [`read_at`] reads them without the freshness refusal, for
+//!    the SEV-SNP verifier's list on hand (S-ARKCRLSTALE).
 //! 3. The subject's serial number against the revoked entries.
 //!
 //! # AMD's list is the ARK's
@@ -56,7 +58,14 @@
 //! cache was fixed to stop.
 //!
 //! What is NOT fail-open: a list that was read and names the serial. That
-//! refuses, always.
+//! refuses, always, whatever the list's age: a verified list past its
+//! `nextUpdate` can only name revocations that were true when it was
+//! signed, so the SEV-SNP verifier still honours what a stale cached list
+//! names ([`read_at`], S-ARKCRLSTALE, 2026-12-12). Nor is a list fetched
+//! just now and already past its `nextUpdate`: the SEV-SNP verifier refuses
+//! the attestation then ([`RevocationCheck::Expired`]), as the threat
+//! model's N6 states. A stale list that names nothing, and no list at all,
+//! remain fail-open.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -83,6 +92,12 @@ pub enum RevocationCheck {
     Revoked,
     /// No usable list. The attestation proceeds; see the module note.
     Unavailable,
+    /// The list was fetched just now, verified, names none of the
+    /// certificates it was read for, and is past its `nextUpdate`: the
+    /// manufacturer is serving a list it no longer stands behind. Refuses
+    /// (S-ARKCRLSTALE, 2026-12-12, the threat model's N6). Only the SEV-SNP
+    /// verifier answers it; [`check_at`] never does.
+    Expired,
 }
 
 /// A fetched list and when it arrived.
@@ -94,6 +109,8 @@ struct CachedCrl {
 /// Per-product CRL cache, keyed by the KDS product name.
 pub struct CrlCache {
     lists: Mutex<HashMap<String, CachedCrl>>,
+    /// How long an entry is fresh: [`CRL_TTL`], and in tests any other.
+    ttl: Duration,
 }
 
 impl Default for CrlCache {
@@ -108,6 +125,18 @@ impl CrlCache {
     pub fn new() -> Self {
         Self {
             lists: Mutex::new(HashMap::new()),
+            ttl: CRL_TTL,
+        }
+    }
+
+    /// An empty cache whose entries are fresh for `ttl`: a test reaches the
+    /// stale path with `Duration::ZERO` without waiting six hours.
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_ttl(ttl: Duration) -> Self {
+        Self {
+            lists: Mutex::new(HashMap::new()),
+            ttl,
         }
     }
 
@@ -118,7 +147,7 @@ impl CrlCache {
             .lock()
             .ok()?
             .get(product)
-            .filter(|entry| entry.fetched_at.elapsed() <= CRL_TTL)
+            .filter(|entry| entry.fetched_at.elapsed() <= self.ttl)
             .map(|entry| entry.der.clone())
     }
 
@@ -189,6 +218,48 @@ pub fn check_at(
     subject: &Certificate,
     now: SystemTime,
 ) -> Result<RevocationCheck, AttestationError> {
+    let list = read_at(crl_der, issuers, subject, now)?;
+    if list.expired {
+        return Err(fail("the CRL is past its nextUpdate"));
+    }
+    Ok(if list.revoked {
+        RevocationCheck::Revoked
+    } else {
+        RevocationCheck::NotRevoked
+    })
+}
+
+/// What a list that verified says of one certificate, and whether it is
+/// past its `nextUpdate` at the time it was read for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedList {
+    /// The list names the certificate's serial.
+    pub revoked: bool,
+    /// The list is past its `nextUpdate`.
+    pub expired: bool,
+}
+
+/// [`check_at`] without the freshness refusal: the list's issuer and
+/// signature are checked as there, its `nextUpdate` is only reported
+/// (S-ARKCRLSTALE, the core security audit of 2026-12-12).
+///
+/// For a caller that holds a verified list past its `nextUpdate` and must
+/// still honour what it names: a stale list can only name revocations that
+/// were true when it was signed, never un-revoke one, so a serial it names
+/// is revoked whatever its age. [`check_at`] refuses such a list before it
+/// reads a serial, and its caller turned that into "revocation not
+/// checked": a revoked ASK named by the list on hand was accepted whenever
+/// a fresh list could not be had.
+///
+/// # Errors
+///
+/// As [`check_at`], except the `nextUpdate` refusal.
+pub fn read_at(
+    crl_der: &[u8],
+    issuers: &[Certificate],
+    subject: &Certificate,
+    now: SystemTime,
+) -> Result<VerifiedList, AttestationError> {
     let crl = CertificateList::from_der(crl_der)
         .map_err(|_| fail("the CRL did not parse as an RFC 5280 CertificateList"))?;
 
@@ -228,11 +299,10 @@ pub fn check_at(
         ));
     }
 
-    if let Some(next) = crl.tbs_cert_list.next_update {
-        if next.to_system_time() < now {
-            return Err(fail("the CRL is past its nextUpdate"));
-        }
-    }
+    let expired = crl
+        .tbs_cert_list
+        .next_update
+        .is_some_and(|next| next.to_system_time() < now);
 
     let serial = subject.tbs_certificate.serial_number.as_bytes();
     let revoked = crl
@@ -241,11 +311,7 @@ pub fn check_at(
         .as_ref()
         .is_some_and(|entries| entries.iter().any(|e| e.serial_number.as_bytes() == serial));
 
-    Ok(if revoked {
-        RevocationCheck::Revoked
-    } else {
-        RevocationCheck::NotRevoked
-    })
+    Ok(VerifiedList { revoked, expired })
 }
 
 /// Verify the CRL's own signature against the certificate that issued it.

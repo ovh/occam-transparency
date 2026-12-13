@@ -379,11 +379,19 @@ impl ParsedSnpReport {
         TcbVersion::from_wire(wire, self.is_turin())
     }
 
+    /// A TCB field of this report as AMD KDS is asked for it
+    /// ([`kds_tcb_wire`]): its reserved bytes zero.
+    fn kds_tcb(&self, wire: [u8; 8]) -> [u8; 8] {
+        kds_tcb_wire(wire, self.is_turin())
+    }
+
     /// The TCB levels whose VCEK may have signed this report, in the order
-    /// they are tried: `CURRENT_TCB`, then `REPORTED_TCB` when it differs.
-    /// `SnpVerifier::verified_vcek` says why both, and why in this order.
+    /// they are tried: `CURRENT_TCB`, then `REPORTED_TCB` when it names
+    /// another level. `SnpVerifier::verified_vcek` says why both, and why in
+    /// this order. Two fields that differ only in reserved bytes name one
+    /// level, one VCEK (S-KDSFLOOD, 2026-12-12).
     fn vcek_tcb_candidates(&self) -> Vec<[u8; 8]> {
-        if self.reported_tcb == self.current_tcb {
+        if self.kds_tcb(self.reported_tcb) == self.kds_tcb(self.current_tcb) {
             vec![self.current_tcb]
         } else {
             vec![self.current_tcb, self.reported_tcb]
@@ -400,13 +408,42 @@ impl ParsedSnpReport {
 /// chip, the TCB level asked for, and the CPUID family and model that pick
 /// the KDS product - and nothing else (see `parse_report` for the day a
 /// wider key made every lookup miss).
+///
+/// The level is hashed as KDS is asked for it ([`kds_tcb_wire`]), not as
+/// the report wrote it (S-KDSFLOOD, the core security audit of 2026-12-12):
+/// the reserved bytes of a TCB field are read by nothing and sent to KDS by
+/// nothing, and hashed raw they let one chip and level take a new key at
+/// every presentation, each a KDS call and a new `pck_cache` row. A genuine
+/// report's reserved bytes are zero (every report in `tests/fixtures/amd/`,
+/// read with Python on 2026-12-12), so its key is the one it had before and
+/// no cached entry moves. The chip id is hashed whole: its 64 bytes are its
+/// significant bytes followed by zeroes, which is exactly what
+/// `collateral_client::significant_chip_id` sends with the zeroes trimmed,
+/// so two keys never name one KDS request. The family and model stay raw: a
+/// genuine model is the processor's own, and every new key costs a fetch
+/// [`KdsBudget`] bounds.
 fn vcek_cache_key(chip_id: &[u8; CHIP_ID_LEN], tcb: [u8; 8], family: u8, model: u8) -> [u8; 32] {
+    let turin = amd_product_name(family, model) == Some(crate::collateral_client::TURIN);
     let mut input = Vec::with_capacity(CHIP_ID_LEN + 8 + 2);
     input.extend_from_slice(chip_id);
-    input.extend_from_slice(&tcb);
+    input.extend_from_slice(&kds_tcb_wire(tcb, turin));
     input.push(family);
     input.push(model);
     occam_shared::crypto::sha256(&input)
+}
+
+/// A TCB field as AMD KDS is asked for it: decoded for its generation by
+/// [`TcbVersion::from_wire`], the one reading of the layout (the KDS
+/// request's SPLs are decoded by it too), and written back in the same
+/// layout with every byte it does not read zero. A field whose reserved
+/// bytes are zero comes back unchanged.
+const fn kds_tcb_wire(wire: [u8; 8], turin: bool) -> [u8; 8] {
+    // `from_wire` gives an FMC component exactly on Turin's layout.
+    let level = TcbVersion::from_wire(wire, turin);
+    match level.fmc {
+        Some(fmc) => [fmc, level.bl, level.tee, level.snp, 0, 0, 0, level.ucode],
+        None => [level.bl, level.tee, 0, 0, 0, 0, level.snp, level.ucode],
+    }
 }
 
 /// A VCEK that has verified a report.
@@ -445,12 +482,20 @@ enum VcekRefusal {
     Signature(AttestationError),
     /// AMD has revoked it. Ends the search: no other level is tried.
     Revoked,
+    /// The revocation list AMD KDS served just now is past its
+    /// `nextUpdate` (S-ARKCRLSTALE, the threat model's N6). Ends the search
+    /// like `Revoked`: the list is the generation's, the same for every
+    /// level, and nothing is cached.
+    ListExpired(AttestationError),
 }
 
 impl From<VcekRefusal> for AttestationError {
     fn from(refusal: VcekRefusal) -> Self {
         match refusal {
-            VcekRefusal::Path(e) | VcekRefusal::Misnamed(e) | VcekRefusal::Signature(e) => e,
+            VcekRefusal::Path(e)
+            | VcekRefusal::Misnamed(e)
+            | VcekRefusal::Signature(e)
+            | VcekRefusal::ListExpired(e) => e,
             VcekRefusal::Revoked => Self::tcb_refused_for(
                 TcbStatus::Revoked,
                 occam_shared::tcb_refusal::TcbRefusalCause::SnpVcekRevoked,
@@ -649,6 +694,8 @@ pub struct SnpVerifier<K: KmsClient> {
     /// The (chip, TCB level) pairs AMD KDS answered `404` for recently
     /// ([`KdsAbsent`], audit of 2026-10-28, M-4).
     kds_absent: KdsAbsent,
+    /// The replica's budget of KDS VCEK fetches ([`KdsBudget`], S-KDSFLOOD).
+    kds_budget: KdsBudget,
     /// The AMD roots a VCEK must chain to: [`crate::anchors::amd`], and in
     /// this module's tests a test ARK (`with_anchors`).
     anchors: &'static crate::chain::TrustAnchors,
@@ -708,6 +755,71 @@ impl KdsAbsent {
     }
 }
 
+/// At most this many AMD KDS VCEK fetches in a burst, per replica
+/// (S-KDSFLOOD, the core security audit of 2026-12-12).
+const KDS_FETCH_BURST: u32 = 32;
+
+/// And one more fetch each this long after: twelve a minute, sustained.
+const KDS_FETCH_REFILL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The replica's budget of AMD KDS VCEK fetches (S-KDSFLOOD): a token
+/// bucket of [`KDS_FETCH_BURST`] tokens, one back every
+/// [`KDS_FETCH_REFILL`].
+///
+/// [`KdsAbsent`] remembers a `404` per (chip, level), so a report forged
+/// with a new `CHIP_ID` at every presentation made two KDS calls each time,
+/// one request of a rate-limited caller costing two calls against the
+/// deployment's one KDS allowance, and KDS answers `429` under little load,
+/// which then refuses every tenant's genuine cache miss. This bounds the
+/// calls whatever the reports name. It is spent only by a fetch: a cached
+/// VCEK, the case of every attestation but a host's first at a level, never
+/// reaches it, and neither does a remembered `404`. A fetch it refuses is
+/// answered as KDS's own `429` is, `PckCacheUnavailable` (retryable), with
+/// no audit entry since nothing is fetched. A deployment's genuine misses
+/// (a new host, a host's new level after a firmware update) are a few at a
+/// time, far below the burst.
+#[derive(Debug)]
+struct KdsBudget {
+    /// Tokens left, and when they were last counted.
+    state: std::sync::Mutex<(u32, std::time::Instant)>,
+}
+
+impl KdsBudget {
+    /// A full budget, counted from now.
+    fn new() -> Self {
+        Self::full_at(std::time::Instant::now())
+    }
+
+    /// A full budget, counted from `now`.
+    const fn full_at(now: std::time::Instant) -> Self {
+        Self { state: std::sync::Mutex::new((KDS_FETCH_BURST, now)) }
+    }
+
+    /// Spend one fetch at `now`: `false` when none is left.
+    fn take(&self, now: std::time::Instant) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (tokens, counted_at) = &mut *state;
+        let earned = now.saturating_duration_since(*counted_at).as_nanos() / KDS_FETCH_REFILL.as_nanos();
+        if earned > 0 {
+            let earned = u32::try_from(earned).unwrap_or(u32::MAX);
+            *tokens = tokens.saturating_add(earned).min(KDS_FETCH_BURST);
+            // Full, the time beyond the last token is not banked; otherwise
+            // the part of a refill period not yet earned is kept.
+            *counted_at = if *tokens == KDS_FETCH_BURST {
+                now
+            } else {
+                *counted_at + KDS_FETCH_REFILL * earned
+            };
+        }
+        let spent = *tokens > 0;
+        if spent {
+            *tokens -= 1;
+        }
+        drop(state);
+        spent
+    }
+}
+
 impl<K: KmsClient> SnpVerifier<K> {
     /// Create a new SEV-SNP verifier (VCEK KDS fetch disabled).
     pub fn new(pck_cache: Arc<PckCache<K>>) -> Self {
@@ -716,6 +828,7 @@ impl<K: KmsClient> SnpVerifier<K> {
             fetcher: Arc::new(NopCollateralFetcher),
             crl_cache: Arc::new(crate::crl::CrlCache::new()),
             kds_absent: KdsAbsent::default(),
+            kds_budget: KdsBudget::new(),
             anchors: crate::anchors::amd(),
         }
     }
@@ -727,6 +840,7 @@ impl<K: KmsClient> SnpVerifier<K> {
             fetcher,
             crl_cache: Arc::new(crate::crl::CrlCache::new()),
             kds_absent: KdsAbsent::default(),
+            kds_budget: KdsBudget::new(),
             anchors: crate::anchors::amd(),
         }
     }
@@ -810,23 +924,53 @@ impl<K: KmsClient> SnpVerifier<K> {
     /// 2026-11-10 it was searched for the VCEK's serial, and an ASK AMD
     /// revoked went on vouching for its VCEKs (S-ASKCRL).
     ///
-    /// Fail-open on anything that is not a positive revocation, and the module
-    /// documentation of `crl` says why: AMD KDS answers 429 under very little
-    /// load, so refusing on a fetch failure would make every attestation
-    /// depend on KDS being reachable - the thing the VCEK cache was fixed to
-    /// stop. A stale cached list is used rather than discarded: it can only
-    /// name revocations that were already true, never un-revoke one.
+    /// Fail-open on a list that cannot be had, and the module documentation
+    /// of `crl` says why: AMD KDS answers 429 under very little load, so
+    /// refusing on a fetch failure would make every attestation depend on KDS
+    /// being reachable - the thing the VCEK cache was fixed to stop. A stale
+    /// cached list is used rather than discarded: it can only name
+    /// revocations that were already true, never un-revoke one, so what it
+    /// names refuses whatever its age, and only its freshness is ignored
+    /// (S-ARKCRLSTALE, 2026-12-12: until then a cached list past its
+    /// `nextUpdate` was dropped as unusable, the ASK it named accepted).
+    ///
+    /// Not fail-open: a list KDS serves just now, which verifies and is
+    /// already past its `nextUpdate`, refuses
+    /// ([`crate::crl::RevocationCheck::Expired`], the threat model's N6);
+    /// it is not cached. AMD reissues its list weeks before its
+    /// `nextUpdate` (Turin's, read on 2026-12-12: issued 2026-11-24, next
+    /// update 2027-01-09).
     async fn vcek_revocation(
         &self,
         processor_model: &str,
         path: &[x509_cert::Certificate],
     ) -> crate::crl::RevocationCheck {
+        self.vcek_revocation_at(processor_model, path, std::time::SystemTime::now()).await
+    }
+
+    /// [`Self::vcek_revocation`] at `now`, the time each list's `nextUpdate`
+    /// is read against.
+    async fn vcek_revocation_at(
+        &self,
+        processor_model: &str,
+        path: &[x509_cert::Certificate],
+        now: std::time::SystemTime,
+    ) -> crate::crl::RevocationCheck {
         use crate::crl::RevocationCheck;
 
         // A list in the cache was read when it was stored; it is read again,
-        // since `nextUpdate` may have passed since.
-        let check = |der: &[u8]| path_revocation(der, path, std::time::SystemTime::now());
+        // since `nextUpdate` may have passed since. Past it, what the list
+        // names still refuses; a list naming nothing says nothing current.
+        let check = |der: &[u8]| path_revocation(der, path, now);
         let read = |der: &[u8]| match check(der) {
+            Ok(RevocationCheck::Expired) => {
+                tracing::error!(
+                    processor_model,
+                    "the cached AMD VCEK CRL is past its nextUpdate and names no certificate \
+                     of this path - revocation NOT checked"
+                );
+                RevocationCheck::Unavailable
+            }
             Ok(verdict) => verdict,
             Err(e) => {
                 tracing::error!(
@@ -850,10 +994,18 @@ impl<K: KmsClient> SnpVerifier<K> {
                 // for six hours, and a genuine list cached earlier was
                 // overwritten by it (audit of 2026-10-03).
                 let verdict = check(&der);
-                if verdict.is_ok() {
+                if matches!(verdict, Ok(RevocationCheck::NotRevoked | RevocationCheck::Revoked)) {
                     self.crl_cache.put(processor_model, der);
                 }
                 match verdict {
+                    Ok(RevocationCheck::Expired) => {
+                        tracing::error!(
+                            processor_model,
+                            "the AMD VCEK CRL KDS served is past its nextUpdate - not cached, \
+                             the attestation refused (threat model N6)"
+                        );
+                        return RevocationCheck::Expired;
+                    }
                     Ok(verdict) => return verdict,
                     Err(e) => tracing::error!(
                         processor_model,
@@ -1133,7 +1285,9 @@ impl<K: KmsClient> SnpVerifier<K> {
                     );
                     to_fetch.push(tcb);
                 }
-                Err(revoked @ VcekRefusal::Revoked) => return Err(revoked.into()),
+                Err(revoked @ (VcekRefusal::Revoked | VcekRefusal::ListExpired(_))) => {
+                    return Err(revoked.into());
+                }
             }
         }
 
@@ -1165,7 +1319,9 @@ impl<K: KmsClient> SnpVerifier<K> {
                     self.cache_vcek(parsed, &tcb, &fetched).await;
                     return Ok(VerifiedVcek::from_fetched(tcb, fetched));
                 }
-                Err(revoked @ VcekRefusal::Revoked) => return Err(revoked.into()),
+                Err(revoked @ (VcekRefusal::Revoked | VcekRefusal::ListExpired(_))) => {
+                    return Err(revoked.into());
+                }
                 Err(VcekRefusal::Signature(e)) => {
                     tracing::warn!(
                         "this report does not verify under the VCEK AMD KDS issued for its chip and TCB level - the VCEK is cached, the report refused"
@@ -1255,6 +1411,14 @@ impl<K: KmsClient> SnpVerifier<K> {
                 );
                 return Err(VcekRefusal::Revoked);
             }
+            crate::crl::RevocationCheck::Expired => {
+                return Err(VcekRefusal::ListExpired(AttestationError::QuoteVerificationFailed {
+                    enclave_id: Uuid::nil(),
+                    reason: "AMD KDS served a revocation list past its nextUpdate: the \
+                             revocation of this VCEK's ASK cannot be decided"
+                        .to_string(),
+                }));
+            }
             crate::crl::RevocationCheck::NotRevoked => {
                 tracing::debug!(crl_product, "the VCEK's ASK is not on the AMD revocation list");
             }
@@ -1309,9 +1473,23 @@ impl<K: KmsClient> SnpVerifier<K> {
             }
         };
 
+        // The replica's KDS budget (S-KDSFLOOD): spent here, by a fetch
+        // only, never by a cached VCEK or a remembered `404`.
+        if !self.kds_budget.take(std::time::Instant::now()) {
+            tracing::warn!(
+                processor_model,
+                "AMD KDS VCEK fetch budget of this replica spent ({KDS_FETCH_BURST}, one more every {} s) - \
+                 not asked; retryable, as KDS's own 429",
+                KDS_FETCH_REFILL.as_secs()
+            );
+            return Err(AttestationError::PckCacheUnavailable);
+        }
+
+        // The level as KDS is asked for it, reserved bytes zero: the request
+        // reads only the decoded levels, and so does the stand-in in tests.
         match self
             .fetcher
-            .fetch_vcek_amd(&parsed.chip_id, processor_model, tcb)
+            .fetch_vcek_amd(&parsed.chip_id, processor_model, &parsed.kds_tcb(*tcb))
             .await
         {
             Ok(result) => {
@@ -1807,11 +1985,18 @@ fn vcek_names(vcek_der: &[u8], chip_id: &[u8], tcb: TcbVersion) -> bool {
 /// intermediates, the pinned ARK, as [`crate::chain::validated_path`] gives
 /// it): each intermediate, the ASK, is looked up under the certificate that
 /// issued it on the path, and only that one may have signed the list
-/// ([`crate::crl::check_at`], S-ASKCRL). Revoked when any is; an error when
-/// the list is not the one of any intermediate's issuer (the ARK's, for an
-/// AMD chain), so that a list KDS answered for another CA is never read as
-/// "nothing revoked". The VCEK itself is not looked up: AMD's list never
-/// names one, and its serial is 0.
+/// ([`crate::crl::read_at`], S-ASKCRL). Revoked when any is, whatever the
+/// list's age; an error when the list is not the one of any intermediate's
+/// issuer (the ARK's, for an AMD chain), so that a list KDS answered for
+/// another CA is never read as "nothing revoked". The VCEK itself is not
+/// looked up: AMD's list never names one, and its serial is 0.
+///
+/// A list that verified and names none of them is `NotRevoked` before its
+/// `nextUpdate` and [`crate::crl::RevocationCheck::Expired`] after it; the
+/// caller decides what an expired list means where it came from
+/// ([`SnpVerifier::vcek_revocation`]). Until 2026-12-12 an expired list was
+/// an error here before its serials were read, so a list on hand naming a
+/// revoked ASK was dropped as unusable (S-ARKCRLSTALE).
 fn path_revocation(
     crl_der: &[u8],
     path: &[x509_cert::Certificate],
@@ -1819,17 +2004,21 @@ fn path_revocation(
 ) -> Result<crate::crl::RevocationCheck, AttestationError> {
     use crate::crl::RevocationCheck;
     let mut read = false;
+    let mut expired = false;
     let mut last_error = None;
     for pair in path.windows(2).skip(1) {
         let (subject, issuer) = (&pair[0], &pair[1]);
-        match crate::crl::check_at(crl_der, std::slice::from_ref(issuer), subject, now) {
-            Ok(RevocationCheck::Revoked) => return Ok(RevocationCheck::Revoked),
-            Ok(_) => read = true,
+        match crate::crl::read_at(crl_der, std::slice::from_ref(issuer), subject, now) {
+            Ok(list) if list.revoked => return Ok(RevocationCheck::Revoked),
+            Ok(list) => {
+                read = true;
+                expired |= list.expired;
+            }
             Err(e) => last_error = Some(e),
         }
     }
     if read {
-        return Ok(RevocationCheck::NotRevoked);
+        return Ok(if expired { RevocationCheck::Expired } else { RevocationCheck::NotRevoked });
     }
     Err(last_error.unwrap_or_else(|| AttestationError::QuoteVerificationFailed {
         enclave_id: Uuid::nil(),
@@ -3587,6 +3776,135 @@ mod tests {
         assert!(absent.holds(&newest, start + std::time::Duration::from_secs(1)), "the newest dropped");
     }
 
+    /// S-KDSFLOOD (core security audit of 2026-12-12): the VCEK cache key is
+    /// the level KDS is asked for, so a TCB field's reserved bytes, which
+    /// KDS never receives, do not make a new key; a byte KDS reads does. On
+    /// both layouts: the live Turin report and the test PKI's Milan claim.
+    #[test]
+    fn s_kdsflood_the_cache_key_ignores_the_reserved_tcb_bytes() {
+        for (report, reserved, read) in [
+            (LIVE_REPORT, [4usize, 5, 6], [0usize, 1, 2, 3, 7]),
+            (test_pki::REPORT_MILAN_CLAIM, [2, 3, 4], [0, 1, 6, 7, 7]),
+        ] {
+            let base = SnpVerifier::<MockKmsClient>::parse_report(report).expect("it parses");
+            assert_eq!(base.kds_tcb(base.current_tcb), base.current_tcb, "a genuine field is unchanged");
+            for at in reserved {
+                let mut altered = report.to_vec();
+                altered[CURRENT_TCB_OFFSET + at] ^= 0x5A;
+                altered[REPORTED_TCB_OFFSET + at] ^= 0xA5;
+                let parsed = SnpVerifier::<MockKmsClient>::parse_report(&altered).expect("it parses");
+                assert_eq!(
+                    parsed.vcek_cache_key(parsed.current_tcb),
+                    base.vcek_cache_key(base.current_tcb),
+                    "reserved byte {at}: a new key for a level KDS is asked the same"
+                );
+                assert_eq!(parsed.platform_id_hash, base.platform_id_hash, "reserved byte {at}");
+                assert_eq!(
+                    parsed.vcek_tcb_candidates().len(),
+                    base.vcek_tcb_candidates().len(),
+                    "reserved byte {at}: a level counted twice"
+                );
+            }
+            for at in read {
+                let mut altered = report.to_vec();
+                altered[CURRENT_TCB_OFFSET + at] ^= 0x01;
+                let parsed = SnpVerifier::<MockKmsClient>::parse_report(&altered).expect("it parses");
+                assert_ne!(
+                    parsed.vcek_cache_key(parsed.current_tcb),
+                    base.vcek_cache_key(base.current_tcb),
+                    "byte {at} chooses the VCEK"
+                );
+            }
+        }
+    }
+
+    /// S-KDSFLOOD: presentations of one chip and level whose reserved TCB
+    /// bytes differ cost one KDS call for that level, not one each. Until
+    /// 2026-12-12 each took a new cache key, a KDS call and a new
+    /// `pck_cache` row. Each presentation's signature fails (the bytes are
+    /// signed); the `REPORTED_TCB` level is served a VCEK that never caches.
+    #[tokio::test]
+    async fn s_kdsflood_reserved_tcb_bytes_do_not_buy_a_kds_call_each() {
+        let parsed = live_report();
+        let pck = Arc::new(PckCache::new(Arc::new(MockKmsClient::new()), "test"));
+        let fetcher = OneLevelCollateral::new(parsed.current_tcb, Vec::new());
+        let verifier = SnpVerifier::with_fetcher(pck, fetcher.clone());
+        for variant in 1..=3u8 {
+            let mut report = LIVE_REPORT.to_vec();
+            report[CURRENT_TCB_OFFSET + 4] = variant;
+            let variant_parsed = SnpVerifier::<MockKmsClient>::parse_report(&report).expect("it parses");
+            verifier
+                .verified_vcek(&variant_parsed, &report, &test_ctx())
+                .await
+                .expect_err("an altered report verifies under no VCEK");
+        }
+        let current_asked = fetcher.asked().iter().filter(|tcb| **tcb == parsed.current_tcb).count();
+        assert_eq!(current_asked, 1, "the CURRENT_TCB level is asked once, with its reserved bytes zero");
+    }
+
+    /// S-KDSFLOOD: the replica's KDS budget spends a token per fetch, refuses
+    /// past [`KDS_FETCH_BURST`], earns one back each [`KDS_FETCH_REFILL`] and
+    /// banks no more than the burst.
+    #[test]
+    fn s_kdsflood_the_kds_budget_is_a_bucket() {
+        let start = std::time::Instant::now();
+        let budget = KdsBudget::full_at(start);
+        for n in 0..KDS_FETCH_BURST {
+            assert!(budget.take(start), "fetch {n} of the burst");
+        }
+        assert!(!budget.take(start), "past the burst");
+        assert!(!budget.take(start + KDS_FETCH_REFILL / 2), "half a period earns nothing");
+        assert!(budget.take(start + KDS_FETCH_REFILL), "one period, one fetch");
+        assert!(!budget.take(start + KDS_FETCH_REFILL), "and only one");
+        let later = start + KDS_FETCH_REFILL * 1000;
+        for n in 0..KDS_FETCH_BURST {
+            assert!(budget.take(later), "fetch {n} after a long rest");
+        }
+        assert!(!budget.take(later), "a long rest banks no more than the burst");
+    }
+
+    /// S-KDSFLOOD: reports forged with a new `CHIP_ID` each time, every one
+    /// answered `404`, make at most [`KDS_FETCH_BURST`] KDS calls per replica
+    /// (two each until 2026-12-12, without end), and a VCEK already cached
+    /// still verifies with the budget spent, no call made.
+    #[tokio::test]
+    async fn s_kdsflood_new_chips_cannot_spend_more_than_the_budget_and_a_cached_hit_is_never_refused() {
+        let pck = Arc::new(PckCache::new(Arc::new(MockKmsClient::new()), "test"));
+        let fetcher = OneLevelCollateral::not_found();
+        let verifier = SnpVerifier::with_fetcher(pck, fetcher.clone());
+        for chip in 0..KDS_FETCH_BURST {
+            let mut report = altered_live_report();
+            report[CHIP_ID_OFFSET..CHIP_ID_OFFSET + 4].copy_from_slice(&chip.to_le_bytes());
+            report[CHIP_ID_OFFSET + 4] = 0xC5;
+            let parsed = SnpVerifier::<MockKmsClient>::parse_report(&report).expect("it parses");
+            verifier
+                .verified_vcek(&parsed, &report, &test_ctx())
+                .await
+                .expect_err("no VCEK exists for a forged chip");
+        }
+        let asked = fetcher.asked().len();
+        let burst = usize::try_from(KDS_FETCH_BURST).expect("fits");
+        assert!(
+            (burst..=burst + 2).contains(&asked),
+            "{asked} KDS calls for {burst} forged chips of two levels each, the budget {burst}"
+        );
+
+        let parsed = live_report();
+        let genuine = crate::collateral_client::PckFetchResult {
+            cert_der: LIVE_VCEK.to_vec(),
+            chain: LIVE_CHAIN.to_vec(),
+            tcb_status: crate::collateral_client::amd_vcek_tcb_status(),
+            tcb_svn: Vec::new(),
+        };
+        verifier.cache_vcek(&parsed, &parsed.current_tcb, &genuine).await;
+        while verifier.kds_budget.take(std::time::Instant::now()) {}
+        verifier
+            .verified_vcek(&parsed, LIVE_REPORT, &test_ctx())
+            .await
+            .expect("a cached VCEK is never refused for the budget");
+        assert_eq!(fetcher.asked().len(), asked, "served from the cache");
+    }
+
     /// L-8 (audit of 2026-10-28): a report not requested at VMPL 0 is
     /// refused, on `/verify` and on `/collateral/snp`, before any KDS call.
     /// The genuine Turin report reads VMPL 0.
@@ -3724,10 +4042,17 @@ mod tests {
                 })
             }
 
+            /// An empty `crl` stands for AMD KDS failing, as it does when it
+            /// answers 429 (S-ARKCRLSTALE).
             async fn fetch_vcek_crl(
                 &self,
                 _processor_model: &str,
             ) -> Result<Vec<u8>, AttestationError> {
+                if self.crl.is_empty() {
+                    return Err(AttestationError::Internal(anyhow::anyhow!(
+                        "AMD KDS answered 429 (test double)"
+                    )));
+                }
                 Ok(self.crl.to_vec())
             }
         }
@@ -3906,6 +4231,93 @@ mod tests {
             verifier.crl_cache.get_any(crate::collateral_client::TURIN).is_none(),
             "a list its named issuer did not sign was cached"
         );
+    }
+
+    /// 2100-01-01, past the test lists' `nextUpdate` (2099-01-01).
+    fn past_the_test_lists() -> std::time::SystemTime {
+        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(4_102_444_800)
+    }
+
+    /// 2026-11-10, within the test lists' validity.
+    fn within_the_test_lists() -> std::time::SystemTime {
+        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_794_268_800)
+    }
+
+    /// The test PKI's high VCEK, its ASK and the test ARK, validated.
+    fn test_pki_path() -> Vec<x509_cert::Certificate> {
+        crate::chain::validated_path(
+            test_pki::VCEK_HIGH,
+            test_pki::CHAIN,
+            test_pki::anchors(),
+            chrono::DateTime::parse_from_rfc3339("2026-11-10T00:00:00Z").expect("a date").into(),
+        )
+        .expect("the test VCEK chains to the test ARK")
+    }
+
+    /// S-ARKCRLSTALE (core security audit of 2026-12-12): a verified list on
+    /// hand that names the ASK refuses past its `nextUpdate` while AMD KDS
+    /// cannot be reached, from the fresh entry (six hours) and from the stale
+    /// one alike; until that day it was dropped as unusable and the ASK
+    /// accepted. A stale list naming nothing stays fail-open, as before.
+    #[tokio::test]
+    async fn s_arkcrlstale_a_stale_list_on_hand_still_revokes_what_it_names() {
+        use crate::crl::{CrlCache, RevocationCheck};
+        let path = test_pki_path();
+        let turin = crate::collateral_client::TURIN;
+        for ttl in [std::time::Duration::from_secs(6 * 3600), std::time::Duration::ZERO] {
+            for (list, within, past) in [
+                (test_pki::CRL_ASK_REVOKED, RevocationCheck::Revoked, RevocationCheck::Revoked),
+                (test_pki::CRL_EMPTY, RevocationCheck::NotRevoked, RevocationCheck::Unavailable),
+            ] {
+                let pck = Arc::new(PckCache::new(Arc::new(MockKmsClient::new()), "test"));
+                // KDS fails: only the list on hand can answer.
+                let mut verifier = SnpVerifier::with_fetcher(pck, test_pki::Kds::honest(&[]))
+                    .with_anchors(test_pki::anchors());
+                verifier.crl_cache = Arc::new(CrlCache::with_ttl(ttl));
+                verifier.crl_cache.put(turin, list.to_vec());
+                assert_eq!(
+                    verifier.vcek_revocation_at(turin, &path, within_the_test_lists()).await,
+                    within,
+                    "ttl {ttl:?}, within the list's validity"
+                );
+                assert_eq!(
+                    verifier.vcek_revocation_at(turin, &path, past_the_test_lists()).await,
+                    past,
+                    "ttl {ttl:?}, past the list's nextUpdate"
+                );
+            }
+        }
+    }
+
+    /// S-ARKCRLSTALE, the threat model's N6: a list AMD KDS serves just now,
+    /// verified and already past its `nextUpdate`, refuses and is not cached;
+    /// one that names the ASK revokes, whatever its age. Until 2026-12-12 the
+    /// first was "revocation not checked" and the attestation proceeded.
+    #[tokio::test]
+    async fn s_arkcrlstale_a_list_kds_serves_past_its_next_update_refuses() {
+        use crate::crl::RevocationCheck;
+        let path = test_pki_path();
+        let turin = crate::collateral_client::TURIN;
+        for (list, want) in [
+            (test_pki::CRL_EMPTY, RevocationCheck::Expired),
+            (test_pki::CRL_ASK_REVOKED, RevocationCheck::Revoked),
+        ] {
+            let pck = Arc::new(PckCache::new(Arc::new(MockKmsClient::new()), "test"));
+            let verifier = SnpVerifier::with_fetcher(pck, test_pki::Kds::honest(list))
+                .with_anchors(test_pki::anchors());
+            assert_eq!(verifier.vcek_revocation_at(turin, &path, past_the_test_lists()).await, want);
+            assert_eq!(
+                verifier.crl_cache.get_any(turin).is_some(),
+                want == RevocationCheck::Revoked,
+                "{want:?}: an expired list is not cached"
+            );
+        }
+        let refused: AttestationError = VcekRefusal::ListExpired(AttestationError::QuoteVerificationFailed {
+            enclave_id: Uuid::nil(),
+            reason: "expired".to_string(),
+        })
+        .into();
+        assert!(matches!(refused, AttestationError::QuoteVerificationFailed { .. }), "{refused:?}");
     }
 
     /// S-ASKCRL: AMD's real Turin list (`tests/fixtures/amd/turin-crl-20261110.der`,

@@ -43,7 +43,8 @@
 //! `--policy-signer`), [`Guard::admit`] takes the list only signed by that
 //! key for this image as the kind `ci-api-keys` (its own domain), above its
 //! floor `ci-api-keys.floor`; a refusal leaves the list the gateway reads as
-//! it was. On a node that pins no such key (a plain cVM, or an inference
+//! it was, until the second failed refresh in a row, when the heartbeat loop
+//! removes it (S-LOW1212, `heartbeat::loop_task`'s `ApiKeyListBound`). On a node that pins no such key (a plain cVM, or an inference
 //! image built before S-CIKEYS) the name passes unchanged, as any other
 //! application secret: the pin is measured, so the host cannot remove it.
 //!

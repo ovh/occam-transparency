@@ -110,6 +110,13 @@ pub struct AgentConfig {
     /// (`k8s_secret::Guard`). Shared by every claim of the process, so that
     /// the floor holds across the claim at start and each refresh.
     pub k8s_secrets: std::sync::Arc<crate::k8s_secret::Guard>,
+    /// The rule a value no commitment names is held to on an image or node
+    /// that pins the tenant's key (`OCCAM_SPLIT_SIGNER`, S-SPLITCOMMIT,
+    /// 2026-12-13): signed by that key for its stored name, above the floor
+    /// this process keeps in memory (`split_value::Guard`). Without the pin
+    /// (an image or node built before) every value passes as before. Shared by
+    /// every claim of the process, so that the floor holds across them.
+    pub split_values: std::sync::Arc<crate::split_value::Guard>,
     /// Where the workload socket listens (`workload_socket`), if anywhere.
     ///
     /// `None` unless `OCCAM_AGENT_SOCKET` is set and not empty: the socket
@@ -254,6 +261,11 @@ impl AgentConfig {
         okms_rules(secret_source, okms.as_ref(), tee_type_override, &secrets, var(REFRESH_VAR).as_deref(), &secret_commitments, uncommitted.as_deref())?;
         // K8S-SIGNED: the join and network secrets' signature and floor.
         let k8s_secrets = std::sync::Arc::new(crate::k8s_secret::Guard::from_vars(&var, &node_id));
+        // S-SPLITCOMMIT: an uncommitted value signed by the pinned tenant key.
+        let split_values = std::sync::Arc::new(crate::split_value::Guard::from_vars(
+            &var,
+            weights_secret.as_ref().map(|(name, _)| name.as_str()),
+        )?);
         let agent_socket = non_empty(var("OCCAM_AGENT_SOCKET"));
         let agent_socket_group = non_empty(var("OCCAM_AGENT_SOCKET_GROUP"));
         let pod_socket = non_empty(var("OCCAM_POD_SOCKET"));
@@ -293,6 +305,7 @@ impl AgentConfig {
             okms,
             secret_commitments,
             k8s_secrets,
+            split_values,
             agent_socket,
             agent_socket_group,
             pod_socket,
@@ -1252,6 +1265,27 @@ mod tests {
         assert!(c.secret_commitments.contains("i-root"));
         assert!(AgentConfig::from_vars(vars(Some(format!("i-data={C0}")))).is_err());
         assert!(AgentConfig::from_vars(vars(None)).expect("no list").secret_commitments.is_empty());
+    }
+
+    /// S-SPLITCOMMIT: `from_vars` reads the measured pin by its shared name;
+    /// none is an image built before, one that is not a thumbprint stops the
+    /// agent at start.
+    #[test]
+    fn split_signed_from_vars_reads_the_measured_pin() {
+        use super::{AgentConfig, ConfigError};
+        use occam_shared::split_signature::SIGNER_VAR;
+        let vars = |pin: Option<&'static str>| {
+            move |name: &str| match name {
+                "OCCAM_CP_ENDPOINT" => Some("https://cp.example".to_owned()),
+                "OCCAM_REGION" => Some("eu-west-gra".to_owned()),
+                n if n == SIGNER_VAR => pin.map(ToOwned::to_owned),
+                _ => None,
+            }
+        };
+        assert!(!AgentConfig::from_vars(vars(None)).expect("no pin").split_values.is_pinned());
+        let c = AgentConfig::from_vars(vars(Some("rKmOdXNY1Ia3cWBDzZtnU3YtaMxHT1n9WDSWYVLSwx8"))).expect("a pin");
+        assert!(c.split_values.is_pinned());
+        assert!(matches!(AgentConfig::from_vars(vars(Some("not-a-thumbprint"))), Err(ConfigError::Invalid(v, _)) if v == SIGNER_VAR));
     }
 
     /// The key mode `customer` (2026-10-30): `OCCAM_SECRET_SOURCE` read

@@ -388,6 +388,27 @@ pub fn claim_still_in_force(
     })
 }
 
+/// Whether the signed-policy claim of an Attestation Result was signed by
+/// the tenant's key in force now.
+///
+/// Its `signer` is the RFC 7638 thumbprint ([`key_thumbprint`]) of
+/// `key_now`, the key [`signature_state`] reads from the tenant's chain held
+/// to its column.
+///
+/// Read at release (api-gw `secrets.rs`, S-LOW1212, X-c56b894219 of the core
+/// security audit of 2026-12-12), beside [`claim_still_in_force`]: a key
+/// rotation changes only the key chain, not the epoch nor the rows, so until
+/// that day a result issued under a set the retired key signed kept
+/// releasing the tenant's secrets until it expired, while every new
+/// attestation was already refused (the set no longer verifies under the new
+/// key). Now it releases nothing once the key rotated, until the tenant signs
+/// its set under the new key and the enclave attests again. No key in force
+/// (`None`, or a value that is not a P-256 point) holds no claim.
+#[must_use]
+pub fn claim_signed_by_key_in_force(claim: &crate::types::SignedPolicyClaim, key_now: Option<&[u8]>) -> bool {
+    key_now.and_then(key_thumbprint).is_some_and(|thumbprint| thumbprint == claim.signer)
+}
+
 /// A `policies` row, read by `select_signable!`, as the tenant signs it.
 async fn signable_of_row<K: KmsClient + ?Sized>(
     kms: &K,
@@ -654,13 +675,20 @@ pub async fn signature_state(pool: &PgPool, tenant_id: Uuid) -> Result<Signature
 /// The key and the signature to verify, or why there is no set to verify.
 ///
 /// In this order: no key is [`LoadError::NoKey`], the tenant has not opted
-/// in. An epoch in force below the recorded floor is the rollback, refused
-/// before any whitelist is opened - no OKMS call is spent on a replayed set -
+/// in - unless a floor is recorded for it, which only a set verified under
+/// its key ever wrote: its key chain was then erased from the database, and
+/// the load is refused ([`PolicySetError::KeyGone`], S-KCHAINERASE, the core
+/// security audit of 2026-12-12), never read as unsigned. A tenant's purge
+/// is the only legitimate removal of a key, and a purged tenant has no
+/// enclave left to attest. An epoch in force below the recorded floor is the
+/// rollback, refused before any whitelist is opened - no OKMS call is spent on a replayed set -
 /// and named as such even when the epoch was written back to one with no
 /// signature. No signature at the epoch is [`LoadError::NotSigned`].
 fn to_verify(state: SignatureState) -> Result<(Vec<u8>, Vec<u8>), LoadError> {
     let Some(public_key) = state.public_key else {
-        return Err(LoadError::NoKey);
+        return Err(state
+            .floor
+            .map_or(LoadError::NoKey, |floor| LoadError::Invalid(PolicySetError::KeyGone { floor })));
     };
     if let Some(floor) = state.floor {
         check_floor(floor, state.epoch).map_err(LoadError::Invalid)?;
@@ -1396,8 +1424,8 @@ mod floor_tests {
     }
 
     /// At or above the floor, and with no floor recorded, a load goes on as
-    /// before the floor existed; no key is the unsigned mode whatever the
-    /// floor says, and no signature at a legitimate epoch is "not signed".
+    /// before the floor existed; no key and no floor is the unsigned mode,
+    /// and no signature at a legitimate epoch is "not signed".
     #[test]
     fn at_or_above_the_floor_the_load_goes_on_as_before() {
         for at in [state(true, 5, true, Some(5)), state(true, 6, true, Some(5)), state(true, 6, true, None)] {
@@ -1405,8 +1433,26 @@ mod floor_tests {
             let (key, signature) = to_verify(at).expect("the set is verified");
             assert_eq!((key.len(), signature.len()), (65, 70));
         }
-        assert!(matches!(to_verify(state(false, 3, true, Some(5))), Err(LoadError::NoKey)));
+        assert!(matches!(to_verify(state(false, 3, true, None)), Err(LoadError::NoKey)));
+        assert!(matches!(to_verify(state(false, 0, false, None)), Err(LoadError::NoKey)));
         assert!(matches!(to_verify(state(true, 6, false, Some(5))), Err(LoadError::NotSigned { epoch: 6 })));
+    }
+
+    /// S-KCHAINERASE (the core security audit of 2026-12-12): a tenant with
+    /// a recorded floor had a key - only a set verified under it records
+    /// one - so no key there is a key chain erased from the database,
+    /// refused, never the unsigned mode. Whatever the epoch in force says,
+    /// and before the rollback is judged.
+    ///
+    /// To watch it fail: answer `LoadError::NoKey` for no key again.
+    #[test]
+    fn no_key_under_a_recorded_floor_is_refused_never_unsigned() {
+        for gone in [state(false, 5, true, Some(5)), state(false, 3, false, Some(5)), state(false, 0, false, Some(5))] {
+            let refused = to_verify(gone).expect_err("an erased key chain read as unsigned");
+            assert!(matches!(refused, LoadError::Invalid(PolicySetError::KeyGone { floor: 5 })), "{refused}");
+            assert!(refused.to_string().contains("that key is gone from the database"), "{refused}");
+            assert!(!refused.is_transient(), "{refused}");
+        }
     }
 
     /// The table is append-only for the services' roles: the three that
@@ -1561,9 +1607,9 @@ mod database_fault_tests {
 #[cfg(test)]
 mod pg_integration {
     use super::{
-        claim_still_in_force, epoch_in_force, load_signable, load_signable_policy, load_verified,
-        load_verified_signed, put_in_force, raise_floor, recorded_floors, signature_state, LoadError, PutInForce,
-        POLICY_SIGNATURE_INSERT,
+        claim_signed_by_key_in_force, claim_still_in_force, epoch_in_force, key_thumbprint, load_signable,
+        load_signable_policy, load_verified, load_verified_signed, put_in_force, raise_floor, recorded_floors,
+        signature_state, LoadError, PutInForce, POLICY_SIGNATURE_INSERT,
     };
     use crate::kms_client::EncryptingMockKmsClient;
     use crate::measurement::Measurement;
@@ -2099,6 +2145,63 @@ mod pg_integration {
             .await
             .expect("the key column");
         tenant
+    }
+
+    /// S-LOW1212 (X-c56b894219 of the core security audit of 2026-12-12):
+    /// the release's signer check against real rows. A claim signed by the
+    /// tenant's first key holds while that key is in force; once the chain
+    /// rotates to a second key (a link signed by the first, the column moved
+    /// with it), the key [`signature_state`] reads is the second, and the
+    /// claim the first key signed holds no more, while one the second signed
+    /// does. A tenant without a key holds no claim.
+    ///
+    /// To watch it fail: `tools/watch-new-tests-fail.py --only S-LOW1212:`.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL: set OCCAM_TEST_DATABASE_URL, see the module docs"]
+    async fn pg_integration_a_rotated_key_ends_the_claims_its_predecessor_signed() {
+        let Some(url) = url() else { return };
+        let (pool, schema) = fixture(&url).await;
+        let first = signing_key();
+        let second = SigningKey::from_slice(&[0x43; 32]).expect("a scalar");
+        let tenant = a_signing_tenant(&pool, &first).await;
+        let claim_of = |key: &SigningKey| SignedPolicyClaim {
+            id: Uuid::new_v4(),
+            name: "prod".to_owned(),
+            digest: "00".repeat(32),
+            set_epoch: 1,
+            signer: key_thumbprint(&sec1(key)).expect("a P-256 point"),
+        };
+        let (by_first, by_second) = (claim_of(&first), claim_of(&second));
+
+        let before = signature_state(&pool, tenant).await.expect("the state reads").public_key;
+        assert!(claim_signed_by_key_in_force(&by_first, before.as_deref()), "the key in force refused its own claim");
+        assert!(!claim_signed_by_key_in_force(&by_second, before.as_deref()), "another key's claim held");
+
+        let message = crate::whitelist_integrity::key_rotation_signing_input(tenant, 2, &sec1(&first), &sec1(&second));
+        let rotation: Signature = first.sign(&message);
+        sqlx::query("INSERT INTO whitelist_keys (tenant_id, key_epoch, pubkey, rotation_signature) VALUES ($1, 2, $2, $3)")
+            .bind(tenant)
+            .bind(sec1(&second))
+            .bind(rotation.to_bytes().to_vec())
+            .execute(&pool)
+            .await
+            .expect("the rotation's link");
+        sqlx::query("UPDATE tenants SET whitelist_pubkey = $1 WHERE id = $2")
+            .bind(sec1(&second))
+            .bind(tenant)
+            .execute(&pool)
+            .await
+            .expect("the key column");
+        let after = signature_state(&pool, tenant).await.expect("the state reads").public_key;
+        assert_eq!(after.as_deref(), Some(sec1(&second).as_slice()), "the rotation was not read");
+        assert!(!claim_signed_by_key_in_force(&by_first, after.as_deref()), "a claim of the retired key still holds");
+        assert!(claim_signed_by_key_in_force(&by_second, after.as_deref()), "the new key's claim refused");
+
+        let keyless = a_tenant(&pool, 0).await;
+        let none = signature_state(&pool, keyless).await.expect("the state reads").public_key;
+        assert!(!claim_signed_by_key_in_force(&by_first, none.as_deref()), "a tenant without a key held a claim");
+
+        teardown(pool, &schema).await;
     }
 
     /// One measurement of `byte`, sealed as `policy`'s MRENCLAVE list,

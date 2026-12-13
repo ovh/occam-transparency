@@ -58,6 +58,7 @@ mod pod_secrets;
 mod pod_socket;
 mod quote_engine;
 mod secrets;
+mod split_value;
 #[cfg(test)]
 mod test_http;
 mod workload_socket;
@@ -486,7 +487,8 @@ impl pod_secrets::SecretSource for AgentPodSecretSource {
         )
         .with_source(self.config.secret_source)
         .with_okms(self.config.okms.clone())
-        .with_commitments(self.config.secret_commitments.clone());
+        .with_commitments(self.config.secret_commitments.clone())
+        .with_split_values(self.config.split_values.clone());
         let shared = if one_token_serves_every_claim(&self.config) {
             Some(attester.fresh_jwt(None).await.ok_or_else(|| {
                 SourceError::Unavailable("no passing attestation to claim with".to_owned())
@@ -1164,7 +1166,7 @@ enum SecretWrite {
 }
 
 /// What one claim of several secrets came to (K8S-2).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct ClaimOutcome {
     /// Files written with a new value.
     written: usize,
@@ -1173,12 +1175,22 @@ struct ClaimOutcome {
     unchanged: usize,
     /// Not released, or not written: the file, if any, left as it was.
     failed: usize,
+    /// The paths of the secrets counted in `failed`, in the order claimed:
+    /// what the heartbeat loop counts an API key list's failed refreshes on
+    /// (S-LOW1212, `heartbeat::loop_task`'s `ApiKeyListBound`).
+    failed_paths: Vec<String>,
 }
 
 impl ClaimOutcome {
     /// Every secret released and in place: what `--claim-once` exits on.
-    const fn all_written(self) -> bool {
+    const fn all_written(&self) -> bool {
         self.failed == 0
+    }
+
+    /// One secret not released or not written, at `path`.
+    fn fail(&mut self, path: &str) {
+        self.failed += 1;
+        self.failed_paths.push(path.to_owned());
     }
 }
 
@@ -1208,7 +1220,11 @@ async fn claim_secrets_with(
     http_client: &reqwest::Client,
     write: SecretWrite,
 ) -> ClaimOutcome {
-    let none_claimed = ClaimOutcome { failed: secrets.len(), ..ClaimOutcome::default() };
+    let none_claimed = ClaimOutcome {
+        failed: secrets.len(),
+        failed_paths: secrets.iter().map(|(_, path)| path.clone()).collect(),
+        ..ClaimOutcome::default()
+    };
     let Some(enclave_id) = cert_store.enclave_id().await else {
         tracing::error!("cannot claim secrets: this agent has no enclave identity");
         return none_claimed;
@@ -1249,7 +1265,8 @@ async fn claim_secrets_with(
     )
     .with_source(config.secret_source)
     .with_okms(config.okms.clone())
-    .with_commitments(config.secret_commitments.clone());
+    .with_commitments(config.secret_commitments.clone())
+    .with_split_values(config.split_values.clone());
 
     // One attestation for every secret when nobody checks a nonce: they are
     // all released to the same enclave at the same moment, and a control-plane
@@ -1272,7 +1289,7 @@ async fn claim_secrets_with(
     let mut outcome = ClaimOutcome::default();
     for (name, path) in secrets {
         let Some((jwt, nonce)) = claim_jwt(&attester, &client, shared_jwt.as_ref(), name).await else {
-            outcome.failed += 1;
+            outcome.fail(path);
             continue;
         };
         // K8S-SIGNED: a join or network secret is held to the tenant's
@@ -1297,7 +1314,7 @@ async fn claim_secrets_with(
                     tracing::debug!(secret = %name, path = %path, "secret refreshed: unchanged");
                 }
                 Err(e) => {
-                    outcome.failed += 1;
+                    outcome.fail(path);
                     tracing::error!(secret = %name, path = %path, error = %e, "could not write secret{kept}");
                 }
             },
@@ -1308,7 +1325,7 @@ async fn claim_secrets_with(
                 tracing::info!(secret = %name, error = %e, "optional secret not released - not configured now");
             }
             Err(e) => {
-                outcome.failed += 1;
+                outcome.fail(path);
                 tracing::error!(secret = %name, error = %e, "could not claim secret{kept}");
             }
         }
@@ -2101,10 +2118,12 @@ mod tests {
         for wanted in [
             "config.share_releaser_url.as_deref(), ) .with_source(config.secret_source) \
              .with_okms(config.okms.clone()) \
-             .with_commitments(config.secret_commitments.clone());",
+             .with_commitments(config.secret_commitments.clone()) \
+             .with_split_values(config.split_values.clone());",
             "self.config.share_releaser_url.as_deref(), ) .with_source(self.config.secret_source) \
              .with_okms(self.config.okms.clone()) \
-             .with_commitments(self.config.secret_commitments.clone());",
+             .with_commitments(self.config.secret_commitments.clone()) \
+             .with_split_values(self.config.split_values.clone());",
         ] {
             assert!(words.contains(wanted), "{wanted} missing");
         }
@@ -3088,7 +3107,7 @@ mod tests {
         let attestation = AttestationClient::new(http.clone(), &cp.url);
         let outcome =
             claim_secrets_with(&config, &pairs, &store, &attestation, &engine, &http, SecretWrite::Create).await;
-        assert_eq!(outcome, ClaimOutcome { written: 1, unchanged: 0, failed: 1 });
+        assert_eq!(outcome, ClaimOutcome { written: 1, unchanged: 0, failed: 1, failed_paths: vec![path_b.clone()] });
         assert_eq!(
             std::fs::read(&path_a).expect("the first written"),
             crate::okms_source::test_unhex(&s(a, "plaintext_hex"))
@@ -3124,7 +3143,7 @@ mod tests {
         config.k8s_secrets = std::sync::Arc::new(crate::k8s_secret::test_support::guard("abcdef012345"));
         let attestation = AttestationClient::new(http.clone(), &cp.url);
         let outcome = refresh_configured_secrets(&config, &pairs, &store, &attestation, &engine, &http).await;
-        assert_eq!(outcome, ClaimOutcome { written: 0, unchanged: 0, failed: 1 });
+        assert_eq!(outcome, ClaimOutcome { written: 0, unchanged: 0, failed: 1, failed_paths: vec![path.clone()] });
         assert_eq!(std::fs::read(&path).expect("kept"), b"the join claimed at start", "an unsigned value written");
 
         let signed = crate::k8s_secret::test_support::signed(
@@ -3137,7 +3156,7 @@ mod tests {
         let unpinned = crate::test_http::agent_config(&cp.url);
         let attestation = AttestationClient::new(http.clone(), &cp.url);
         let outcome = refresh_configured_secrets(&unpinned, &pairs, &store, &attestation, &engine, &http).await;
-        assert_eq!(outcome, ClaimOutcome { written: 0, unchanged: 0, failed: 1 }, "taken on a node that pins nothing");
+        assert_eq!(outcome, ClaimOutcome { written: 0, unchanged: 0, failed: 1, failed_paths: vec![path.clone()] }, "taken on a node that pins nothing");
         assert_eq!(std::fs::read(&path).expect("kept"), b"the join claimed at start");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3163,7 +3182,7 @@ mod tests {
         config.k8s_secrets = std::sync::Arc::clone(&guard);
         let attestation = AttestationClient::new(http.clone(), &cp.url);
         let outcome = refresh_configured_secrets(&config, &pairs, &store, &attestation, &engine, &http).await;
-        assert_eq!(outcome, ClaimOutcome { written: 0, unchanged: 0, failed: 1 });
+        assert_eq!(outcome, ClaimOutcome { written: 0, unchanged: 0, failed: 1, failed_paths: vec![path.clone()] });
         assert_eq!(std::fs::read(&path).expect("kept"), b"the list claimed at start", "the host's list written");
 
         let list = format!("{}\n", "ab".repeat(32));
@@ -3173,7 +3192,7 @@ mod tests {
         config.k8s_secrets = std::sync::Arc::clone(&guard);
         let attestation = AttestationClient::new(http.clone(), &cp.url);
         let outcome = refresh_configured_secrets(&config, &pairs, &store, &attestation, &engine, &http).await;
-        assert_eq!(outcome, ClaimOutcome { written: 1, unchanged: 0, failed: 0 });
+        assert_eq!(outcome, ClaimOutcome { written: 1, unchanged: 0, failed: 0, failed_paths: Vec::new() });
         assert_eq!(std::fs::read(&path).expect("written"), list.as_bytes(), "the payload alone");
 
         let older = crate::k8s_secret::test_support::signed("abcdef012345", Kind::CiApiKeys, 4, b"older\n");
@@ -3182,7 +3201,7 @@ mod tests {
         config.k8s_secrets = std::sync::Arc::clone(&guard);
         let attestation = AttestationClient::new(http.clone(), &cp.url);
         let outcome = refresh_configured_secrets(&config, &pairs, &store, &attestation, &engine, &http).await;
-        assert_eq!(outcome, ClaimOutcome { written: 0, unchanged: 0, failed: 1 }, "a replay below the floor");
+        assert_eq!(outcome, ClaimOutcome { written: 0, unchanged: 0, failed: 1, failed_paths: vec![path.clone()] }, "a replay below the floor");
         assert_eq!(std::fs::read(&path).expect("kept"), list.as_bytes());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3257,7 +3276,7 @@ mod tests {
         let config = crate::test_http::agent_config(&cp.url);
         let attestation = AttestationClient::new(http.clone(), &cp.url);
         let outcome = refresh_configured_secrets(&config, &pairs, &store, &attestation, &engine, &http).await;
-        assert_eq!(outcome, ClaimOutcome { written: 0, unchanged: 0, failed: 1 });
+        assert_eq!(outcome, ClaimOutcome { written: 0, unchanged: 0, failed: 1, failed_paths: vec![path.clone()] });
         assert_eq!(std::fs::read(&path).expect("kept"), b"the join claimed at start", "the previous value lost");
         assert!(!claim_configured_secrets(&config, &pairs, &store, &attestation, &engine, &http).await);
 
@@ -3274,10 +3293,10 @@ mod tests {
         config.k8s_secrets = std::sync::Arc::new(crate::k8s_secret::test_support::guard("abcdef012345"));
         let attestation = AttestationClient::new(http.clone(), &cp.url);
         let outcome = refresh_configured_secrets(&config, &pairs, &store, &attestation, &engine, &http).await;
-        assert_eq!(outcome, ClaimOutcome { written: 1, unchanged: 0, failed: 0 });
+        assert_eq!(outcome, ClaimOutcome { written: 1, unchanged: 0, failed: 0, failed_paths: Vec::new() });
         assert_eq!(std::fs::read(&path).expect("replaced"), b"the rotated join");
         let outcome = refresh_configured_secrets(&config, &pairs, &store, &attestation, &engine, &http).await;
-        assert_eq!(outcome, ClaimOutcome { written: 0, unchanged: 1, failed: 0 });
+        assert_eq!(outcome, ClaimOutcome { written: 0, unchanged: 1, failed: 0, failed_paths: Vec::new() });
         let _ = std::fs::remove_dir_all(&dir);
     }
 

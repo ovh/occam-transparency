@@ -645,6 +645,58 @@ async fn the_gateway_holds_no_more_connections_than_its_places() {
     assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
 }
 
+/// S-LOW1212 (F-5c4335e4db of the audit of 2026-12-12): one address
+/// holds at most its share of the places, the addresses of one IPv6 /64
+/// together, and a place given back counts again.
+#[test]
+fn an_address_holds_at_most_its_share_of_the_connections() {
+    let places = Arc::new(AddressPlaces::new(2));
+    let a: std::net::IpAddr = "203.0.113.5".parse().expect("ip");
+    let first = places.take(a).expect("the first");
+    let _second = places.take(a).expect("the second");
+    assert!(places.take(a).is_none(), "a third from the same address");
+    let _other = places.take("203.0.113.6".parse().expect("ip")).expect("another address");
+    let _v6 = places.take("2001:db8::1".parse().expect("ip")).expect("an IPv6 address");
+    let _v6b = places.take("2001:db8::2".parse().expect("ip")).expect("the same /64");
+    assert!(places.take("2001:db8::3".parse().expect("ip")).is_none(), "the /64's third");
+    drop(first);
+    assert_eq!(places.held(a), 1);
+    assert!(places.take(a).is_some(), "a place given back counts again");
+}
+
+/// S-LOW1212: through the accept loop, a connection beyond its address's
+/// share is closed at once while the other places stay free; a trusted
+/// proxy (every client behind it shares its address) is not bounded so.
+#[tokio::test]
+async fn a_connection_beyond_its_addresss_share_is_closed() {
+    let agent = FakeAgent::start(AgentMode::Pass);
+    let fake = FakeOpenAi::start().await;
+    let mut options = Options::new(&agent.path, fake.addr);
+    options.config.max_connections = 8;
+    options.config.max_connections_per_address = 2;
+    options.config.header_timeout = std::time::Duration::from_secs(5);
+    let gw = TestGateway::start(options).await;
+    let _first = withheld(&gw, "").await;
+    let _second = withheld(&gw, "").await;
+    let mut third = withheld(&gw, "GET /ci/v1/keys HTTP/1.1\r\nhost: gw\r\nconnection: close\r\n\r\n").await;
+    let answer = read_answer(&mut third, None, 3).await.expect("closed at once, not held");
+    assert!(answer.is_empty(), "the third connection of one address was served: {answer}");
+
+    let agent = FakeAgent::start(AgentMode::Pass);
+    let fake = FakeOpenAi::start().await;
+    let mut options = Options::new(&agent.path, fake.addr);
+    options.config.max_connections = 8;
+    options.config.max_connections_per_address = 2;
+    options.config.header_timeout = std::time::Duration::from_secs(5);
+    options.config.trusted_proxies = vec![crate::config::Cidr::parse("127.0.0.0/8").expect("cidr")];
+    let gw = TestGateway::start(options).await;
+    let _first = withheld(&gw, "").await;
+    let _second = withheld(&gw, "").await;
+    let mut third = withheld(&gw, "GET /ci/v1/keys HTTP/1.1\r\nhost: gw\r\nconnection: close\r\n\r\n").await;
+    let answer = read_answer(&mut third, Some("\r\n\r\n"), 3).await.expect("served");
+    assert!(answer.starts_with("HTTP/1.1 200"), "a trusted proxy's third connection: {answer}");
+}
+
 /// S-CICONN: the gateway speaks HTTP/1 only, so every connection has the
 /// header timer; an HTTP/2 preface (h2c, prior knowledge) is not served.
 #[tokio::test]
