@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-7ult6Vs0FNAvGvUyIrboE94g/oZSmYELTWZ/BwTxSac=' 'sha256-JFcGs0gVLwpFGPdzf2cblJZ4GH9g93UXYMaV7Fm7XKs='; style-src 'sha256-6ka2Kg2x6ztT/cFi9LeKsw4ZM4ZcXEdanGD2a5dXuAo=' 'sha256-F4N+0fD8AXO5fJF5ZDkQLBJC7ooiFrZP8unKnZyfQzk='; img-src data:; font-src data:; connect-src 'self' https://occam-eu-west-gra.occam-lab.ovh; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-eba6x9UoZEDxvWZwtwKy+xpPeB+bBoNGXBs08q4OY08=' 'sha256-ojfdn/ylEqqcSl72AfEgLq7AK/SOnTBYAxGPdALmleM='; style-src 'sha256-6ka2Kg2x6ztT/cFi9LeKsw4ZM4ZcXEdanGD2a5dXuAo=' 'sha256-F4N+0fD8AXO5fJF5ZDkQLBJC7ooiFrZP8unKnZyfQzk='; img-src data:; font-src data:; connect-src 'self' https://occam-eu-west-gra.occam-lab.ovh; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <title>oCCAM · démo publique · public demo</title>
 <style>
@@ -1224,7 +1224,7 @@ button.primary:hover:not(:disabled)::after { transform: translateX(3px); }
   <p class="lead p-snp"><span class="fr">Votre navigateur vérifie tout lui-même, en deux temps. D'abord le vérificateur oCCAM : sa preuve matérielle AMD, l'image qu'il exécute et la clé qui signe ses verdicts. Ensuite la VM de démo : votre navigateur lui envoie votre question (un nombre tiré au hasard), et le vérificateur oCCAM signe un verdict qui la contient. Chaque carte ci-dessous dit ce qu'elle prouve.</span><span class="en">Your browser checks everything itself, in two steps. First the oCCAM verifier: its AMD hardware proof, the image it runs and the key that signs its verdicts. Then the demo VM: your browser sends it your question (a random number), and the oCCAM verifier signs a verdict that contains it. Each card below says what it proves.</span></p>
   <p class="lead p-tdx"><span class="fr">Votre navigateur vérifie tout lui-même, en deux temps. D'abord le vérificateur oCCAM, qui tourne sur AMD SEV-SNP : sa preuve matérielle, l'image qu'il exécute et la clé qui signe ses verdicts. Ensuite la VM de démo, sur Intel TDX (un TD, le nom qu'Intel lui donne) : votre navigateur envoie votre question (un nombre tiré au hasard) au relais de la VM, le vérificateur oCCAM vérifie sa preuve jusqu'à la racine Intel et signe un verdict qui porte votre question, que votre navigateur vérifie.</span><span class="en">Your browser checks everything itself, in two steps. First the oCCAM verifier, which runs on AMD SEV-SNP: its hardware proof, the image it runs and the key that signs its verdicts. Then the demo VM, on Intel TDX (a TD, Intel's name for it): your browser sends your question (a random number) to the VM's relay, the oCCAM verifier checks its proof up to Intel's root and signs a verdict that carries your question, which your browser checks.</span></p>
   <!--k8s--><p class="lead p-k8s"><span class="fr">cK8S, le Kubernetes confidentiel d'oCCAM. Chaque nœud du cluster est une VM confidentielle, attestée par oCCAM avant de rejoindre le cluster ; les pods tournent à l'intérieur. Le serveur Kubernetes reste à l'extérieur et n'est jamais cru. Votre navigateur vérifie d'abord le vérificateur oCCAM, puis la preuve d'identité d'un pod, liée à votre question (un nombre tiré au hasard). Rien n'est lu dans l'API Kubernetes.</span><span class="en">cK8S, oCCAM's confidential Kubernetes. Each node of the cluster is a confidential VM, attested by oCCAM before it joins the cluster; the pods run inside it. The Kubernetes server stays outside and is never believed. Your browser checks first the oCCAM verifier, then a pod's identity proof, bound to your question (a random number). Nothing is read from the Kubernetes API.</span></p><!--/k8s-->
-  <div class="linkref not-b300" id="linkref"><b><span class="fr">Le lien de référence <code>#measurement=</code></span><span class="en">The <code>#measurement=</code> reference link</span></b><br><span class="fr">L'opérateur publie, hors de cette page (un lien, un QR code), la mesure attendue du <b>vérificateur oCCAM</b> : 96 chiffres hexadécimaux après <code>#measurement=</code>. Ce fragment ne quitte jamais votre navigateur : le serveur ne le reçoit pas. Votre navigateur le compare à la mesure que prouve le matériel. Sans le lien de référence, la page ne peut que croire le serveur sur parole : la carte de la mesure reste ambre, « valeur de l'opérateur ».</span><span class="en">The operator publishes, outside this page (a link, a QR code), the expected measurement of the <b>oCCAM verifier</b>: 96 hex digits after <code>#measurement=</code>. This fragment never leaves your browser: the server does not receive it. Your browser compares it with the measurement the hardware proves. Without the reference link, the page can only take the server's word: the measurement card stays amber, "operator value".</span><span class="lr-st" id="linkref-st"></span></div>
+  <div class="linkref not-b300" id="linkref"><b><span class="fr">Le lien de l'opérateur <code>#keyid=</code></span><span class="en">The operator's <code>#keyid=</code> link</span></b><br><span class="fr">L'opérateur publie, hors de cette page (un lien, un QR code), l'identifiant de sa <b>clé de publication</b> : 43 caractères après <code>#keyid=</code>. Votre navigateur lit le journal de publication, vérifie chaque déclaration signée sous cette clé, et passe la mesure du <b>vérificateur oCCAM</b> au vert si une déclaration publiée la nomme. Ce fragment ne quitte jamais votre navigateur : le serveur ne le reçoit pas. Une mesure donnée par <code>#measurement=</code> (96 chiffres hexadécimaux) ou saisie reste le repli : égale, la carte reste ambre, « valeur de l'opérateur ». Entre un déploiement et sa déclaration, la carte est ambre, « déclaration en attente ».</span><span class="en">The operator publishes, outside this page (a link, a QR code), the id of its <b>release key</b>: 43 characters after <code>#keyid=</code>. Your browser reads the release log, verifies each statement signed under that key, and turns the <b>oCCAM verifier</b>'s measurement green if a published statement names it. This fragment never leaves your browser: the server does not receive it. A measurement given by <code>#measurement=</code> (96 hex digits) or typed remains the fallback: equal, the card stays amber, "operator value". Between a deploy and its statement, the card is amber, "statement pending".</span><span class="lr-st" id="linkref-st"></span></div>
   </div>
   <p class="lead ms-lead m-simple p-snp"><span class="fr">Une machine virtuelle confidentielle tourne sur un vrai processeur AMD. Sa mémoire est chiffrée par la puce : même l'hébergeur ne peut pas la lire. Vérifiez-le en quatre étapes.</span><span class="en">A confidential virtual machine runs on a real AMD processor. Its memory is encrypted by the chip: even the host cannot read it. Check it in four steps.</span></p>
   <p class="lead ms-lead m-simple p-tdx"><span class="fr">Une machine virtuelle confidentielle (un TD, le nom qu'Intel lui donne) tourne sur un vrai processeur Intel. Sa mémoire est chiffrée par la puce : même l'hébergeur ne peut pas la lire. Vérifiez-le en quatre étapes.</span><span class="en">A confidential virtual machine (a TD, Intel's name for it) runs on a real Intel processor. Its memory is encrypted by the chip: not even the host can read it. Check it in four steps.</span></p>
@@ -1241,7 +1241,7 @@ button.primary:hover:not(:disabled)::after { transform: translateX(3px); }
     <div class="check" data-id="ci-dp" data-verified-by="checkCiVerifier">
       <div class="check-head"><div>
         <h4><span class="fr">Le vérificateur oCCAM, vérifié par votre navigateur</span><span class="en">The oCCAM verifier, checked by your browser</span></h4>
-        <p><span class="fr">La preuve matérielle AMD de chaque invité du vérificateur oCCAM, la clé qui signe ses verdicts, et sa mesure, comparée au lien de référence <code>#measurement=</code>. Seule une clé ainsi prouvée peut signer le verdict sur la passerelle.</span><span class="en">The AMD hardware proof of each oCCAM verifier guest, the key that signs its verdicts, and its measurement, compared with the <code>#measurement=</code> reference link. Only a key proven this way can sign the verdict on the gateway.</span></p>
+        <p><span class="fr">La preuve matérielle AMD de chaque invité du vérificateur oCCAM, la clé qui signe ses verdicts, et sa mesure, nommée par le journal de publication sous la clé du lien <code>#keyid=</code>. Seule une clé ainsi prouvée peut signer le verdict sur la passerelle.</span><span class="en">The AMD hardware proof of each oCCAM verifier guest, the key that signs its verdicts, and its measurement, named by the release log under the <code>#keyid=</code> link's key. Only a key proven this way can sign the verdict on the gateway.</span></p>
         <p class="tech"><span class="fr">Chaîne AMD (ARK, ASK, VCEK), rapport SEV-SNP, <code>REPORT_DATA</code> lié à la clé, <code>kid</code> égal à son empreinte : les mêmes fonctions que pour la VM de démo.</span><span class="en">AMD chain (ARK, ASK, VCEK), SEV-SNP report, <code>REPORT_DATA</code> bound to the key, <code>kid</code> equal to its thumbprint: the same functions as for the demo VM.</span></p>
         <p class="means"><span class="fr"><b>Vert :</b> chaque preuve vérifiée par votre navigateur et la mesure égale au lien. Sans lien, ambre, et les cartes suivantes aussi.</span><span class="en"><b>Green:</b> each proof verified by your browser and the measurement equal to the link. Without a link, amber, and the next cards too.</span></p>
       </div><span class="badge" aria-live="polite"></span></div>
@@ -1509,7 +1509,7 @@ button.primary:hover:not(:disabled)::after { transform: translateX(3px); }
       <div class="check-head"><div>
         <h4><span class="fr">La mesure du vérificateur oCCAM</span><span class="en">The oCCAM verifier's measurement</span></h4>
         <p><span class="fr">Les invités du vérificateur oCCAM exécutent tous la même image : firmware, noyau, système, et le programme qui sert cette page. Votre navigateur compare leur mesure à la valeur du lien de référence.</span><span class="en">The oCCAM verifier guests all run the same image: firmware, kernel, system, and the program serving this page. Your browser compares their measurement with the reference link's value.</span><span class="not-k8s"><span class="fr"> La mesure de la VM de démo est comparée plus bas.</span><span class="en"> The demo VM's measurement is compared further down.</span></span><span class="p-k8s"><span class="fr"> La mesure du nœud du pod est comparée plus bas.</span><span class="en"> The measurement of the pod's node is compared further down.</span></span></p>
-        <p class="tech"><span class="fr">Une page ne peut pas contenir la mesure du programme qui la sert : la valeur de référence vient d'ailleurs. Ouvrez le lien publié par l'opérateur (<code>/demo#measurement=…</code>), ou collez la mesure publiée dans les valeurs de référence, en bas de page.</span><span class="en">A page cannot contain the measurement of the program serving it: the reference value comes from elsewhere. Open the link the operator publishes (<code>/demo#measurement=…</code>), or paste the published measurement into the reference values, at the bottom of the page.</span></p>
+        <p class="tech"><span class="fr">Une page ne peut pas contenir la mesure du programme qui la sert : la référence vient d'ailleurs. Ouvrez le lien publié par l'opérateur (<code>/demo#keyid=…</code>) : votre navigateur vérifie le journal de publication sous cette clé et y cherche la mesure. À défaut, collez la mesure publiée dans les valeurs de référence, en bas de page : la carte reste ambre.</span><span class="en">A page cannot contain the measurement of the program serving it: the reference comes from elsewhere. Open the link the operator publishes (<code>/demo#keyid=…</code>): your browser verifies the release log under that key and looks for the measurement there. Failing that, paste the published measurement into the reference values, at the bottom of the page: the card stays amber.</span></p>
         <p class="means"><span class="fr"><b>Vert :</b> la mesure de chaque invité du vérificateur oCCAM est égale à celle du lien de référence. Sans lien, cette carte reste ambre, comme toutes celles que le vérificateur oCCAM signe.</span><span class="en"><b>Green:</b> each oCCAM verifier guest's measurement equals the reference link's. Without a link, this card stays amber, like every card the oCCAM verifier signs.</span></p>
       </div><span class="badge" aria-live="polite"></span></div>
       <div class="na-note"></div><div class="evidence"></div>
@@ -1870,7 +1870,7 @@ button.primary:hover:not(:disabled)::after { transform: translateX(3px); }
     <div class="pin"><span><span class="fr">Mesure de référence du vérificateur oCCAM, donnée par le lien ou par vous (hors de cette page)</span><span class="en">The oCCAM verifier's reference measurement, given by the link or by you (outside this page)</span></span><input id="p2" value="" placeholder="96 hex" spellcheck="false" autocomplete="off" aria-label="measurement"></div>
     <div class="pin p-snp"><span><span class="fr">Plancher TCB SEV-SNP du vérificateur oCCAM (règle de l'opérateur)</span><span class="en">SEV-SNP TCB floor of the oCCAM verifier (operator rule)</span></span><input id="p4" readonly value="0,0,1,71" aria-label="TCB floor"></div>
     <p class="cp-note p-tdx"><span class="fr">La racine Intel est celle qu'épingle le service pour vérifier la preuve du TD ; la page ne la vérifie pas elle-même. Le vérificateur oCCAM, lui, tourne toujours sur AMD SEV-SNP : votre navigateur vérifie sa preuve jusqu'à la racine AMD, en mode Intel TDX aussi.</span><span class="en">The Intel root is the one the service pins to check the TD's proof; the page does not check it itself. The oCCAM verifier always runs on AMD SEV-SNP: your browser checks its proof up to AMD's root, in Intel TDX mode too.</span></p>
-    <p class="cp-note"><span class="fr">La page ne contient aucune mesure du vérificateur oCCAM : la valeur de référence vient du lien de l'opérateur (<code>#measurement=</code>, 96 chiffres hexadécimaux), ou de vous. Égale à la mesure lue, la carte passe au vert ; différente, elle est refusée. Une valeur que vous saisissez remplace celle du lien.</span><span class="en">The page contains no oCCAM verifier measurement: the reference value comes from the operator's link (<code>#measurement=</code>, 96 hex digits), or from you. Equal to the measurement read, the card turns green; different, it is refused. A value you type replaces the link's.</span></p>
+    <p class="cp-note"><span class="fr">La page ne contient aucune mesure du vérificateur oCCAM : le vert vient du journal de publication, vérifié sous la clé dont le lien donne l'identifiant (<code>#keyid=</code>). La valeur de référence (<code>#measurement=</code>, 96 chiffres hexadécimaux, ou la vôtre) est le repli : égale à la mesure lue, la carte reste ambre ; différente, elle est refusée. Une valeur que vous saisissez remplace celle du lien.</span><span class="en">The page contains no oCCAM verifier measurement: green comes from the release log, verified under the key whose id the link gives (<code>#keyid=</code>). The reference value (<code>#measurement=</code>, 96 hex digits, or yours) is the fallback: equal to the measurement read, the card stays amber; different, it is refused. A value you type replaces the link's.</span></p>
     <button class="ghost" type="button" id="unlock"><span class="fr">Déverrouiller</span><span class="en">Unlock</span></button>
   </div></details>
 
@@ -2153,7 +2153,7 @@ EOF</pre>
     var tdx = plat === "tdx";
     var N = {
       browser: { x: 14, y: 200, w: 228, h: 120, cls: "fl-box", t: T("Votre navigateur", "Your browser"),
-                 s: [T("cette page, WebCrypto", "this page, WebCrypto"), T("racine AMD épinglée (vérificateur oCCAM)", "pinned AMD root (oCCAM verifier)"), T("#measurement= : référence hors bande", "#measurement=: out-of-band reference")] },
+                 s: [T("cette page, WebCrypto", "this page, WebCrypto"), T("racine AMD épinglée (vérificateur oCCAM)", "pinned AMD root (oCCAM verifier)"), T("#keyid= : clé de publication hors bande", "#keyid=: out-of-band release key")] },
       ingress: { x: 262, y: 200, w: 132, h: 100, cls: "fl-box", t: "Ingress", s: [T("TLS terminé ici", "TLS ends here"), "/.well-known · /demo"] },
       dp: { x: 430, y: 58, w: 300, h: 132, cls: "fl-tee", t: T("Vérificateur oCCAM", "oCCAM verifier"),
             s: [T("2 VM AMD SEV-SNP, une mesure", "2 AMD SEV-SNP VMs, one measurement"), "api-gw · verifier · policy-engine", T("clé des verdicts et des reçus née dans la VM", "verdict and receipt key born in the VM")] },
@@ -2181,7 +2181,7 @@ EOF</pre>
     // pod inside the node's encrypted RAM, and the cluster's server, outside any enclave, untrusted.
     if (plat === "k8s") {
       delete N.releaser;
-      N.browser.s = [T("cette page, WebCrypto", "this page, WebCrypto"), T("racine AMD, cluster et pools épinglés", "pinned AMD root, cluster and pools"), T("#measurement= : référence hors bande", "#measurement=: out-of-band reference")];
+      N.browser.s = [T("cette page, WebCrypto", "this page, WebCrypto"), T("racine AMD, cluster et pools épinglés", "pinned AMD root, cluster and pools"), T("#keyid= : clé de publication hors bande", "#keyid=: out-of-band release key")];
       N.pod = { x: 430, y: 344, w: 300, h: 64, cls: "fl-vm", t: T("Pod relais · occam-demo", "Relay pod · occam-demo"),
                 s: [T("clé de pod P-256, image épinglée", "P-256 pod key, pinned image")] };
       N.work = { x: 430, y: 430, w: 300, h: 96, cls: "fl-vm", t: T("Nœud · cVM AMD SEV-SNP", "Node · AMD SEV-SNP cVM"),
@@ -2286,7 +2286,7 @@ EOF</pre>
       { id: "discovery", from: "browser", via: "ingress", to: "dp", kind: "real", l: "GET /.well-known/attestation-service", d: T("le document de découverte : émetteur, audience, profil EAT", "the discovery document: issuer, audience, EAT profile") },
       { id: "jwks", from: "browser", via: "ingress", to: "dp", kind: "real", l: "GET /.well-known/jwks.json", d: T("les clés publiques qui signent les verdicts", "the public keys that sign verdicts") },
       { id: "evidence", from: "browser", via: "ingress", to: "dp", kind: "real", l: "GET /.well-known/signer-evidence?kid=", d: T("le rapport SEV-SNP, la VCEK et la chaîne de chaque invité du vérificateur oCCAM", "the SEV-SNP report, VCEK and chain of each oCCAM verifier guest") },
-      { id: "link", loop: "left", from: "browser", to: "browser", kind: "oob", l: T("#measurement= : la mesure de référence du vérificateur oCCAM", "#measurement=: the oCCAM verifier's reference measurement"), d: T("donnée par l'opérateur hors bande (un lien, un QR code) ; le fragment ne quitte pas votre navigateur, le serveur ne le reçoit pas ; sans lui, la mesure du vérificateur oCCAM reste ambre, valeur de l'opérateur", "given by the operator out of band (a link, a QR code); the fragment never leaves your browser, the server does not receive it; without it, the oCCAM verifier's measurement stays amber, the operator's value") },
+      { id: "link", loop: "left", from: "browser", to: "browser", kind: "oob", l: T("#keyid= : la clé de publication de l'opérateur, puis son journal", "#keyid=: the operator's release key, then its log"), d: T("donnée par l'opérateur hors bande (un lien, un QR code) ; le fragment ne quitte pas votre navigateur, le serveur ne le reçoit pas ; votre navigateur lit le journal de publication et vérifie, sous cette clé, qu'une déclaration publiée nomme la mesure du vérificateur oCCAM ; sans lui, la mesure reste ambre, valeur de l'opérateur (#measurement=, le repli)", "given by the operator out of band (a link, a QR code); the fragment never leaves your browser, the server does not receive it; your browser reads the release log and checks, under that key, that a published statement names the oCCAM verifier's measurement; without it, the measurement stays amber, the operator's value (#measurement=, the fallback)") },
       { id: "local", from: "browser", to: "browser", kind: "real", l: T("vérification locale du vérificateur oCCAM", "local check of the oCCAM verifier"), d: T("ARK → ASK → VCEK, signature, mesure du vérificateur oCCAM comparée au lien (étape {n:link}), TCB, liaison de la clé", "ARK → ASK → VCEK, signature, the oCCAM verifier's measurement compared with the link (step {n:link}), TCB, key binding") }
     ];
   }
@@ -3057,6 +3057,450 @@ EOF</pre>
     verifySignerEvidence: verifySignerEvidence, verifyEat: verifyEat, bindingFor: bindingFor, thumbprint: thumbprint,
     revocationState: revocationState, splitByRestart: splitByRestart, SIGNER_LIVENESS_SECS: SIGNER_LIVENESS_SECS,
     ARK_SPKI_SHA256: ARK_SPKI_SHA256, der: { tlv: tlv, parseCert: parseCert, pemBlocks: pemBlocks }
+  };
+})(typeof window !== "undefined" ? window : globalThis);
+
+// The release log's reader (DEMO-4, 2026-12-12): the transparency page's, between the shared markers, and
+// the oCCAM verifier's measurement judged against it (judgeDecisionPlane, after the markers).
+(function (root) {
+  "use strict";
+  function isObject(o) { return !!o && typeof o === "object" && !Array.isArray(o); }
+  // >>> shared: release log (the same bytes in static/transparency/index.html and static/demo/index.html, held equal by rest::transparency_page)
+  // ── The release log (2026-10-31), read from the bucket the discovery document names and verified here ──
+  // An https origin, nothing after it: the page's own when served (a copy's bucket, its record's service).
+  var ORIGIN_RE = /^https:\/\/[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*(:[0-9]{1,5})?$/;
+  // The format is the SDK's occam.release_log and occam.release_statement (the one implementation of the
+  // tree, docs/operations/release-log.md), ported rule for rule and in their order: a statement and a
+  // head verified as DSSE envelopes (ECDSA P-256, raw r || s, the key named by its RFC 7638 thumbprint),
+  // every payload its own canonical JSON, every head's root recomputed from the entries (RFC 9162: leaf
+  // SHA-256(0x00 || leaf), node SHA-256(0x01 || left || right)). demo-tests/transparency.test.mjs holds
+  // these functions to the shared fixtures release_log.json and release_statement.json. The key the log
+  // is verified under is read from the bucket too: green only when the key id the visitor obtained
+  // outside this service equals it. The browser reads the bucket only when this page's policy admits
+  // its origin (RELEASE_LOG_ORIGIN, the CSP's connect-src) and only when the bucket answers CORS.
+  var RELEASE_LOG_ORIGIN = "https://occam-storage-eu-west-gra.s3.gra.io.cloud.ovh.net";
+  var STATEMENT_PAYLOAD_TYPE = "application/vnd.in-toto+json";
+  var HEAD_PAYLOAD_TYPE = "application/vnd.occam.release-log-head+json";
+  var STATEMENT_TYPE = "https://in-toto.io/Statement/v1";
+  var PREDICATE_TYPE = "https://occam.ovhcloud.com/release-statement/v1";
+  var MAX_STATEMENT_BYTES = 65536, MAX_HEAD_BYTES = 4096, MAX_LOG_ENTRIES = 1000, MAX_TREE_SIZE = 4294967295;
+  function LogRefusal(code, message) { this.code = code; this.message = message; }
+  function refuseLog(code, message) { throw new LogRefusal(code, message); }
+  function sameKeys(o, names) {
+    var k = Object.keys(o).sort();
+    return k.length === names.length && names.slice().sort().every(function (n, i) { return k[i] === n; });
+  }
+  function utf8(s) { return new TextEncoder().encode(s); }
+  function concatBytes(parts) {
+    var n = 0, out, at = 0;
+    parts.forEach(function (p) { n += p.length; });
+    out = new Uint8Array(n);
+    parts.forEach(function (p) { out.set(p, at); at += p.length; });
+    return out;
+  }
+  function sameBytes(a, b) {
+    if (a.length !== b.length) return false;
+    for (var i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+    return true;
+  }
+  function hexOf(b) { var s = ""; for (var i = 0; i < b.length; i++) s += (b[i] < 16 ? "0" : "") + b[i].toString(16); return s; }
+  function b64urlOf(b) { var s = ""; for (var i = 0; i < b.length; i++) s += String.fromCharCode(b[i]); return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""); }
+  // Standard base64 with its padding, canonical only (one text per byte string): release_statement._unb64.
+  function b64Strict(text, what) {
+    if (typeof text !== "string") refuseLog("envelope", what + " is not a string");
+    if (text.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(text)) refuseLog("envelope", what + " is not standard base64");
+    var bin = "";
+    try { bin = atob(text); } catch (e) { refuseLog("envelope", what + " is not standard base64"); }
+    if (btoa(bin) !== text) refuseLog("envelope", what + " is not canonical padded base64");
+    var out = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+  function byCodePoint(a, b) {
+    var x = Array.from(a), y = Array.from(b);
+    for (var i = 0; i < x.length && i < y.length; i++) { var c = x[i].codePointAt(0) - y[i].codePointAt(0); if (c) return c; }
+    return x.length - y.length;
+  }
+  // release_statement.canonical_json: sorted keys, no whitespace, ASCII (json.dumps(sort_keys=True,
+  // separators=(",", ":"), ensure_ascii=True)). Integers only: a payload with a fraction is refused
+  // ("payload") where the SDK refuses it a step later, on the field.
+  function canonicalJson(v) {
+    if (v === null || typeof v === "boolean") return String(v);
+    if (typeof v === "number") { if (!Number.isInteger(v)) refuseLog("payload", "a number that is not an integer"); return String(v); }
+    if (typeof v === "string") return JSON.stringify(v).replace(/[\u007f-\uffff]/g, function (c) { return "\\u" + ("000" + c.charCodeAt(0).toString(16)).slice(-4); });
+    if (Array.isArray(v)) return "[" + v.map(canonicalJson).join(",") + "]";
+    return "{" + Object.keys(v).sort(byCodePoint).map(function (k) { return canonicalJson(k) + ":" + canonicalJson(v[k]); }).join(",") + "}";
+  }
+  function pae(type, payload) {
+    var t = utf8(type);
+    return concatBytes([utf8("DSSEv1 " + t.length + " "), t, utf8(" " + payload.length + " "), payload]);
+  }
+  function subtle() { return root.crypto && root.crypto.subtle; }
+  function sha256(bytes) { return subtle().digest("SHA-256", bytes).then(function (d) { return new Uint8Array(d); }); }
+  // A UTC date the SDK reads with datetime: YYYY-MM-DDTHH:MM:SSZ, a real day.
+  function realUtc(v) {
+    var m = typeof v === "string" ? /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})Z$/.exec(v) : null;
+    if (!m) return false;
+    var y = +m[1], mo = +m[2], d = +m[3];
+    var days = [31, (y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0)) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    return y >= 1 && mo >= 1 && mo <= 12 && d >= 1 && d <= days[mo - 1] && +m[4] < 24 && +m[5] < 60 && +m[6] < 60;
+  }
+  function isHexOf(v, n) { return typeof v === "string" && v.length === n && /^[0-9a-f]+$/.test(v); }
+  // A release key's public half (PEM SubjectPublicKeyInfo, P-256) and its RFC 7638 thumbprint, the
+  // keyid a statement and a head name it by.
+  function releaseKeyOf(pemText) {
+    var m = typeof pemText === "string" ? /^-----BEGIN PUBLIC KEY-----\r?\n([A-Za-z0-9+/=\r\n]+)-----END PUBLIC KEY-----\r?\n?$/.exec(pemText) : null;
+    if (!m) return Promise.reject(new LogRefusal("key", "release-key.pub.pem is not a PEM public key"));
+    var der;
+    try { der = b64Strict(m[1].replace(/[\r\n]/g, ""), "the key"); } catch (e) { return Promise.reject(new LogRefusal("key", "release-key.pub.pem is not a PEM public key")); }
+    return subtle().importKey("spki", der, { name: "ECDSA", namedCurve: "P-256" }, true, ["verify"]).then(function (key) {
+      return subtle().exportKey("jwk", key).then(function (jwk) {
+        return sha256(utf8('{"crv":"P-256","kty":"EC","x":"' + jwk.x + '","y":"' + jwk.y + '"}')).then(function (h) {
+          return { kid: b64urlOf(h), key: key };
+        });
+      });
+    }, function () { throw new LogRefusal("key", "release-key.pub.pem is not an ECDSA P-256 public key"); });
+  }
+  // A DSSE envelope verified under one of keys ([{kid, key}]): verify() and verify_head() up to their
+  // payload, in their order. Resolves to the payload's object.
+  function verifyDsse(env, keys, type, what) {
+    return Promise.resolve().then(function () {
+      if (!isObject(env) || !sameKeys(env, ["payloadType", "payload", "signatures"])) refuseLog("envelope", "not a JSON object of exactly payloadType, payload, signatures");
+      var payload = b64Strict(env.payload, "payload");
+      var sigs = env.signatures;
+      if (!Array.isArray(sigs) || !sigs.every(function (s) { return isObject(s) && sameKeys(s, ["keyid", "sig"]); })) refuseLog("envelope", "signatures is not a list of {keyid, sig}");
+      var raw = sigs.map(function (s) { return [s.keyid, b64Strict(s.sig, "a signature")]; });
+      if (env.payloadType !== type) refuseLog("payload_type", String(env.payloadType).slice(0, 120) + " is not " + type);
+      if (raw.length !== 1) refuseLog("signature_count", raw.length + " signatures; " + what + " carries exactly one");
+      var key = null;
+      keys.forEach(function (k) { if (typeof raw[0][0] === "string" && k.kid === raw[0][0]) key = k.key; });
+      if (!key) refuseLog("keyid", String(raw[0][0]).slice(0, 80) + " is not the thumbprint of a pinned release key");
+      if (raw[0][1].length !== 64) refuseLog("signature", raw[0][1].length + " bytes, not the 64 of raw r || s");
+      return subtle().verify({ name: "ECDSA", hash: "SHA-256" }, key, raw[0][1], pae(type, payload)).catch(function () { return false; }).then(function (ok) {
+        if (!ok) refuseLog("signature", "does not verify under the pinned key it names");
+        var obj;
+        try { obj = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(payload)); } catch (e) { refuseLog("payload", "not UTF-8 JSON"); }
+        if (!sameBytes(utf8(canonicalJson(obj)), payload)) refuseLog("payload", "not its own canonical encoding");
+        return obj;
+      });
+    });
+  }
+  // A release statement: release_statement.verify. Resolves to { decisionPlane, commit, releasedAt, images }.
+  function verifyStatement(env, keys) {
+    return verifyDsse(env, keys, STATEMENT_PAYLOAD_TYPE, "a statement").then(function (st) {
+      if (!isObject(st) || !sameKeys(st, ["_type", "subject", "predicateType", "predicate"]) || st._type !== STATEMENT_TYPE)
+        refuseLog("statement", "not an in-toto Statement v1 of exactly _type, subject, predicateType, predicate");
+      if (st.predicateType !== PREDICATE_TYPE) refuseLog("predicate_type", String(st.predicateType).slice(0, 120) + " is not " + PREDICATE_TYPE);
+      var p = st.predicate;
+      var hasRetires = isObject(p) && Object.prototype.hasOwnProperty.call(p, "retires");
+      if (!isObject(p) || !sameKeys(p, hasRetires ? ["version", "commit", "released_at", "decision_plane", "images", "retires"] : ["version", "commit", "released_at", "decision_plane", "images"]))
+        refuseLog("predicate", "not exactly version, commit, released_at, decision_plane, images (and optionally retires)");
+      if (p.version !== "occam/release-statement/v1") refuseLog("version", String(p.version).slice(0, 80) + " is not occam/release-statement/v1");
+      if (!isHexOf(p.commit, 40)) refuseLog("commit", "not 40 lowercase hex");
+      if (!realUtc(p.released_at)) refuseLog("released_at", "not YYYY-MM-DDTHH:MM:SSZ, a UTC date");
+      var dp = p.decision_plane;
+      if (!isObject(dp) || !sameKeys(dp, ["measurement"])) refuseLog("decision_plane", "not exactly {\"measurement\": <96 hex>}");
+      if (!isHexOf(dp.measurement, 96)) refuseLog("decision_plane", "the measurement is not 96 lowercase hex");
+      var images = p.images;
+      if (!Array.isArray(images)) refuseLog("images", "not a list");
+      if (images.length > 64) refuseLog("images", "a list of at most 64 images");
+      var prev = null;
+      images.forEach(function (im, i) {
+        if (!isObject(im) || !sameKeys(im, ["image_id", "measurement", "root_hash"])) refuseLog("images", "entry " + i + " is not exactly image_id, measurement, root_hash");
+        if (!isHexOf(im.image_id, 12)) refuseLog("images", "entry " + i + ": image_id is not 12 lowercase hex");
+        if (!isHexOf(im.measurement, 96)) refuseLog("images", "entry " + i + ": measurement is not 96 lowercase hex");
+        if (!isHexOf(im.root_hash, 64)) refuseLog("images", "entry " + i + ": root_hash is not 64 lowercase hex");
+        if (prev !== null && !(im.image_id > prev)) refuseLog("images", "entry " + i + ": not after the one before (sorted, each image once)");
+        prev = im.image_id;
+      });
+      // retires (S-RELLOGRETIRE, release_statement._check_retires): absent retires nothing; present, a
+      // non-empty list of at most 64 decision-plane measurements, 96 lowercase hex, sorted, each once,
+      // never the statement's own.
+      var retires = [];
+      if (hasRetires) {
+        if (!Array.isArray(p.retires) || !p.retires.length) refuseLog("retires", "not a non-empty list (omit the key to retire nothing)");
+        if (p.retires.length > 64) refuseLog("retires", "a list of at most 64 decision-plane measurements");
+        var prevR = null;
+        p.retires.forEach(function (m, i) {
+          if (!isHexOf(m, 96)) refuseLog("retires", "entry " + i + " is not 96 lowercase hex (48 bytes)");
+          if (m === dp.measurement) refuseLog("retires", "entry " + i + ": a statement cannot retire its own decision plane");
+          if (prevR !== null && !(m > prevR)) refuseLog("retires", "entry " + i + ": not after the one before (sorted, each once)");
+          prevR = m;
+        });
+        retires = p.retires.slice();
+      }
+      var subject = [{ name: "occam-decision-plane", digest: { "occam-measurement": dp.measurement } }].concat(images.map(function (im) {
+        return { name: "occam-image:" + im.image_id, digest: { "occam-measurement": im.measurement } };
+      }));
+      if (canonicalJson(st.subject) !== canonicalJson(subject)) refuseLog("subject", "the subjects are not the decision plane then each image, as the predicate names them");
+      return { decisionPlane: dp.measurement, commit: p.commit, releasedAt: p.released_at, images: images, retires: retires };
+    });
+  }
+  // A signed tree head: release_log.verify_head. Resolves to { treeSize, rootHash, issuedAt }.
+  function verifyHead(env, keys) {
+    return verifyDsse(env, keys, HEAD_PAYLOAD_TYPE, "a head").then(function (p) {
+      if (!isObject(p) || !sameKeys(p, ["version", "origin", "tree_size", "root_hash", "issued_at"])) refuseLog("head", "not exactly version, origin, tree_size, root_hash, issued_at");
+      if (p.version !== "occam/release-log-head/v1") refuseLog("version", String(p.version).slice(0, 80) + " is not occam/release-log-head/v1");
+      if (p.origin !== "occam-release-log") refuseLog("origin", String(p.origin).slice(0, 80) + " is not occam-release-log");
+      var n = p.tree_size;
+      if (typeof n !== "number" || !Number.isInteger(n) || n < 1 || n > MAX_TREE_SIZE) refuseLog("tree_size", "not an integer from 1 to " + MAX_TREE_SIZE);
+      if (!isHexOf(p.root_hash, 64)) refuseLog("root_hash", "not 64 lowercase hex");
+      if (!realUtc(p.issued_at)) refuseLog("issued_at", "not YYYY-MM-DDTHH:MM:SSZ, a UTC date");
+      return { treeSize: n, rootHash: p.root_hash, issuedAt: p.issued_at };
+    });
+  }
+  // RFC 9162 section 2.1: the leaf hash and the Merkle Tree Hash, recursive as the RFC defines them.
+  function leafHash(leaf) { return sha256(concatBytes([new Uint8Array([0]), leaf])); }
+  function mth(hashes) {
+    if (!hashes.length) return sha256(new Uint8Array(0));
+    if (hashes.length === 1) return Promise.resolve(hashes[0]);
+    var k = 1;
+    while (k * 2 < hashes.length) k *= 2;
+    return Promise.all([mth(hashes.slice(0, k)), mth(hashes.slice(k))]).then(function (lr) {
+      return sha256(concatBytes([new Uint8Array([1]), lr[0], lr[1]]));
+    });
+  }
+  // The log's base address, when this page may read it: the discovery document's https address, under
+  // the one origin the page's policy admits, or under self (the page's own origin, which its policy
+  // admits as 'self': a copy served from a bucket reads the log beside it). null otherwise.
+  function releaseLogBase(url, self) {
+    if (typeof url !== "string" || /[\s"'<>\\?#]/.test(url)) return null;
+    var under = url.indexOf(RELEASE_LOG_ORIGIN + "/") === 0 || (typeof self === "string" && ORIGIN_RE.test(self) && url.indexOf(self + "/") === 0);
+    return under ? url.replace(/\/*$/, "/") : null;
+  }
+  function logName(n) { return ("00000" + n).slice(-6) + ".dsse.json"; }
+  // Fetches the published copy as occam.release_log.fetch_log probes it, with get(url) resolving to
+  // { status, bytes }: the key, entries 000000 onwards until the first absent, then a head of each size
+  // up to the count plus one. 403 and 404 are absent. A request the browser refuses before any answer
+  // (CORS, the network) refuses the read "unreachable"; one refused after an answer is read as absent
+  // and counted (a bucket may send no CORS header with its 403 for a missing object).
+  function fetchReleaseLog(base, get) {
+    var answered = 0, unreadable = 0, out = { keys: [], entries: [], heads: [], unreadable: 0 };
+    function read(url, limit) {
+      return Promise.resolve().then(function () { return get(url); }).then(function (r) {
+        answered++;
+        if (r.status === 403 || r.status === 404) return null;
+        if (r.status !== 200) refuseLog("log", url + ": HTTP " + r.status);
+        if (r.bytes.length > limit) refuseLog("log", url + ": larger than " + limit + " bytes");
+        return r.bytes;
+      }, function () {
+        if (!answered) refuseLog("unreachable", url);
+        unreadable++;
+        return null;
+      });
+    }
+    function entries(n) {
+      if (n >= MAX_LOG_ENTRIES) refuseLog("log", "more than " + MAX_LOG_ENTRIES + " entries: read it with the SDK");
+      return read(base + "entries/" + logName(n), MAX_STATEMENT_BYTES).then(function (b) {
+        if (b === null) return n;
+        out.entries.push(b);
+        return entries(n + 1);
+      });
+    }
+    function heads(size, last) {
+      if (size > last) return Promise.resolve();
+      return read(base + "heads/" + logName(size), MAX_HEAD_BYTES).then(function (b) {
+        if (b !== null) out.heads.push({ size: size, bytes: b });
+        return heads(size + 1, last);
+      });
+    }
+    return read(base + "release-key.pub.pem", MAX_HEAD_BYTES).then(function (k) {
+      if (k === null) refuseLog("log", "release-key.pub.pem is absent from the log");
+      out.keys = [k];
+      return entries(0);
+    }).then(function (n) { return heads(1, n + 1); }).then(function () { out.unreadable = unreadable; return out; });
+  }
+  function parsedJson(bytes, what) {
+    try { return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); } catch (e) { return refuseLog("log", what + ": not JSON"); }
+  }
+  // The fetched copy verified whole, release_log.read_log's rules: every entry a statement under the
+  // key, no statement twice, at least one head, each head signed, of the size its name says, over no
+  // more entries than were read, its root the entries' own, none in the future (now plus 300 s), none
+  // issued before a smaller one. Resolves to { ok: true, keyId, entries, heads, newest, unpublished,
+  // unreadable } or { ok: false, code, message }: any refusal refuses the whole log. f.keys holds the
+  // release keys' PEM files (the bucket's release-key.pub.pem; more after a rotation), keyId the first's.
+  function readReleaseLog(f, nowMs) {
+    var keyId = null, entries = [], hashes = [], heads = [], payloads = {};
+    var limit = new Date(nowMs + 300000).toISOString().slice(0, 19) + "Z";
+    return Promise.all((f.keys || []).map(function (b) { return releaseKeyOf(new TextDecoder("utf-8").decode(b)); })).then(function (ks) {
+      if (!ks.length) refuseLog("key", "no release key");
+      keyId = ks[0].kid;
+      var chain = Promise.resolve();
+      f.entries.forEach(function (bytes, i) {
+        chain = chain.then(function () {
+          var name = "entries/" + logName(i), env = parsedJson(bytes, name);
+          return verifyStatement(env, ks).then(function (rel) {
+            if (Object.prototype.hasOwnProperty.call(payloads, env.payload)) refuseLog("log", name + ": a statement already in the log");
+            payloads[env.payload] = true;
+            return leafHash(utf8(canonicalJson(env))).then(function (h) { hashes.push(h); entries.push({ index: i, release: rel, leafHash: hexOf(h) }); });
+          }, function (e) { if (e instanceof LogRefusal) refuseLog("log", name + ": " + e.code + ": " + e.message); throw e; });
+        });
+      });
+      return chain.then(function () {
+        if (!f.heads.length) refuseLog("log", "no signed head in heads/");
+        var hc = Promise.resolve();
+        f.heads.forEach(function (fh) {
+          hc = hc.then(function () {
+            var name = "heads/" + logName(fh.size);
+            return verifyHead(parsedJson(fh.bytes, name), ks).then(function (h) {
+              if (h.treeSize !== fh.size) refuseLog("log", name + ": the head of size " + h.treeSize + " is named " + logName(h.treeSize));
+              if (h.treeSize > hashes.length) refuseLog("log", name + ": a head of " + h.treeSize + " entries over " + hashes.length);
+              return mth(hashes.slice(0, h.treeSize)).then(function (r) {
+                if (hexOf(r) !== h.rootHash) refuseLog("log", name + ": its root is not the root of the first " + h.treeSize + " entries (the log was rewritten)");
+                if (h.issuedAt > limit) refuseLog("log", name + ": issued " + h.issuedAt + ", in the future");
+                if (heads.length && h.issuedAt < heads[heads.length - 1].issuedAt) refuseLog("log", name + ": issued before the smaller head's " + heads[heads.length - 1].issuedAt);
+                heads.push(h);
+              });
+            }, function (e) { if (e instanceof LogRefusal) refuseLog("log", name + ": " + e.code + ": " + e.message); throw e; });
+          });
+        });
+        return hc;
+      });
+    }).then(function () {
+      var newest = heads[heads.length - 1];
+      var published = entries.slice(0, newest.treeSize).map(function (e) {
+        var first = heads.filter(function (h) { return h.treeSize > e.index; })[0];
+        return { index: e.index, release: e.release, leafHash: e.leafHash, publishedAt: first.issuedAt };
+      });
+      var retired = {};
+      published.forEach(function (e) { e.release.retires.forEach(function (m) { retired[m] = true; }); });
+      return { ok: true, keyId: keyId, entries: published, heads: heads, newest: newest,
+        retired: Object.keys(retired).sort(),
+        unpublished: entries.length - newest.treeSize, unreadable: f.unreadable || 0 };
+    }, function (e) {
+      if (e instanceof LogRefusal) return { ok: false, code: e.code, message: e.message };
+      throw e;
+    });
+  }
+  // The section's verdict: green only on a log that verifies under a key whose id equals the one the
+  // visitor obtained outside this service; await (neutral, an instruction: 2026-11-01) when it verifies
+  // and no key id is given yet; amber when the browser could not read it; red when it does not verify or
+  // the key id differs.
+  function judgeReleaseLog(named, read, typedKeyId) {
+    if (!named || named.state === "unknown") return { state: "unknown",
+      fr: "Le document de découverte ne nomme pas de journal lisible : rien n'est vérifié ici.", en: "The discovery document names no readable log: nothing is verified here." };
+    if (named.state === "none") return { state: "absent",
+      fr: "Le service ne nomme aucun journal des publications (release_log est null).", en: "The service names no release log (release_log is null)." };
+    if (!releaseLogBase(named.url)) return { state: "unknown",
+      fr: "Le journal est à une adresse que la politique de cette page ne lui permet pas de lire (elle n'admet que " + RELEASE_LOG_ORIGIN + ") : vérifiez-le avec les commandes ci-dessous.",
+      en: "The log is at an address this page's policy does not let it read (it admits " + RELEASE_LOG_ORIGIN + " only): verify it with the commands below." };
+    if (!read) return { state: "pending", fr: "Lecture du journal...", en: "Reading the log..." };
+    if (!read.ok && read.code === "unreachable") return { state: "unknown",
+      fr: "Votre navigateur n'a pas pu lire le journal : le seau n'autorise peut-être pas cette origine (CORS), ou n'a pas répondu. Rien n'est vérifié ici ; les liens et les commandes ci-dessous ne dépendent pas de cette page.",
+      en: "Your browser could not read the log: the bucket may not allow this origin (CORS), or did not answer. Nothing is verified here; the links and commands below do not depend on this page." };
+    // At the address the page pins (none announced), a log not published there is absent, not refused.
+    if (!read.ok && named.pinned && /^release-key\.pub\.pem is absent from the log$/.test(read.message)) return { state: "absent",
+      fr: "Aucun journal n'est publié à l'adresse que cette page épingle : rien n'est vérifié ici.",
+      en: "No log is published at the address this page pins: nothing is verified here." };
+    if (!read.ok) return { state: "bad", fr: "Le journal ne se vérifie pas : " + read.code + ": " + read.message, en: "The log does not verify: " + read.code + ": " + read.message };
+    var t = String(typedKeyId || "").trim();
+    var size = read.newest.treeSize;
+    if (!t) return { state: "await",
+      fr: "Le journal se vérifie dans votre navigateur : " + size + " déclaration(s) signée(s), la racine recalculée, sous la clé lue dans le seau (identifiant " + read.keyId + "). À vous de comparer : saisissez l'identifiant de clé de publication obtenu hors de ce service (ou ouvrez un lien qui finit par #keyid=...) ; égal, la section passe au vert. Seul cet accord rend le journal digne de confiance.",
+      en: "The log verifies in your browser: " + size + " signed statement(s), the root recomputed, under the key read from the bucket (key id " + read.keyId + "). Yours to compare: type the release key id you obtained outside this service (or open a link ending #keyid=...); equal, the section turns green. Only that match makes the log trustworthy." };
+    if (t === read.keyId) return { state: "ok",
+      fr: "Le journal se vérifie dans votre navigateur sous la clé dont vous détenez l'identifiant : " + size + " déclaration(s) signée(s), la racine recalculée.",
+      en: "The log verifies in your browser under the key whose id you hold: " + size + " signed statement(s), the root recomputed." };
+    return { state: "bad",
+      fr: "La clé du seau n'est pas celle que vous détenez : " + read.keyId + " au lieu de " + t + ". Ne croyez pas ce journal.",
+      en: "The bucket's key is not the one you hold: " + read.keyId + ", not " + t + ". Do not trust this log." };
+  }
+  // The published entries that name a decision-plane measurement; none for a measurement a published
+  // statement retires (release_statement.retired_measurements: once retired, accepted from no statement).
+  function entriesNaming(read, measurement) {
+    if (!read || !read.ok || typeof measurement !== "string") return [];
+    if ((read.retired || []).indexOf(measurement) >= 0) return [];
+    return read.entries.filter(function (e) { return e.release.decisionPlane === measurement; }).map(function (e) { return e.index; });
+  }
+  // Whether a published statement retires the measurement.
+  function isRetired(read, measurement) {
+    return !!(read && read.ok && (read.retired || []).indexOf(measurement) >= 0);
+  }
+  // The release key id a link gives (2026-11-01): #keyid=<RFC 7638 thumbprint, 43 base64url characters>,
+  // beside #measurement=, parts separated by "&". null when the fragment names none, { value } when well
+  // formed, { error: [fr, en] } otherwise: refused, never compared. A fragment never reaches the server.
+  var KEY_ID = /^[A-Za-z0-9_-]{43}$/;
+  function releaseKeyIdFromFragment(hash) {
+    var found = null;
+    String(hash || "").replace(/^#/, "").split("&").forEach(function (part) {
+      var at = part.indexOf("=");
+      if ((at < 0 ? part : part.slice(0, at)) === "keyid") found = at < 0 ? "" : part.slice(at + 1);
+    });
+    if (found === null) return null;
+    if (!KEY_ID.test(found)) return { error: [
+      "Le lien donne un identifiant de clé refusé : il faut 43 caractères base64url (l'empreinte RFC 7638), il donne « " + found.slice(0, 80) + " ».",
+      "The link gives a refused key id: 43 base64url characters are required (the RFC 7638 thumbprint), it gives \"" + found.slice(0, 80) + "\"."] };
+    return { value: found };
+  }
+  // <<< shared: release log
+  // ── DEMO-4 (2026-12-12, the user's decisions): the oCCAM verifier's measurement judged against the
+  // release log first, the transparency page's reader above (between the shared markers). Green only when
+  // the log verifies in this browser under the key whose id the link gives (#keyid=, obtained outside this
+  // service) and a published statement names the guests' one measurement, none retiring it: every
+  // measurement a statement under a signed head names counts (the releasers' rule). A #measurement= link
+  // or a typed value is the fallback: equal, amber ("the operator's value"); different, red. Between a
+  // deploy and its statement the card is amber ("statement pending"), and only a reference equal to the
+  // measurement opens the chat. A copy opened from disk reads no log (the bucket admits the service's
+  // origin only) and says so.
+  // log: { key: releaseKeyIdFromFragment's (null, { value } or { error }), read: readReleaseLog's, or
+  // { ok: false, code, message }, or null (not read yet), disk: true for a copy opened from disk }.
+  // Returns { state: "ok" | "operator" | "bad", fr, en, m, from: "log" | "reference" | null, entries,
+  // pinned (the log pins the measurement: green), open (a question may be encrypted) }.
+  function judgeDecisionPlane(measurements, ref, log) {
+    var base = root.OccamVerify.compareMeasurement(measurements, ref);
+    log = log || {};
+    var m = base.m, key = log.key, read = log.read;
+    function verdict(state, fr, en, extra) {
+      var v = { state: state, fr: fr, en: en, m: m, same: base.same === true, from: null, entries: [], pinned: false, open: false };
+      Object.keys(extra || {}).forEach(function (k) { v[k] = extra[k]; });
+      return v;
+    }
+    // The guests disagree among themselves, or with the visitor's own reference: refused, whatever the log.
+    if (base.state === "bad") return verdict("bad", base.fr, base.en, { from: m && ref && ref.value ? "reference" : null });
+    var refEqual = base.state === "ok" && base.same === true;
+    function fallback(whyFr, whyEn) {
+      if (refEqual) return verdict("operator",
+        whyFr + "Égale à la référence " + (ref.from === "link" ? "du lien #measurement=" : "que vous avez saisie") + " : la valeur de l'opérateur, ambre, jamais verte sans le journal.",
+        whyEn + "Equal to the reference " + (ref.from === "link" ? "of the #measurement= link" : "you typed") + ": the operator's value, amber, never green without the log.",
+        { from: "reference", open: true });
+      return verdict("operator", whyFr + base.fr, whyEn + base.en);
+    }
+    if (key && key.error) return verdict("bad", key.error[0], key.error[1]);
+    if (!key) return fallback("Le lien ne donne aucun identifiant de clé de publication (#keyid=) : le journal ne peut pas épingler cette mesure. ",
+      "The link gives no release key id (#keyid=): the log cannot pin this measurement. ");
+    if (log.disk) return fallback("Page ouverte depuis le disque : le journal de publication ne se lit pas hors du service (son seau n'admet que l'origine du service). ",
+      "Page opened from disk: the release log cannot be read outside the service (its bucket admits the service's origin only). ");
+    if (!read) return fallback("Le journal de publication n'est pas encore lu. ", "The release log is not read yet. ");
+    if (!read.ok && read.code === "unreachable") return fallback("Votre navigateur n'a pas pu lire le journal de publication (CORS ou réseau) : rien n'en est vérifié. ",
+      "Your browser could not read the release log (CORS or the network): nothing of it is verified. ");
+    if (!read.ok && read.code === "unnamed") return fallback("Le service ne nomme aucun journal que cette page puisse lire. ", "The service names no log this page can read. ");
+    if (!read.ok) return verdict("bad", "Le journal de publication ne se vérifie pas : " + read.code + ": " + read.message + ".",
+      "The release log does not verify: " + read.code + ": " + read.message + ".");
+    if (read.keyId !== key.value) return verdict("bad",
+      "La clé du journal de publication n'est pas celle du lien : " + read.keyId + " au lieu de " + key.value + ". Ne croyez pas ce journal.",
+      "The release log's key is not the link's: " + read.keyId + ", not " + key.value + ". Do not trust this log.");
+    if (isRetired(read, m)) return verdict("bad",
+      "Une déclaration publiée retire cette mesure (" + m + ") : aucune déclaration ne la fait plus accepter.",
+      "A published statement retires this measurement (" + m + "): no statement makes it accepted any more.");
+    var named = entriesNaming(read, m);
+    if (named.length) {
+      var e = read.entries.filter(function (x) { return x.index === named[named.length - 1]; })[0];
+      return verdict("ok",
+        "Nommée par la déclaration n° " + e.index + " du journal de publication (commit " + e.release.commit.slice(0, 12) + ", publiée le " + e.publishedAt + "), vérifiée dans votre navigateur sous la clé du lien.",
+        "Named by statement no. " + e.index + " of the release log (commit " + e.release.commit.slice(0, 12) + ", published at " + e.publishedAt + "), verified in your browser under the link's key.",
+        { from: "log", entries: named, pinned: true, open: true });
+    }
+    var pending = verdict("operator",
+      "Déclaration en attente : le journal de publication se vérifie sous la clé du lien, mais aucune de ses " + read.entries.length + " déclarations publiées ne nomme encore cette mesure (" + m + "), celle d'un déploiement dont la déclaration n'est pas encore signée. ",
+      "Statement pending: the release log verifies under the link's key, but none of its " + read.entries.length + " published statements names this measurement (" + m + ") yet, a deploy's whose statement is not signed yet. ",
+      { from: refEqual ? "reference" : null, open: refEqual });
+    if (refEqual) { pending.fr += "Égale à votre référence : la conversation s'ouvre, la carte reste ambre."; pending.en += "Equal to your reference: the chat opens, the card stays amber."; }
+    else { pending.fr += "Saisissez la mesure publiée hors de cette page pour ouvrir la conversation."; pending.en += "Type the measurement published outside this page to open the chat."; }
+    return pending;
+  }
+  root.OccamLog = {
+    RELEASE_LOG_ORIGIN: RELEASE_LOG_ORIGIN, releaseLogBase: releaseLogBase, fetchReleaseLog: fetchReleaseLog, readReleaseLog: readReleaseLog,
+    entriesNaming: entriesNaming, isRetired: isRetired, releaseKeyIdFromFragment: releaseKeyIdFromFragment, judgeDecisionPlane: judgeDecisionPlane
   };
 })(typeof window !== "undefined" ? window : globalThis);
 
@@ -4339,22 +4783,23 @@ EOF</pre>
   }
   // The oCCAM verifier's card (ci-dp): every guest's signer evidence verified (OccamVerify), the
   // JWKS key each publishes the one its report binds, one measurement (OccamVerify.splitByRestart),
-  // compared with the #measurement= link (OccamVerify.compareMeasurement). The keys of the current
+  // judged against the release log, then the reference (OccamLog.judgeDecisionPlane, DEMO-4): dpPinned
+  // when the log pins it (green), refOpen when a question may be encrypted. The keys of the current
   // guests are the only ones a gateway result may be signed by. guests: [{ kid, jwksKey, doc,
-  // facts | err }], as the page's run() gathers them.
-  function checkCiVerifier(guests, ref, now) {
+  // facts | err }], as the page's run() gathers them; log: judgeDecisionPlane's.
+  function checkCiVerifier(guests, ref, now, log) {
     var V = root.OccamVerify, keys = {};
-    if (!guests || !guests.length) return { state: "bad", fr: "La JWKS ne liste aucune clé.", en: "The JWKS lists no key.", keys: keys, dpPinned: false };
+    if (!guests || !guests.length) return { state: "bad", fr: "La JWKS ne liste aucune clé.", en: "The JWKS lists no key.", keys: keys, dpPinned: false, refOpen: false };
     var broken = guests.filter(function (g) { return g.err || !g.facts; })[0];
-    if (broken) return { state: "bad", fr: "Refusé : " + (broken.err ? broken.err.message : "preuve absente"), en: "Refused: " + (broken.err ? broken.err.message : "no evidence"), keys: keys, dpPinned: false };
+    if (broken) return { state: "bad", fr: "Refusé : " + (broken.err ? broken.err.message : "preuve absente"), en: "Refused: " + (broken.err ? broken.err.message : "no evidence"), keys: keys, dpPinned: false, refOpen: false };
     var other = guests.filter(function (g) { return !g.jwksKey || g.jwksKey.x !== g.facts.jwk.x || g.jwksKey.y !== g.facts.jwk.y; })[0];
-    if (other) return { state: "bad", fr: "La clé de la JWKS sous le kid " + other.kid + " n'est pas celle que lie son rapport.", en: "The JWKS key of kid " + other.kid + " is not the key its report binds.", keys: keys, dpPinned: false };
+    if (other) return { state: "bad", fr: "La clé de la JWKS sous le kid " + other.kid + " n'est pas celle que lie son rapport.", en: "The JWKS key of kid " + other.kid + " is not the key its report binds.", keys: keys, dpPinned: false, refOpen: false };
     var split = V.splitByRestart(guests.map(function (g) { return { kid: g.kid, measurement: g.facts.measurement, generatedAt: g.doc && g.doc.generated_at, facts: g.facts }; }), now);
-    if (split.state !== "one" && split.state !== "restart") return { state: "bad", fr: "Les invités du vérificateur oCCAM ne portent pas une seule mesure.", en: "The oCCAM verifier's guests do not carry one measurement.", keys: keys, dpPinned: false };
-    var res = V.compareMeasurement(split.current.map(function (c) { return c.facts.measurement; }), ref);
-    if (res.state === "bad") return { state: "bad", fr: res.fr, en: res.en, keys: keys, dpPinned: false };
+    if (split.state !== "one" && split.state !== "restart") return { state: "bad", fr: "Les invités du vérificateur oCCAM ne portent pas une seule mesure.", en: "The oCCAM verifier's guests do not carry one measurement.", keys: keys, dpPinned: false, refOpen: false };
+    var res = root.OccamLog.judgeDecisionPlane(split.current.map(function (c) { return c.facts.measurement; }), ref, log);
+    if (res.state === "bad") return { state: "bad", fr: res.fr, en: res.en, keys: keys, dpPinned: false, refOpen: false };
     split.current.forEach(function (c) { keys[c.facts.kid] = c.facts.jwk; });
-    return { state: res.state, fr: res.fr, en: res.en, keys: keys, dpPinned: res.state === "ok", measurement: res.m };
+    return { state: res.state, fr: res.fr, en: res.en, keys: keys, dpPinned: res.pinned === true, refOpen: res.open === true, measurement: res.m };
   }
   // The gateway's cards (ci-key, ci-bind, ci-td, ci-gpu, ci-revoc), in occam.ci_proxy.verify_gateway_key's
   // order: nothing of a question is sent until all hold. io: { keys() -> the GET answer's JSON,
@@ -4450,15 +4895,15 @@ EOF</pre>
     var v = root.OccamDemo.aggregate(CI_SUMMARY.cards.map(function (id) { return states[id] || ""; }));
     return { verdict: v, refused: v === "bad" ? CI_SUMMARY.cards.filter(function (id) { return states[id] === "bad"; })[0] : null };
   }
-  // DEMO-CHAT-REF (2026-10-27, the user's decision): a question is encrypted only for a gateway whose
-  // oCCAM verifier the reference pinned (the #measurement= link, or a value typed by the visitor):
-  // without one the cards stay amber and nothing is sent. dpPinned is checkCiVerifier's, true only
-  // when compareMeasurement found the guests' measurement equal to the reference.
-  function sendRefusal(dpPinned) {
-    if (dpPinned === true) return null;
+  // DEMO-CHAT-REF (2026-10-27, the user's decision) and DEMO-4 (2026-12-12): a question is encrypted only
+  // for a gateway whose oCCAM verifier the release log names under the link's key (#keyid=), or whose
+  // measurement equals a reference given outside this page (the #measurement= link, or a value typed by
+  // the visitor): otherwise nothing is sent. open is checkCiVerifier's refOpen (judgeDecisionPlane's open).
+  function sendRefusal(open) {
+    if (open === true) return null;
     return { rule: "reference",
-      fr: "Aucune mesure de référence du vérificateur oCCAM : ouvrez la page par le lien qui porte #measurement=, ou saisissez la mesure. Rien n'est chiffré sans elle.",
-      en: "No reference measurement of the oCCAM verifier: open the page through the link that carries #measurement=, or type the measurement. Nothing is encrypted without it." };
+      fr: "Le vérificateur oCCAM n'est épinglé ni par le journal de publication (lien #keyid=) ni par une mesure de référence : ouvrez la page par le lien de l'opérateur, ou saisissez la mesure publiée. Rien n'est chiffré sans cela.",
+      en: "The oCCAM verifier is pinned neither by the release log (#keyid= link) nor by a reference measurement: open the page through the operator's link, or type the published measurement. Nothing is encrypted without it." };
   }
   root.OccamCi = {
     DEMO_CI: DEMO_CI, CI_CHECKS: CI_CHECKS, CI_SUMMARY: CI_SUMMARY, ciSummary: ciSummary, sendRefusal: sendRefusal, gpuId: gpuId, verifyGatewayEat: verifyGatewayEat, requireGpu: requireGpu,
@@ -4588,7 +5033,7 @@ EOF</pre>
   // once, the question sent again, when the gateway answers the ohttp-key problem (nothing was
   // decrypted then). The conversation lives in this closure only: no storage, nothing sent in clear.
   var CI = OccamCi.DEMO_CI, CI_IDS = ["ci-dp"].concat(OccamCi.CI_CHECKS.map(function (c) { return c[0]; }));
-  var ci = { key: null, verifiedAt: 0, offset: 0, turns: [], busy: false, started: false, dpPinned: false };
+  var ci = { key: null, verifiedAt: 0, offset: 0, turns: [], busy: false, started: false, dpPinned: false, refOpen: false };
   function ciCard(id) { return document.querySelector("#ci-group .check[data-id=\"" + id + "\"]"); }
   function ciSet(id, state, fr, en, ev) {
     var c = ciCard(id); c.className = "check" + (state ? " " + state : "");
@@ -4628,8 +5073,10 @@ EOF</pre>
         }, Promise.resolve());
       }).then(function () {
         ci.offset = serverNow === null ? 0 : Math.round(serverNow - Date.now() / 1000);
-        var v = OccamCi.checkCiVerifier(guests, referenceOf(), serverNow === null ? Date.now() / 1000 : serverNow);
-        v.discovery = disc; v.guests = guests.length; return v;
+        return readLog(disc).then(function () {
+          var v = OccamCi.checkCiVerifier(guests, referenceOf(), serverNow === null ? Date.now() / 1000 : serverNow, logState());
+          v.discovery = disc; v.guests = guests.length; return v;
+        });
       });
   }
   function ciJson(method, path, body) {
@@ -4642,12 +5089,12 @@ EOF</pre>
   // Every card again: the oCCAM verifier, then the gateway's key. Resolves the key, or rejects with the
   // rule that refused it (nothing of a question sent).
   function ciVerify() {
-    ci.key = null; ci.started = true; ci.dpPinned = false;
+    ci.key = null; ci.started = true; ci.dpPinned = false; ci.refOpen = false;
     CI_IDS.forEach(function (id) { ciSet(id, ""); });
     ciSet("ci-dp", "run");
     ciStatus("Vérification de la VM d'inférence…", "Checking the inference VM…", "run");
     return ciVerifier().then(function (v) {
-      ci.dpPinned = v.dpPinned === true;
+      ci.dpPinned = v.dpPinned === true; ci.refOpen = v.refOpen === true;
       ciSet("ci-dp", v.state, v.state === "bad" ? v.fr : v.fr || "", v.state === "bad" ? v.en : v.en || "",
         v.measurement ? kv([[bi("invités vérifiés", "guests verified"), String(v.guests)], [bi("mesure", "measurement"), esc(v.measurement)]]) : "");
       if (v.state === "bad") {
@@ -4682,8 +5129,8 @@ EOF</pre>
         });
         if (g.state === "bad") throw ciErr(g.rule, (g.checks.filter(function (c) { return c.state === "bad"; })[0] || {}).en || g.rule);
         ci.key = g.key; ci.verifiedAt = ciNow();
-        ciStatus(g.state === "attested" ? "Vérifié : vous pouvez écrire" : "Vérifié sans lien #measurement= : ambre, voir les cartes",
-          g.state === "attested" ? "Verified: you may write" : "Verified without a #measurement= link: amber, see the cards", g.state === "attested" ? "ok" : "amber");
+        ciStatus(g.state === "attested" ? "Vérifié : vous pouvez écrire" : "Vérifié sans que le journal de publication épingle le vérificateur oCCAM : ambre, voir les cartes",
+          g.state === "attested" ? "Verified: you may write" : "Verified without the release log pinning the oCCAM verifier: amber, see the cards", g.state === "attested" ? "ok" : "amber");
         return ci.key;
       });
     });
@@ -4731,7 +5178,7 @@ EOF</pre>
     var now = ciNow(), fresh = ci.key && now - ci.verifiedAt < CI.reverifySecs && now < ci.key.notAfter;
     var turn = null;
     return (fresh ? Promise.resolve(ci.key) : ciVerify()).then(function () {
-      var refused = OccamCi.sendRefusal(ci.dpPinned);
+      var refused = OccamCi.sendRefusal(ci.refOpen);
       if (refused) { var re = ciErr(refused.rule, refused.en); re.fr = refused.fr; throw re; }
       turn = ciBubble("u", q); $("ci-q").value = "";
       ciStatus("Chiffrement et envoi…", "Encrypting and sending…", "run");
@@ -4881,16 +5328,17 @@ EOF</pre>
     $("origin").textContent = base;
     $("origin-note").innerHTML = fromDisk
       ? bi("page ouverte depuis le disque : l'hôte ne sert plus la page, il répond seulement aux appels", "page opened from disk: the host no longer serves the page, it only answers the calls")
-      : bi("l'origine de cette page : aucun champ à remplir, aucun appel ailleurs", "this page's origin: nothing to type, no call elsewhere");
+      : bi("l'origine de cette page : aucun champ à remplir ; un seul appel ailleurs, le journal de publication dans le seau de la région", "this page's origin: nothing to type; one call elsewhere, the release log in the region's bucket");
   }
   function wait(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
 
   // ── the decisions, one function per card (data-verified-by) ──
   // The image card: OccamVerify.compareMeasurement decides, against the reference value of the
   // link's fragment (read at load and on hashchange) or the one the visitor typed.
-  var linkRef = null;
+  var linkRef = null, linkKey = null;
   function readFragment() {
     linkRef = OccamVerify.referenceFromFragment(location.hash);
+    linkKey = OccamLog.releaseKeyIdFromFragment(location.hash);
     if (linkRef && linkRef.value) $("p2").value = linkRef.value;
     tab(OccamDemo.tabFromFragment(location.hash));
     showLinkRef();
@@ -4899,11 +5347,45 @@ EOF</pre>
   // What the link gave, said under its explanation.
   function showLinkRef() {
     var e = $("linkref-st"); if (!e) return;
-    e.className = "lr-st " + (linkRef && linkRef.value ? "ok-t" : "amber-t");
-    e.innerHTML = linkRef && linkRef.value
-      ? bi("Ce lien donne une valeur de référence : ", "This link gives a reference value: ") + "<code>" + esc(linkRef.value) + "</code>"
-      : linkRef && linkRef.error ? bi(esc(linkRef.error[0]), esc(linkRef.error[1]))
-      : bi("Ce lien n'en donne aucune : la mesure du vérificateur oCCAM restera ambre, valeur de l'opérateur, sauf si vous collez la valeur publiée dans les valeurs épinglées.", "This link gives none: the oCCAM verifier's measurement will stay amber, the operator's value, unless you paste the published value into the pinned values.");
+    var k = linkKey && linkKey.value, bad = (linkKey && linkKey.error) || (linkRef && linkRef.error);
+    e.className = "lr-st " + (bad ? "bad-t" : k ? "ok-t" : "amber-t");
+    e.innerHTML = (k ? bi("Ce lien donne l'identifiant de la clé de publication : ", "This link gives the release key id: ") + "<code>" + esc(k) + "</code>"
+      : linkKey && linkKey.error ? bi(esc(linkKey.error[0]), esc(linkKey.error[1]))
+      : bi("Ce lien ne donne aucun identifiant de clé de publication (#keyid=) : la mesure du vérificateur oCCAM restera ambre, valeur de l'opérateur.", "This link gives no release key id (#keyid=): the oCCAM verifier's measurement will stay amber, the operator's value."))
+      + (linkRef && linkRef.value ? "<br>" + bi("Et une mesure de référence, le repli : ", "And a reference measurement, the fallback: ") + "<code>" + esc(linkRef.value) + "</code>"
+      : linkRef && linkRef.error ? "<br>" + bi(esc(linkRef.error[0]), esc(linkRef.error[1])) : "");
+  }
+  // The release log (DEMO-4): read once, when the discovery document names it under the bucket this page's
+  // policy admits (OccamLog.releaseLogBase), verified in this browser by OccamLog.readReleaseLog. A copy
+  // opened from disk reads none: the bucket admits the service's origin only (its CORS rule).
+  var logRead = null, logReading = null;
+  function getBytes(url) {
+    return fetch(url, { cache: "no-store", credentials: "omit", mode: "cors", redirect: "error" }).then(function (r) {
+      return r.arrayBuffer().then(function (b) { return { status: r.status, bytes: new Uint8Array(b) }; });
+    });
+  }
+  function readLog(disc) {
+    if (fromDisk || !linkKey || !linkKey.value) return Promise.resolve(null);
+    if (logReading) return logReading;
+    var lbase = disc ? OccamLog.releaseLogBase(disc.release_log, null) : null;
+    if (!lbase) { logRead = disc ? { ok: false, code: "unnamed", message: String(disc.release_log) } : null; return Promise.resolve(logRead); }
+    function refusal(e) { return { ok: false, code: e && e.code ? e.code : "log", message: e && e.message ? e.message : String(e) }; }
+    logReading = OccamLog.fetchReleaseLog(lbase, getBytes).then(function (f) { return OccamLog.readReleaseLog(f, Date.now()); }, refusal)
+      .then(null, refusal).then(function (r) { logRead = r; return r; });
+    return logReading;
+  }
+  function logState() { return { key: linkKey, read: logRead, disk: fromDisk }; }
+  // The image card's row on the log: what was read, never more than the verdict says.
+  function logRow(res) {
+    if (!linkKey || !linkKey.value) return bi("non lu : le lien ne donne pas #keyid=", "not read: the link gives no #keyid=");
+    if (fromDisk) return bi("non lu : page ouverte depuis le disque", "not read: page opened from disk");
+    if (!logRead) return bi("non lu", "not read");
+    if (!logRead.ok) return "<span class=\"" + (logRead.code === "unreachable" || logRead.code === "unnamed" ? "amber-t" : "bad-t") + "\">" + esc(logRead.code + ": " + logRead.message) + "</span>";
+    var n = logRead.entries.length;
+    return bi(n + " déclaration(s) publiée(s), sous la clé ", n + " published statement(s), under the key ") + "<code>" + esc(logRead.keyId) + "</code>"
+      + (logRead.keyId === linkKey.value ? EQ : "")
+      + (res && res.entries && res.entries.length ? bi(" ; la mesure nommée par la déclaration n° " + res.entries[res.entries.length - 1], "; the measurement named by statement no. " + res.entries[res.entries.length - 1])
+      : bi(" ; aucune ne nomme cette mesure", "; none names this measurement"));
   }
   function referenceOf() {
     var v = $("p2").value.trim().toLowerCase();
@@ -4925,8 +5407,8 @@ EOF</pre>
 
   function stopAfter(ids, fr, en) { ids.forEach(function (id) { setCheck(id, "na", fr, en); }); }
   var STOP_FR = "Arrêté : une étape précédente a échoué, rien n'est vérifié après elle.", STOP_EN = "Stopped: an earlier step failed, nothing is verified after it.";
-  var NOLINK_FR = "Signé par le vérificateur oCCAM, mais aucun lien #measurement= n'épingle sa mesure : ambre, jamais vert.";
-  var NOLINK_EN = "Signed by the oCCAM verifier, but no #measurement= link pins its measurement: amber, never green.";
+  var NOLINK_FR = "Signé par le vérificateur oCCAM, mais le journal de publication n'épingle pas sa mesure sous la clé du lien (#keyid=) : ambre, jamais vert.";
+  var NOLINK_EN = "Signed by the oCCAM verifier, but the release log does not pin its measurement under the link's key (#keyid=): amber, never green.";
   // The run's facts the cards after the decision plane's read: the discovery document and the
   // current guests (their keys proven by signer evidence, their one measurement).
   var lastDisc = null, lastCurrent = [], diskDecided = false;
@@ -4998,6 +5480,7 @@ EOF</pre>
       return wait(300).then(function () {
         // 2. The measurement. Guests on several measurements are refused, unless the older ones
         // are guests stopped by a restart whose keys are still listed (OccamVerify.splitByRestart).
+        return readLog(disc); }).then(function () {
         var ref = referenceOf();
         split = OccamVerify.splitByRestart(guests.map(function (g) { return { kid: g.kid, measurement: g.facts.measurement, generatedAt: g.doc.generated_at, facts: g.facts, g: g }; }),
           serverNow === null ? Date.now() / 1000 : serverNow);
@@ -5012,7 +5495,7 @@ EOF</pre>
             en: "The guests do not carry one measurement, and nothing shows the older ones are stopped: the chain is refused. If the oCCAM verifier just restarted, the stopped guests' keys stay listed for ten minutes; reload in a few minutes." };
         } else {
           current = split.current.map(function (c) { return c.g; });
-          res = OccamVerify.compareMeasurement(current.map(function (g) { return g.facts.measurement; }), ref);
+          res = OccamLog.judgeDecisionPlane(current.map(function (g) { return g.facts.measurement; }), ref, logState());
           if (split.state === "restart" && res.state !== "bad") {
             res.fr = "Le vérificateur oCCAM vient de redémarrer : " + split.retired.length + " clé(s) d'invités arrêtés, sur une mesure plus ancienne, restent listées jusqu'à dix minutes. Elles sont mises en retrait, leurs rapports vérifiés mais aucun verdict signé par elles n'est admis ici ; elles ont été créées avant toutes celles de la mesure la plus récente (date du document de preuve, écrite par le service, non couverte par le rapport). " + res.fr;
             res.en = "The oCCAM verifier just restarted: " + split.retired.length + " key(s) of stopped guests, on an older measurement, stay listed for up to ten minutes. They are set aside, their reports verified but no verdict they sign admitted here; they were made before every key of the newest measurement (the evidence document's date, written by the service, not covered by the report). " + res.en;
@@ -5021,7 +5504,7 @@ EOF</pre>
         mrows.push(ref && ref.value
           ? [ref.from === "link" ? bi("valeur donnée par le lien (hors de cette page)", "value given by the link (outside this page)") : bi("votre valeur", "your value"), esc(ref.value) + (res.same ? EQ : "")]
           : [bi("valeur de référence", "reference value"), bi("aucune donnée", "none given")]);
-        mrows.push([bi("déclaration de version signée", "signed release statement"), bi("pas encore publiée", "not published yet")]);
+        mrows.push([bi("journal de publication", "release log"), logRow(res)]);
         setCheck("image", res.state, res.fr, res.en, kv(mrows));
         if (res.state === "bad") { failed = true; return; }
         return wait(300).then(function () {
@@ -5167,7 +5650,7 @@ EOF</pre>
   function stPod(allGreen, guests) {
     if (allGreen) st("Tout est vert : le vérificateur oCCAM, épinglé par le lien et vérifié jusqu'à la racine AMD, a signé l'EAT d'un pod du cluster de démo, sur un nœud de son pool, et la clé de ce pod a signé votre question",
       "All green: the oCCAM verifier, pinned by the link and verified up to AMD's root, signed the EAT of a pod of the demo cluster, on a node of its pool, and that pod's key signed your question");
-    else if (/^check (ok|attested|signed)$/.test(byId["k8s-c-fresh"].className)) st("Vérifié, mais sans lien #measurement= ou consultation incomplète : voir les cartes ambres", "Verified, but without a #measurement= link or with an incomplete lookup: see the amber cards");
+    else if (/^check (ok|attested|signed)$/.test(byId["k8s-c-fresh"].className)) st("Vérifié, mais sans que le journal de publication épingle le vérificateur oCCAM (lien #keyid=), ou consultation incomplète : voir les cartes ambres", "Verified, but without the release log pinning the oCCAM verifier (#keyid= link), or with an incomplete lookup: see the amber cards");
     else st("Vérificateur oCCAM (AMD SEV-SNP) vérifié jusqu'à la racine AMD (" + guests + " invités) ; aucun EAT de pod vérifié : voir les cartes", "oCCAM verifier (AMD SEV-SNP) verified up to AMD's root (" + guests + " guests); no pod EAT verified: see the cards");
   }
 

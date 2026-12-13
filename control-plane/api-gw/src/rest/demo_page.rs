@@ -68,16 +68,19 @@ pub const PATH: &str = "/demo";
 /// The Content-Security-Policy of `GET /demo` (DEMO-PAGE-02). The four
 /// hashes are the page's two `<script>` blocks and its two `<style>` blocks
 /// (its own, then the OVHcloud Labs look laid over it), in the order they
-/// appear.
+/// appear. `connect-src` admits this origin and, since DEMO-4 (2026-12-12),
+/// the release log's bucket ([`crate::rest::transparency_page::RELEASE_LOG_ORIGIN`]),
+/// which the page reads with the transparency page's reader; the copy saved
+/// to disk reads no log (the bucket admits the service's origin only).
 pub const CSP: &str = concat!(
     "default-src 'none'; ",
-    "script-src 'sha256-7ult6Vs0FNAvGvUyIrboE94g/oZSmYELTWZ/BwTxSac=' ",
-    "'sha256-JFcGs0gVLwpFGPdzf2cblJZ4GH9g93UXYMaV7Fm7XKs='; ",
+    "script-src 'sha256-eba6x9UoZEDxvWZwtwKy+xpPeB+bBoNGXBs08q4OY08=' ",
+    "'sha256-ojfdn/ylEqqcSl72AfEgLq7AK/SOnTBYAxGPdALmleM='; ",
     "style-src 'sha256-6ka2Kg2x6ztT/cFi9LeKsw4ZM4ZcXEdanGD2a5dXuAo=' ",
     "'sha256-F4N+0fD8AXO5fJF5ZDkQLBJC7ooiFrZP8unKnZyfQzk='; ",
     "img-src data:; ",
     "font-src data:; ",
-    "connect-src 'self'; ",
+    "connect-src 'self' https://occam-storage-eu-west-gra.s3.gra.io.cloud.ovh.net; ",
     "base-uri 'none'; ",
     "form-action 'none'; ",
     "frame-ancestors 'none'",
@@ -118,6 +121,7 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use tower::ServiceExt;
+    use crate::rest::transparency_page::RELEASE_LOG_ORIGIN;
 
     /// The file in the repository, read now, not through `include_bytes!`.
     fn file() -> Vec<u8> {
@@ -251,7 +255,11 @@ mod tests {
         assert_eq!(policy, CSP);
         assert!(!policy.contains("unsafe"), "{policy}");
         assert_eq!(sources(&policy, "default-src"), ["'none'"]);
-        assert_eq!(sources(&policy, "connect-src"), ["'self'"]);
+        // this origin, and the release log's bucket (DEMO-4: the one origin the
+        // page's RELEASE_LOG_ORIGIN names, the transparency page's)
+        assert_eq!(sources(&policy, "connect-src"), ["'self'", RELEASE_LOG_ORIGIN]);
+        let page = String::from_utf8(file()).expect("the page is UTF-8");
+        assert!(page.contains(&format!("var RELEASE_LOG_ORIGIN = \"{RELEASE_LOG_ORIGIN}\";")), "the page reads another origin than its policy admits");
         assert_eq!(sources(&policy, "img-src"), ["data:"]);
         assert_eq!(sources(&policy, "font-src"), ["data:"]);
         assert_eq!(sources(&policy, "frame-ancestors"), ["'none'"]);
@@ -311,18 +319,20 @@ mod tests {
     }
 
     /// DEMO-PAGE-07: the policy the page carries for its copy opened from
-    /// disk is the header's, `connect-src` naming the service's origin too,
-    /// without `frame-ancestors`.
+    /// disk is the header's, `connect-src` naming the service's origin in
+    /// place of the bucket (a saved copy reads no release log: DEMO-4), without
+    /// `frame-ancestors`.
     #[test]
     fn the_page_carries_the_same_policy_for_its_saved_copy() {
         let page = String::from_utf8(file()).expect("the page is UTF-8");
         let meta = meta_policy(&page);
         assert!(hash_problems(&page, meta).is_empty(), "{:#?}", hash_problems(&page, meta));
         let connect = format!("connect-src 'self' {}", service_origin(&page));
+        let served = format!("connect-src 'self' {RELEASE_LOG_ORIGIN}");
         let without_frames: Vec<&str> = CSP
             .split("; ")
             .filter(|d| !d.starts_with("frame-ancestors"))
-            .map(|d| if d == "connect-src 'self'" { connect.as_str() } else { d })
+            .map(|d| if d == served { connect.as_str() } else { d })
             .collect();
         assert_eq!(meta, without_frames.join("; "), "the meta's policy is not the header's with the origin read from disk");
     }
@@ -343,7 +353,16 @@ mod tests {
         assert!(!page.split(['<', ' ', '\n']).any(|t| t.starts_with("on") && t.contains("=\"")), "an inline event handler");
         // The SDK's public repository, named in the install commands, never
         // fetched; never the internal `github.com/ovh/occam` itself.
-        let allowed = ["http://www.w3.org/2000/svg", service_origin(&page), "https://&lt;domain&gt;", "https://github.com/ovh/occam-sdk"];
+        let allowed = [
+            "http://www.w3.org/2000/svg",
+            service_origin(&page),
+            "https://&lt;domain&gt;",
+            "https://github.com/ovh/occam-sdk",
+            RELEASE_LOG_ORIGIN,
+            // the release statement's type names (in-toto), never fetched (DEMO-4)
+            "https://in-toto.io/Statement/v1",
+            "https://occam.ovhcloud.com/release-statement/v1",
+        ];
         for (at, _) in page.match_indices("http") {
             let rest = &page[at..];
             if rest.starts_with("http://") || rest.starts_with("https://") {

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-qGC+N63/X8RDWbrY+QJOiiJ1D9Q1rK1917t4OGWFYy4=' 'sha256-SpOaUkR8HkaNZSSHl9Cz4EUYoAI/ICmlOCRFepbbjNI='; style-src 'sha256-hl95LW+4fcGXBP8Tiwhqs40YJ3tkIdZ8ReNd0DZxPP8=' 'sha256-NlqvCMWRKIzgmJBXvBOoAbqcuim0zSGnCSS9GWvPF3o='; img-src data:; font-src data:; connect-src 'self' https://occam-storage-eu-west-gra.s3.gra.io.cloud.ovh.net; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-6WTcDJLj15GdaXaI+mmAgbOGcUx1PjUwoK34mURnLhk=' 'sha256-SpOaUkR8HkaNZSSHl9Cz4EUYoAI/ICmlOCRFepbbjNI='; style-src 'sha256-hl95LW+4fcGXBP8Tiwhqs40YJ3tkIdZ8ReNd0DZxPP8=' 'sha256-NlqvCMWRKIzgmJBXvBOoAbqcuim0zSGnCSS9GWvPF3o='; img-src data:; font-src data:; connect-src 'self' https://occam-storage-eu-west-gra.s3.gra.io.cloud.ovh.net; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <title>oCCAM · transparency</title>
 <style>
@@ -1219,7 +1219,10 @@ result = verify(token, jwks, VerifyOptions(issuer=ISSUER, audience=AUDIENCE, exp
         + "# the three digests must be equal; MANIFEST.json's occam_commit must be " + c
     };
   }
+  // >>> shared: release log (the same bytes in static/transparency/index.html and static/demo/index.html, held equal by rest::transparency_page)
   // ── The release log (2026-10-31), read from the bucket the discovery document names and verified here ──
+  // An https origin, nothing after it: the page's own when served (a copy's bucket, its record's service).
+  var ORIGIN_RE = /^https:\/\/[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*(:[0-9]{1,5})?$/;
   // The format is the SDK's occam.release_log and occam.release_statement (the one implementation of the
   // tree, docs/operations/release-log.md), ported rule for rule and in their order: a statement and a
   // head verified as DSSE envelopes (ECDSA P-256, raw r || s, the key named by its RFC 7638 thumbprint),
@@ -1567,6 +1570,23 @@ result = verify(token, jwks, VerifyOptions(issuer=ISSUER, audience=AUDIENCE, exp
   function isRetired(read, measurement) {
     return !!(read && read.ok && (read.retired || []).indexOf(measurement) >= 0);
   }
+  // The release key id a link gives (2026-11-01): #keyid=<RFC 7638 thumbprint, 43 base64url characters>,
+  // beside #measurement=, parts separated by "&". null when the fragment names none, { value } when well
+  // formed, { error: [fr, en] } otherwise: refused, never compared. A fragment never reaches the server.
+  var KEY_ID = /^[A-Za-z0-9_-]{43}$/;
+  function releaseKeyIdFromFragment(hash) {
+    var found = null;
+    String(hash || "").replace(/^#/, "").split("&").forEach(function (part) {
+      var at = part.indexOf("=");
+      if ((at < 0 ? part : part.slice(0, at)) === "keyid") found = at < 0 ? "" : part.slice(at + 1);
+    });
+    if (found === null) return null;
+    if (!KEY_ID.test(found)) return { error: [
+      "Le lien donne un identifiant de clé refusé : il faut 43 caractères base64url (l'empreinte RFC 7638), il donne « " + found.slice(0, 80) + " ».",
+      "The link gives a refused key id: 43 base64url characters are required (the RFC 7638 thumbprint), it gives \"" + found.slice(0, 80) + "\"."] };
+    return { value: found };
+  }
+  // <<< shared: release log
   // The files of the published copy, to download: the key, each entry, each head.
   function releaseLogFiles(base, read) {
     var out = [{ name: "release-key.pub.pem", href: base + "release-key.pub.pem" }];
@@ -1614,7 +1634,6 @@ result = verify(token, jwks, VerifyOptions(issuer=ISSUER, audience=AUDIENCE, exp
   // its own origin, and says it is a copy that cannot know what is in service. The path alone tells it:
   // api-gw serves /transparency and /transparency/ only.
   var COPY_PATH = /^\/transparency\/([0-9a-f]{96})\/index\.html$/;
-  var ORIGIN_RE = /^https:\/\/[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*(:[0-9]{1,5})?$/;
   function copyOf(pathname) { var m = COPY_PATH.exec(String(pathname || "")); return m ? m[1] : null; }
   // The live service a copy's record names: an https origin, nothing after it; null otherwise.
   function serviceOf(json) { var s = isObject(json) ? json.service : null; return typeof s === "string" && ORIGIN_RE.test(s) ? s : null; }
@@ -1644,22 +1663,6 @@ result = verify(token, jwks, VerifyOptions(issuer=ISSUER, audience=AUDIENCE, exp
   function newerCopy(json, measurement) {
     var m = isObject(json) ? json.measurement : null;
     return typeof m === "string" && MEASUREMENT_HEX.test(m) && m !== measurement ? m : null;
-  }
-  // The release key id a link gives (2026-11-01): #keyid=<RFC 7638 thumbprint, 43 base64url characters>,
-  // beside #measurement=, parts separated by "&". null when the fragment names none, { value } when well
-  // formed, { error: [fr, en] } otherwise: refused, never compared. A fragment never reaches the server.
-  var KEY_ID = /^[A-Za-z0-9_-]{43}$/;
-  function releaseKeyIdFromFragment(hash) {
-    var found = null;
-    String(hash || "").replace(/^#/, "").split("&").forEach(function (part) {
-      var at = part.indexOf("=");
-      if ((at < 0 ? part : part.slice(0, at)) === "keyid") found = at < 0 ? "" : part.slice(at + 1);
-    });
-    if (found === null) return null;
-    if (!KEY_ID.test(found)) return { error: [
-      "Le lien donne un identifiant de clé refusé : il faut 43 caractères base64url (l'empreinte RFC 7638), il donne « " + found.slice(0, 80) + " ».",
-      "The link gives a refused key id: 43 base64url characters are required (the RFC 7638 thumbprint), it gives \"" + found.slice(0, 80) + "\"."] };
-    return { value: found };
   }
   // A signed time as it was signed (2026-11-01, the user's request: the second, never the day alone, never
   // an age): YYYY-MM-DDTHH:MM:SS[.fraction]Z written "YYYY-MM-DD HH:MM:SS UTC", the fraction dropped; any

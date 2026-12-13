@@ -65,6 +65,12 @@
 //! bundle` and `<<< shared: decision-plane bundle`, and
 //! [`tests::the_shared_region_is_the_demo_pages_byte_for_byte`] holds the two
 //! copies equal: an edit to one fails here until the other carries it.
+//! The release log's reader goes the other way (DEMO-4, 2026-12-12): written
+//! here (`fetchReleaseLog`, `readReleaseLog`, `entriesNaming`, `isRetired`,
+//! `releaseKeyIdFromFragment`, the DSSE and tree rules under them), carried
+//! by the demo page between `>>> shared: release log` and `<<< shared:
+//! release log`, and held equal by
+//! [`tests::the_release_log_region_is_the_demo_pages_byte_for_byte`].
 //! Not a script both pages load: each page is one self-contained file, its
 //! scripts admitted by hash and nothing else (`default-src 'none'`, no
 //! `script-src 'self'`), and the demo page works saved to disk
@@ -118,7 +124,7 @@ pub const PATH: &str = "/transparency";
 /// order they appear.
 pub const CSP: &str = concat!(
     "default-src 'none'; ",
-    "script-src 'sha256-qGC+N63/X8RDWbrY+QJOiiJ1D9Q1rK1917t4OGWFYy4=' ",
+    "script-src 'sha256-6WTcDJLj15GdaXaI+mmAgbOGcUx1PjUwoK34mURnLhk=' ",
     "'sha256-SpOaUkR8HkaNZSSHl9Cz4EUYoAI/ICmlOCRFepbbjNI='; ",
     "style-src 'sha256-hl95LW+4fcGXBP8Tiwhqs40YJ3tkIdZ8ReNd0DZxPP8=' ",
     "'sha256-NlqvCMWRKIzgmJBXvBOoAbqcuim0zSGnCSS9GWvPF3o='; ",
@@ -280,13 +286,18 @@ mod tests {
 
     /// The region between the shared markers, the markers included.
     fn shared_region(page: &str) -> &str {
-        let open = "  // >>> shared: decision-plane bundle";
-        let close = "  // <<< shared: decision-plane bundle\n";
-        assert_eq!(page.matches(open).count(), 1, "the opening marker, once");
-        assert_eq!(page.matches(close).count(), 1, "the closing marker, once");
-        let start = page.find(open).expect("opens");
-        let end = page.find(close).expect("closes") + close.len();
-        assert!(start < end, "the markers in order");
+        named_region(page, "decision-plane bundle")
+    }
+
+    /// The region between the shared markers of `name`, the markers included.
+    fn named_region<'a>(page: &'a str, name: &str) -> &'a str {
+        let open = format!("  // >>> shared: {name} (");
+        let close = format!("  // <<< shared: {name}\n");
+        assert_eq!(page.matches(&open).count(), 1, "{name}: the opening marker, once");
+        assert_eq!(page.matches(&close).count(), 1, "{name}: the closing marker, once");
+        let start = page.find(&open).expect("opens");
+        let end = page.find(&close).expect("closes") + close.len();
+        assert!(start < end, "{name}: the markers in order");
         &page[start..end]
     }
 
@@ -547,6 +558,42 @@ mod tests {
             "T.referenceFromFragment(location.hash)",
         ] {
             assert!(script.contains(call), "the DOM does not call {call}");
+        }
+    }
+
+    /// The release log is read by ONE set of functions, this page's (DEMO-4,
+    /// 2026-12-12): the demo page carries them byte for byte, between the same
+    /// markers, in its first script, and judges the oCCAM verifier's
+    /// measurement with them.
+    #[test]
+    fn the_release_log_region_is_the_demo_pages_byte_for_byte() {
+        let page = file();
+        let demo = demo_file();
+        let mine = named_region(&page, "release log");
+        assert_eq!(mine, named_region(&demo, "release log"), "the release log region differs from the demo page's: copy it again, byte for byte");
+        for f in [
+            "function fetchReleaseLog(",
+            "function readReleaseLog(",
+            "function verifyStatement(",
+            "function verifyHead(",
+            "function entriesNaming(",
+            "function isRetired(",
+            "function releaseKeyIdFromFragment(",
+        ] {
+            assert!(mine.contains(f), "{f} is not in the release log region");
+            assert_eq!(page.matches(f).count(), 1, "{f} defined outside the region here");
+            assert_eq!(demo.matches(f).count(), 1, "{f} defined outside the region in the demo page");
+        }
+        assert!(blocks(&page, "script")[0].contains(mine), "here, the region is in the first script");
+        assert!(blocks(&demo, "script")[0].contains(mine), "in the demo page, the region is in the first script");
+        let dom = blocks(&demo, "script")[1];
+        for call in [
+            "OccamLog.fetchReleaseLog(lbase, getBytes)",
+            "OccamLog.readReleaseLog(f, Date.now())",
+            "OccamLog.releaseKeyIdFromFragment(location.hash)",
+            "OccamLog.judgeDecisionPlane(current.map(function (g) { return g.facts.measurement; }), ref, logState())",
+        ] {
+            assert!(dom.contains(call), "the demo page's DOM does not call {call}");
         }
     }
 
