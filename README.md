@@ -36,8 +36,8 @@ what the build reads.
 
 | | |
 |---|---|
-| oCCAM commit | `cdb090d74030b32b1fad8703f76e05d03f7211ce` |
-| Commit time | 2026-12-13 14:20:37 UTC |
+| oCCAM commit | `814f6f9cb553c8c1ce88d067d696033ad956ef46` |
+| Commit time | 2026-12-13 14:38:02 UTC |
 | Decision-plane measurement | `d630c7529ae7ac62ec60ddb473578d6cb073f2dd34c9f53bc26f4731a01de0b2283656f9d52ab3197f56fa8b597e406b` |
 | Tag | `dp-d630c7529ae7` |
 | Rust toolchain | 1.100.0 |
