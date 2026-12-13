@@ -45,8 +45,11 @@
 //! `the_csp_hashes_are_those_of_the_inline_blocks` recomputes them from the
 //! file and names the header to write. The page carries the same policy in a
 //! `<meta>` for the copy a visitor saves and opens from disk (DEMO-PAGE-07),
-//! with `connect-src` naming the service's origin and without
-//! `frame-ancestors`, which a `<meta>` cannot set. `Cache-Control: no-store`,
+//! with `connect-src` naming the service's origin beside the release log's
+//! bucket and without `frame-ancestors`, which a `<meta>` cannot set. The
+//! served page is held to the header AND the meta (a browser enforces both),
+//! so a source the meta lacks is blocked there too: a meta without the bucket
+//! blocked every read of the release log on 2026-12-13. `Cache-Control: no-store`,
 //! `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`.
 //!
 //! The route sits behind `middleware::rate_limit` like the feed
@@ -71,7 +74,8 @@ pub const PATH: &str = "/demo";
 /// appear. `connect-src` admits this origin and, since DEMO-4 (2026-12-12),
 /// the release log's bucket ([`crate::rest::transparency_page::RELEASE_LOG_ORIGIN`]),
 /// which the page reads with the transparency page's reader; the copy saved
-/// to disk reads no log (the bucket admits the service's origin only).
+/// to disk reads no log (the page refuses it there, and the bucket's CORS
+/// admits the service's origin only), though its meta names the bucket.
 pub const CSP: &str = concat!(
     "default-src 'none'; ",
     "script-src 'sha256-eba6x9UoZEDxvWZwtwKy+xpPeB+bBoNGXBs08q4OY08=' ",
@@ -319,15 +323,17 @@ mod tests {
     }
 
     /// DEMO-PAGE-07: the policy the page carries for its copy opened from
-    /// disk is the header's, `connect-src` naming the service's origin in
-    /// place of the bucket (a saved copy reads no release log: DEMO-4), without
-    /// `frame-ancestors`.
+    /// disk is the header's, `connect-src` naming the service's origin before
+    /// the bucket, without `frame-ancestors`. The meta must keep the bucket:
+    /// the served page is held to both policies, and on 2026-12-13 a meta
+    /// without it blocked the release log in every browser (DEMO-4).
     #[test]
     fn the_page_carries_the_same_policy_for_its_saved_copy() {
         let page = String::from_utf8(file()).expect("the page is UTF-8");
         let meta = meta_policy(&page);
         assert!(hash_problems(&page, meta).is_empty(), "{:#?}", hash_problems(&page, meta));
-        let connect = format!("connect-src 'self' {}", service_origin(&page));
+        let connect = format!("connect-src 'self' {} {RELEASE_LOG_ORIGIN}", service_origin(&page));
+        assert!(sources(meta, "connect-src").contains(&RELEASE_LOG_ORIGIN), "the meta blocks the release log on the served page");
         let served = format!("connect-src 'self' {RELEASE_LOG_ORIGIN}");
         let without_frames: Vec<&str> = CSP
             .split("; ")
