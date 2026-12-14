@@ -3016,9 +3016,21 @@ pub mod tests {
         assert_eq!(f["components"], serde_json::json!({ "bl": 0, "tee": 0, "snp": 1, "ucode": 71 }));
         let f = well_known::snp_tcb_floor_of(Some("3,2,8,98,1"));
         assert_eq!(f["components"]["fmc"], 1);
+        assert!(f["by_generation"].is_null(), "one level: no level per generation");
         let f = well_known::snp_tcb_floor_of(Some("1,2,3"));
         assert_eq!(f["configured"], "1,2,3");
+        assert!(f["components"].is_null() && f["by_generation"].is_null());
+        // 2026-12-14: a level per generation, published by generation.
+        let f = well_known::snp_tcb_floor_of(Some("Turin=0,0,1,71;Siena=0,0,30,0"));
         assert!(f["components"].is_null());
+        assert_eq!(
+            f["by_generation"],
+            serde_json::json!({
+                "Turin": { "bl": 0, "tee": 0, "snp": 1, "ucode": 71 },
+                "Siena": { "bl": 0, "tee": 0, "snp": 30, "ucode": 0 }
+            })
+        );
+        assert!(f["generations_not_named"].as_str().is_some_and(|t| t.contains("snp_generation_not_admitted")));
     }
 
     /// NOT frozen: decision Q-17 (2026-10-12) removes `NVIDIA_B100_CC`, and the

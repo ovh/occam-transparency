@@ -1036,8 +1036,9 @@ const TCB_REFUSED_MESSAGE: &str = concat!(
     "The platform's TCB was refused: on Intel TDX, Intel's TCB status for this ",
     "platform or its TDX module is neither UpToDate nor SwHardeningNeeded, or none ",
     "could be obtained; on AMD SEV-SNP, the platform's TCB is below the operator's ",
-    "floor (OCCAM_SNP_MIN_TCB), or AMD revoked its VCEK. Update the platform's ",
-    "firmware, or ask the operator"
+    "floor for its processor generation (OCCAM_SNP_MIN_TCB), its generation is not ",
+    "admitted, or AMD revoked its VCEK. Update the platform's BIOS and firmware ",
+    "(on SEV-SNP, then commit its TCB and relaunch the guest), or ask the operator"
 );
 
 /// What a spent enrolment nonce is answered (403 `OCCAM_ERR_002`), 2026-09-29.

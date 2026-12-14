@@ -124,7 +124,7 @@ pub const PATH: &str = "/transparency";
 /// order they appear.
 pub const CSP: &str = concat!(
     "default-src 'none'; ",
-    "script-src 'sha256-6WTcDJLj15GdaXaI+mmAgbOGcUx1PjUwoK34mURnLhk=' ",
+    "script-src 'sha256-VDRk7F9UylQa317las/oJMRt5TfxIyb0I0nd9Rdh7xg=' ",
     "'sha256-SpOaUkR8HkaNZSSHl9Cz4EUYoAI/ICmlOCRFepbbjNI='; ",
     "style-src 'sha256-hl95LW+4fcGXBP8Tiwhqs40YJ3tkIdZ8ReNd0DZxPP8=' ",
     "'sha256-NlqvCMWRKIzgmJBXvBOoAbqcuim0zSGnCSS9GWvPF3o='; ",

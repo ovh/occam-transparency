@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-6WTcDJLj15GdaXaI+mmAgbOGcUx1PjUwoK34mURnLhk=' 'sha256-SpOaUkR8HkaNZSSHl9Cz4EUYoAI/ICmlOCRFepbbjNI='; style-src 'sha256-hl95LW+4fcGXBP8Tiwhqs40YJ3tkIdZ8ReNd0DZxPP8=' 'sha256-NlqvCMWRKIzgmJBXvBOoAbqcuim0zSGnCSS9GWvPF3o='; img-src data:; font-src data:; connect-src 'self' https://occam-storage-eu-west-gra.s3.gra.io.cloud.ovh.net; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-VDRk7F9UylQa317las/oJMRt5TfxIyb0I0nd9Rdh7xg=' 'sha256-SpOaUkR8HkaNZSSHl9Cz4EUYoAI/ICmlOCRFepbbjNI='; style-src 'sha256-hl95LW+4fcGXBP8Tiwhqs40YJ3tkIdZ8ReNd0DZxPP8=' 'sha256-NlqvCMWRKIzgmJBXvBOoAbqcuim0zSGnCSS9GWvPF3o='; img-src data:; font-src data:; connect-src 'self' https://occam-storage-eu-west-gra.s3.gra.io.cloud.ovh.net; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <title>oCCAM · transparency</title>
 <style>
@@ -479,7 +479,7 @@ table.bl tbody th { font-weight: 600; }
   <h3><span class="en">The discovery document</span><span class="fr">Le document de découverte</span></h3>
   <div id="tp-discovery"><p class="muted"><span class="en">Reading...</span><span class="fr">Lecture...</span></p></div>
   <h3 id="bulletins"><span class="en">Security bulletins and the firmware to run</span><span class="fr">Bulletins de sécurité et micrologiciel à faire tourner</span></h3>
-  <p class="muted"><span class="en">Read by your browser from the discovery document's </span><span class="fr">Lu par votre navigateur dans le </span><code>tcb_baseline</code><span class="en">: the vendors' security bulletins oCCAM's baseline holds, per AMD generation the firmware that meets them, and per Intel TDX platform (FMSPC) the TCB level that meets them. oCCAM's reading of the bulletins, not AMD's or Intel's word. The baseline alone refuses nothing: a result below it is marked behind. The region's SEV-SNP floor (<code>snp_tcb_floor</code>) refuses a report below it, and a policy that requires the posture refuses too.</span><span class="fr"> du document de découverte : les bulletins de sécurité des fabricants que tient le référentiel d'oCCAM, par génération AMD le micrologiciel qui les satisfait, et par plateforme Intel TDX (FMSPC) le niveau de TCB qui les satisfait. La lecture des bulletins par oCCAM, pas la parole d'AMD ou d'Intel. Le référentiel seul ne refuse rien : un résultat en dessous est marqué en retard. Le plancher SEV-SNP de la région (<code>snp_tcb_floor</code>) refuse un rapport en dessous de lui, et une policy qui exige la posture refuse aussi.</span></p>
+  <p class="muted"><span class="en">Read by your browser from the discovery document's </span><span class="fr">Lu par votre navigateur dans le </span><code>tcb_baseline</code><span class="en">: the vendors' security bulletins oCCAM's baseline holds, per AMD generation the firmware that meets them, and per Intel TDX platform (FMSPC) the TCB level that meets them. oCCAM's reading of the bulletins, not AMD's or Intel's word. The baseline alone refuses nothing: a result below it is marked behind. The region's SEV-SNP floor (<code>snp_tcb_floor</code>) refuses a report below it, each AMD generation (Milan, Genoa, Siena, Turin) held to a level of its own when the floor names one, and a policy that requires the posture refuses too.</span><span class="fr"> du document de découverte : les bulletins de sécurité des fabricants que tient le référentiel d'oCCAM, par génération AMD le micrologiciel qui les satisfait, et par plateforme Intel TDX (FMSPC) le niveau de TCB qui les satisfait. La lecture des bulletins par oCCAM, pas la parole d'AMD ou d'Intel. Le référentiel seul ne refuse rien : un résultat en dessous est marqué en retard. Le plancher SEV-SNP de la région (<code>snp_tcb_floor</code>) refuse un rapport en dessous de lui, chaque génération AMD (Milan, Genoa, Siena, Turin) tenue à son propre niveau quand le plancher en nomme un, et une policy qui exige la posture refuse aussi.</span></p>
   <p class="muted" id="bl-policy"><span class="en">What a signed policy makes of the posture, by its field <code>tcb_posture_required</code>: <code>none</code> (the default) decides nothing; <code>current</code> refuses a result whose posture is behind or unknown, or that carries none; <code>advisories</code> names advisory ids and refuses unless each of them is met. Both refuse with the fail_code <code>tcb_posture_behind</code>. <code>report</code> judges exactly as <code>current</code> or <code>advisories</code> do and never refuses: the outcome is recorded on the attestation record as <code>posture_compliance</code>, and logged when not met. A decision-plane guest's own posture refuses nothing.</span><span class="fr">Ce qu'une policy signée fait de la posture, par son champ <code>tcb_posture_required</code> : <code>none</code> (par défaut) ne décide rien ; <code>current</code> refuse un résultat dont la posture est en retard ou inconnue, ou qui n'en porte aucune ; <code>advisories</code> nomme des identifiants d'avis et refuse sauf si chacun est satisfait. Les deux refusent avec le fail_code <code>tcb_posture_behind</code>. <code>report</code> juge exactement comme <code>current</code> ou <code>advisories</code> et ne refuse jamais : le résultat du jugement est inscrit sur l'enregistrement de l'attestation comme <code>posture_compliance</code>, et journalisé quand il n'est pas satisfait. La posture propre d'un invité du plan de décision ne refuse rien.</span></p>
   <p class="muted" id="bl-sb3059"><span class="en">AMD-SB-3059: the operator accepted its risk on 2026-11-30, until the hosts receive the BIOS carrying the fix (TurinPI_1.0.0.C, announced by AMD for December 2026). The decision plane's posture shown here is read live, and will say current once that BIOS is installed.</span><span class="fr">AMD-SB-3059 : l'opérateur en a accepté le risque le 2026-11-30, jusqu'à ce que les hôtes reçoivent le BIOS qui porte le correctif (TurinPI_1.0.0.C, annoncé par AMD pour décembre 2026). La posture du plan de décision affichée ici est lue en direct, et dira à jour une fois ce BIOS installé.</span></p>
   <div class="state" id="bl-state" data-state="pending" aria-live="polite"><span class="en">Reading the discovery document...</span><span class="fr">Lecture du document de découverte...</span></div>
@@ -1109,12 +1109,28 @@ result = verify(token, jwks, VerifyOptions(issuer=ISSUER, audience=AUDIENCE, exp
     var o = isObject(json) ? json : {}, lines = [];
     var say = function (tone, fr, en) { lines.push({ tone: tone, fr: fr, en: en }); };
     // the region's SEV-SNP floor
-    var f = o.snp_tcb_floor, floor = null;
+    // floors: [generation the floor names (null for one level), its level, the baseline generation it is judged against]
+    var f = o.snp_tcb_floor, floor = null, floors = null;
     if (!blHas(o, "snp_tcb_floor")) say("info", "Le document de découverte ne nomme aucun snp_tcb_floor : le plancher SEV-SNP de la région n'est pas connu ici.",
       "The discovery document names no snp_tcb_floor: the region's SEV-SNP floor is not known here.");
     else if (f === null) say("info", "Aucun plancher SEV-SNP de la région (snp_tcb_floor) n'est configuré : rien n'est refusé pour son TCB. Le référentiel seul ne refuse rien non plus : un résultat en dessous est marqué en retard, et refusé seulement par une policy qui exige la posture (tcb_posture_required).",
       "No SEV-SNP floor of the region (snp_tcb_floor) is configured: nothing is refused for its TCB. The baseline alone refuses nothing either: a result below it is marked behind, and refused only by a policy that requires the posture (tcb_posture_required).");
-    else if (!isObject(f) || blText(f.configured, 64) === null) say("warn", "snp_tcb_floor n'est pas lisible.", "snp_tcb_floor cannot be read.");
+    else if (!isObject(f) || blText(f.configured, 160) === null) say("warn", "snp_tcb_floor n'est pas lisible.", "snp_tcb_floor cannot be read.");
+    else if (f.components === null && isObject(f.by_generation)) {
+      // A level per generation (since 2026-12-14): each generation it names is held to its own level, Siena judged
+      // against the baseline's Genoa (its VCEKs are Genoa's); a generation it does not name is refused.
+      floors = [];
+      Object.keys(f.by_generation).forEach(function (g) {
+        var gc = blComponents(f.by_generation[g]);
+        if (gc.kind === "value" && /^[A-Z][a-z]{2,15}$/.test(g)) {
+          var lv = {}; gc.parts.forEach(function (p) { lv[p[0]] = p[1]; });
+          floors.push({ name: g, level: lv, judged: g === "Siena" ? "Genoa" : g });
+        }
+      });
+      if (!floors.length) { floors = null; say("warn", "Les niveaux par génération du plancher ne sont pas lisibles.", "The floor's levels per generation cannot be read."); }
+      else say("info", "Le plancher SEV-SNP de la région (snp_tcb_floor, " + f.configured + ") tient chaque génération à son propre niveau et refuse un rapport en dessous ; une génération qu'il ne nomme pas est refusée. Le référentiel seul ne refuse rien : un résultat sous son minimum est marqué en retard, et refusé seulement par une policy qui exige la posture (tcb_posture_required).",
+        "The region's SEV-SNP floor (snp_tcb_floor, " + f.configured + ") holds each generation to a level of its own and refuses a report below it; a generation it does not name is refused. The baseline alone refuses nothing: a result below its minimum is marked behind, and refused only by a policy that requires the posture (tcb_posture_required).");
+    }
     else if (f.components === null) say("warn", "Le plancher configuré ne s'analyse pas : selon le document, toute attestation SEV-SNP est alors refusée.",
       "The floor configured does not parse: as the document says, every SEV-SNP attestation is then refused.");
     else {
@@ -1126,15 +1142,24 @@ result = verify(token, jwks, VerifyOptions(issuer=ISSUER, audience=AUDIENCE, exp
           "The region's SEV-SNP floor (snp_tcb_floor, " + f.configured + ") refuses a report below it. The baseline alone refuses nothing: a result below its minimum is marked behind, and refused only by a policy that requires the posture (tcb_posture_required).");
       }
     }
-    if (floor && bl.state === "ok" && bl.rightFirmware) bl.rightFirmware.forEach(function (r) {
+    if ((floor || floors) && bl.state === "ok" && bl.rightFirmware) bl.rightFirmware.forEach(function (r) {
       if (r.min.kind !== "value") return;
-      var above = r.min.parts.filter(function (p) { return !blHas(floor, p[0]) || floor[p[0]] < p[1]; });
-      if (!above.length) { say("info", r.generation + " : le plancher exige déjà ce que demande le référentiel.", r.generation + ": the floor already requires what the baseline asks."); return; }
-      var asks = function (label, none) {
-        return above.map(function (p) { return p[0] + " >= " + p[1] + " (" + label + (blHas(floor, p[0]) ? p[0] + " >= " + floor[p[0]] : none) + ")"; }).join(", ");
-      };
-      say("info", r.generation + " : le référentiel demande " + asks("plancher : ", "non contraint") + " ; une plateforme " + r.generation + " entre les deux passe le plancher et est marquée en retard, refusée seulement par une policy qui exige la posture.",
-        r.generation + ": the baseline asks " + asks("floor: ", "not constrained") + "; a " + r.generation + " platform between the two passes the floor and is marked behind, refused only by a policy that requires the posture.");
+      var held = floor ? [{ name: r.generation, level: floor }] : floors.filter(function (x) { return x.judged === r.generation; });
+      if (!held.length) {
+        say("info", r.generation + " : le plancher ne nomme pas cette génération, une plateforme " + r.generation + " est refusée.",
+          r.generation + ": the floor does not name this generation, a " + r.generation + " platform is refused.");
+        return;
+      }
+      held.forEach(function (h) {
+        var lv = h.level, g = h.name;
+        var above = r.min.parts.filter(function (p) { return !blHas(lv, p[0]) || lv[p[0]] < p[1]; });
+        if (!above.length) { say("info", g + " : le plancher exige déjà ce que demande le référentiel.", g + ": the floor already requires what the baseline asks."); return; }
+        var asks = function (label, none) {
+          return above.map(function (p) { return p[0] + " >= " + p[1] + " (" + label + (blHas(lv, p[0]) ? p[0] + " >= " + lv[p[0]] : none) + ")"; }).join(", ");
+        };
+        say("info", g + " : le référentiel demande " + asks("plancher : ", "non contraint") + " ; une plateforme " + g + " entre les deux passe le plancher et est marquée en retard, refusée seulement par une policy qui exige la posture.",
+          g + ": the baseline asks " + asks("floor: ", "not constrained") + "; a " + g + " platform between the two passes the floor and is marked behind, refused only by a policy that requires the posture.");
+      });
     });
     // the decision plane's own guests (dpPosture's reading, the same guests in the same order)
     var dp = dpPosture(o);

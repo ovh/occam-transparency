@@ -65,9 +65,17 @@ pub struct PostureAdvisory {
 pub struct TcbPosture {
     /// The baseline judged against; `None` when the service loaded none.
     pub baseline: Option<BaselineRef>,
-    /// SEV-SNP: `Milan`, `Genoa` or `Turin`, when known.
+    /// SEV-SNP: `Milan`, `Genoa` or `Turin`, when known (AMD KDS's name: a
+    /// Siena part reads `Genoa`).
     #[serde(default)]
     pub generation: Option<String>,
+    /// The processor platform the verifier read, absent from a result of an
+    /// older service: SEV-SNP `Milan`, `Genoa`, `Siena` or `Turin` (the
+    /// report's CPUID), TDX the Xeon family of the FMSPC (`Sapphire Rapids`,
+    /// `Emerald Rapids`, `Granite Rapids`, ...). A label: nothing here
+    /// decides on it.
+    #[serde(default)]
+    pub platform: Option<String>,
     /// Which level was judged.
     pub level: String,
     /// `current`, `behind` or `unknown`.
@@ -233,6 +241,13 @@ mod tests {
         }
         assert_eq!(result_with(None).tcb_posture().expect("absent is fine"), None);
         assert_eq!(result_with(None).advisories().expect("absent"), Vec::new());
+        // The platform the verifier read: carried when present, absent when not.
+        let mut siena = f["snp_posture"][0]["posture"].clone();
+        siena["platform"] = serde_json::json!("Siena");
+        let p = result_with(Some(siena)).tcb_posture().expect("it reads").expect("it is there");
+        assert_eq!(p.platform.as_deref(), Some("Siena"));
+        let p = result_with(Some(f["snp_posture"][0]["posture"].clone())).tcb_posture().expect("reads").expect("there");
+        assert_eq!(p.platform, None);
     }
 
     /// TCB-POSTURE P5b: a claim that does not read, or names no verdict, is

@@ -106,6 +106,10 @@ pub struct HostPlatform {
     pub tee_type: String,
     /// The generation its newest posture names (SEV-SNP), else `null`.
     pub generation: Option<String>,
+    /// The processor platform its newest posture names
+    /// (`tcb_posture.platform`: SEV-SNP Milan, Genoa, Siena or Turin, TDX
+    /// the Xeon family of the FMSPC), `null` on an older record. A label.
+    pub platform: Option<String>,
     /// The verdict of its newest record.
     pub verdict: PostureVerdict,
     /// The level judged there.
@@ -218,6 +222,7 @@ fn platforms_of(rows: Vec<NewestRow>) -> Vec<HostPlatform> {
             platform_id: row.platform_id,
             tee_type: row.tee_type,
             generation: posture.generation,
+            platform: posture.platform,
             verdict: posture.verdict,
             level: posture.level,
             baseline: posture.baseline,
@@ -366,6 +371,7 @@ mod tests {
         assert_eq!(got[0].platform_id, b, "behind sorts first");
         assert_eq!(got[0].verdict, PostureVerdict::Behind);
         assert_eq!(got[0].generation.as_deref(), Some("Genoa"));
+        assert_eq!(got[0].platform, None, "a record of an older service names no platform");
         assert_eq!(got[0].snp_tcb, Some(serde_json::json!({ "committed": { "bl": 3, "tee": 2, "snp": 6, "ucode": 98 } })));
         assert_eq!(got[0].enclaves[0].behind, vec!["AMD-SB-3059".to_owned()]);
         assert_eq!(got[1].platform_id, a);

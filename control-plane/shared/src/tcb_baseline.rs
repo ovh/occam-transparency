@@ -992,6 +992,14 @@ pub struct TcbPosture {
     /// SEV-SNP: the generation, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation: Option<String>,
+    /// The processor platform, as the verifier read it (2026-12-14), absent
+    /// when not known: on SEV-SNP the floor generation of the report's CPUID
+    /// (`Milan`, `Genoa`, `Siena`, `Turin`; Siena where `generation` says
+    /// Genoa), on TDX the Xeon family the PCK certificate's FMSPC names
+    /// ([`intel_platform`]). Set by verifier-svc after the posture is judged:
+    /// it decides nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
     /// Which level was judged ([`LEVEL_COMMITTED_LAUNCH_SIGNING`],
     /// [`LEVEL_COMMITTED_LAUNCH`], [`LEVEL_TDX`]; [`LEVEL_INTEL`] in a stored
     /// TDX record of before TDX-POSTURE).
@@ -1035,6 +1043,7 @@ pub fn snp_posture(baseline: Option<&Baseline>, generation: Option<&str>, levels
     let mut posture = TcbPosture {
         baseline: baseline.map(Baseline::reference),
         generation: generation.map(str::to_owned),
+        platform: None,
         level: label.to_owned(),
         verdict: PostureVerdict::Unknown,
         advisories: Vec::new(),
@@ -1185,6 +1194,7 @@ pub fn tdx_posture(baseline: Option<&Baseline>, level: &TdxLevel) -> TcbPosture 
     let mut posture = TcbPosture {
         baseline: baseline.map(Baseline::reference),
         generation: None,
+        platform: None,
         level: LEVEL_TDX.to_owned(),
         verdict: PostureVerdict::Unknown,
         advisories: Vec::new(),
@@ -1293,6 +1303,138 @@ pub fn parse_floor(spec: &str) -> Option<SnpTcbVersion> {
         }),
         // Six components is a typo, not a TCB.
         _ => None,
+    }
+}
+
+/// The Xeon family an FMSPC names (2026-12-14), for the platform a TDX
+/// result is shown with; `None` for a model not listed here.
+///
+/// An FMSPC's bytes 1 and 2 carry the processor's CPUID signature: the
+/// extended model in byte 1's high nibble, the family in byte 2's high
+/// nibble and the model in its low one (`00906ea10000`, Coffee Lake, model
+/// 9Eh, is Intel's example). The models are Intel's (Linux's
+/// `intel-family.h`): 8Fh Sapphire Rapids, CFh Emerald Rapids, ADh Granite
+/// Rapids, AEh Granite Rapids-D, AFh Sierra Forest, DDh Clearwater Forest.
+/// The lab's Xeon Gold 6542Y (FMSPC `90c06f000000`) reads Emerald Rapids.
+#[must_use]
+pub fn intel_platform(fmspc: &str) -> Option<&'static str> {
+    let bytes = lower_hex(fmspc, 12)?;
+    let (b1, b2) = (bytes[1], bytes[2]);
+    if b2 >> 4 != 6 || b1 & 0x0F != 0 {
+        return None;
+    }
+    match (b1 & 0xF0) | (b2 & 0x0F) {
+        0x8F => Some("Sapphire Rapids"),
+        0xCF => Some("Emerald Rapids"),
+        0xAD => Some("Granite Rapids"),
+        0xAE => Some("Granite Rapids-D"),
+        0xAF => Some("Sierra Forest"),
+        0xDD => Some("Clearwater Forest"),
+        _ => None,
+    }
+}
+
+/// An SEV-SNP floor as `OCCAM_SNP_MIN_TCB` writes it (2026-12-14).
+///
+/// AMD numbers each generation's security patch levels on a scale of its
+/// own: a Turin microcode at 71 and a Genoa one at 28 say nothing of each
+/// other. Until this day the floor was one level for every generation, so a
+/// floor written for Turin (`0,0,1,71`) refused every Genoa-family platform
+/// on its microcode, whatever its firmware (an EPYC 8224P, Siena, refused
+/// that way on 2026-12-14). A floor per generation holds each platform to
+/// the level of its own generation, and refuses one whose generation it does
+/// not name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SnpFloor {
+    /// `bl,tee,snp,ucode[,fmc]`: one level for every generation, the form
+    /// before 2026-12-14, kept so that a floor configured before keeps its
+    /// meaning.
+    Every(SnpTcbVersion),
+    /// `Turin=0,0,1,71;Genoa=0,0,30,0;Siena=0,0,30,0;Milan=0,0,31,0`: a level
+    /// per generation (one of [`FLOOR_GENERATIONS`]), in the order written.
+    ByGeneration(Vec<(&'static str, SnpTcbVersion)>),
+}
+
+impl SnpFloor {
+    /// The level a platform of `generation` is held to (`None` for a report
+    /// that names no generation): the one level of [`SnpFloor::Every`], or
+    /// the generation's entry. `None` means the floor does not admit the
+    /// generation: a refusal, never "no floor".
+    #[must_use]
+    pub fn for_generation(&self, generation: Option<&str>) -> Option<SnpTcbVersion> {
+        match self {
+            Self::Every(level) => Some(*level),
+            Self::ByGeneration(entries) => {
+                let g = generation?;
+                entries.iter().find(|(name, _)| *name == g).map(|(_, level)| *level)
+            }
+        }
+    }
+
+    /// The generations a floor per generation names, in its order; empty
+    /// for [`SnpFloor::Every`], which names none and holds all.
+    #[must_use]
+    pub fn generations(&self) -> Vec<&'static str> {
+        match self {
+            Self::Every(_) => Vec::new(),
+            Self::ByGeneration(entries) => entries.iter().map(|(name, _)| *name).collect(),
+        }
+    }
+}
+
+/// The generations a floor names (2026-12-14).
+///
+/// As verifier-svc's `amd_floor_generation` reads them from a report's CPUID: Milan (family
+/// 19h, models 00h-0Fh), Genoa (19h, 10h-1Fh), Siena (19h, A0h-AFh, a model
+/// AMD also ships as Bergamo), Turin (1Ah, 00h-1Fh). Siena is its own entry
+/// although AMD KDS issues its VCEKs under Genoa ([`GENERATIONS`], the
+/// bulletins' names): the operator may hold it to a level of its own. A
+/// generation is added here with its CPUID models, its KDS product and its
+/// pinned ARK, never before (Venice, announced, has none of them here).
+pub const FLOOR_GENERATIONS: [&str; 4] = ["Milan", "Genoa", "Siena", "Turin"];
+
+/// Parse `OCCAM_SNP_MIN_TCB`, one level or a level per generation.
+///
+/// [`parse_floor`]'s single level, or a level per
+/// generation when the text holds `=`: entries separated by `;`, each
+/// `name=level`, the name trimmed and one of [`FLOOR_GENERATIONS`] exactly,
+/// the level [`parse_floor`]'s, a fifth (FMC)
+/// component only for Turin. A name twice, an empty entry (a trailing `;`)
+/// or an entry without `=` refuses the whole text. The rules of
+/// `tools/testdata/tcb-posture-vectors.py`, section `floor_by_generation`.
+#[must_use]
+pub fn parse_snp_floor(spec: &str) -> Option<SnpFloor> {
+    if !spec.contains('=') {
+        return parse_floor(spec).map(SnpFloor::Every);
+    }
+    let mut entries: Vec<(&'static str, SnpTcbVersion)> = Vec::new();
+    for entry in spec.split(';') {
+        let (name, level) = entry.split_once('=')?;
+        if level.contains('=') {
+            return None;
+        }
+        let name = *FLOOR_GENERATIONS.iter().find(|g| **g == name.trim())?;
+        if entries.iter().any(|(n, _)| *n == name) {
+            return None;
+        }
+        let level = parse_floor(level)?;
+        if level.fmc.is_some() && name != "Turin" {
+            return None;
+        }
+        entries.push((name, level));
+    }
+    (!entries.is_empty()).then_some(SnpFloor::ByGeneration(entries))
+}
+
+/// The processors a floor generation covers, as a customer reads them.
+#[must_use]
+pub fn generation_label(generation: &str) -> String {
+    match generation {
+        "Milan" => "Milan (EPYC 7003)".to_owned(),
+        "Genoa" => "Genoa (EPYC 9004)".to_owned(),
+        "Siena" => "Siena (EPYC 8004; Bergamo, EPYC 97x4, has the same CPUID model)".to_owned(),
+        "Turin" => "Turin (EPYC 9005)".to_owned(),
+        other => other.to_owned(),
     }
 }
 
@@ -1503,6 +1645,58 @@ mod tests {
         }
         for case in f["floor"]["refused"].as_array().expect("refused") {
             assert_eq!(parse_floor(case.as_str().expect("text")), None, "{case}");
+        }
+    }
+
+    /// 2026-12-14: an FMSPC's CPUID model names its Xeon family; the lab's
+    /// and the baseline's FMSPCs each name one.
+    #[test]
+    fn an_fmspc_names_its_xeon_family() {
+        assert_eq!(intel_platform("90c06f000000"), Some("Emerald Rapids"), "the lab's Xeon Gold 6542Y");
+        assert_eq!(intel_platform("b0c06f000000"), Some("Emerald Rapids"));
+        assert_eq!(intel_platform("00806f050000"), Some("Sapphire Rapids"));
+        assert_eq!(intel_platform("00a06d080000"), Some("Granite Rapids"));
+        assert_eq!(intel_platform("70a06d070000"), Some("Granite Rapids"));
+        assert_eq!(intel_platform("00906ea10000"), None, "a client part is not listed");
+        assert_eq!(intel_platform("90C06F000000"), None, "upper case is not an FMSPC as claims carry it");
+        assert_eq!(intel_platform("90c06f"), None);
+        let b = embedded().expect("the embedded baseline");
+        for fmspc in b.tdx_platforms.keys() {
+            assert!(intel_platform(fmspc).is_some(), "{fmspc}: a platform the baseline covers has a name");
+        }
+    }
+
+    /// 2026-12-14: the floors per generation the fixture accepts parse to
+    /// its levels, the ones it refuses do not parse, and each generation is
+    /// held to the level the fixture says (none: not admitted).
+    #[test]
+    fn the_floors_per_generation_are_the_fixtures() {
+        let f = fixture();
+        let as_json = |floor: &SnpFloor| match floor {
+            SnpFloor::Every(level) => serde_json::json!({ "every": level }),
+            SnpFloor::ByGeneration(entries) => {
+                let mut by = serde_json::Map::new();
+                for (name, level) in entries {
+                    by.insert((*name).to_owned(), serde_json::to_value(level).expect("json"));
+                }
+                serde_json::json!({ "by_generation": by })
+            }
+        };
+        let section = &f["floor_by_generation"];
+        for case in section["accepted"].as_array().expect("accepted") {
+            let text = case["text"].as_str().expect("text");
+            let got = parse_snp_floor(text).expect("parses");
+            let mut want = case.clone();
+            want.as_object_mut().expect("object").remove("text");
+            assert_eq!(as_json(&got), want, "{text}");
+        }
+        for case in section["refused"].as_array().expect("refused") {
+            assert_eq!(parse_snp_floor(case.as_str().expect("text")), None, "{case}");
+        }
+        for case in section["for"].as_array().expect("for") {
+            let floor = parse_snp_floor(case["text"].as_str().expect("text")).expect("parses");
+            let got = floor.for_generation(case["generation"].as_str());
+            assert_eq!(serde_json::to_value(got).expect("json"), case["level"], "{case}");
         }
     }
 

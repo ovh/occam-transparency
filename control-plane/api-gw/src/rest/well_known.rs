@@ -357,20 +357,36 @@ async fn attestation_service_metadata(State(state): State<crate::AppState>) -> i
 /// `OCCAM_SNP_MIN_TCB` this process reads, as the verifier beside it reads
 /// it (one parser, `occam_shared::tcb_baseline::parse_floor`). `null` when
 /// unset or empty (no floor: nothing refused for its TCB beyond the report's
-/// own consistency); else the text configured and its components, these
-/// `null` when the text does not parse, which the verifier treats as a floor
-/// nothing meets. The pods read the chart's `minSnpTcb`; a decision-plane
-/// guest the value measured into its archive.
+/// own consistency); else the text configured, its `components` when it is
+/// one level for every generation, its `by_generation` when it is a level
+/// per generation (`parse_snp_floor`), both `null` when the text
+/// does not parse, which the verifier treats as a floor nothing meets. The
+/// pods read the chart's `minSnpTcb`; a decision-plane guest the value
+/// measured into its archive.
 #[must_use]
 pub fn snp_tcb_floor_of(raw: Option<&str>) -> serde_json::Value {
+    use occam_shared::tcb_baseline::{parse_snp_floor, SnpFloor};
     let Some(raw) = raw.map(str::trim).filter(|r| !r.is_empty()) else {
         return serde_json::Value::Null;
     };
+    let (components, by_generation) = match parse_snp_floor(raw) {
+        Some(SnpFloor::Every(level)) => (serde_json::json!(level), serde_json::Value::Null),
+        Some(SnpFloor::ByGeneration(entries)) => {
+            let mut by = serde_json::Map::new();
+            for (name, level) in entries {
+                by.insert(name.to_owned(), serde_json::json!(level));
+            }
+            (serde_json::Value::Null, serde_json::Value::Object(by))
+        }
+        None => (serde_json::Value::Null, serde_json::Value::Null),
+    };
     serde_json::json!({
         "configured": raw,
-        "components": occam_shared::tcb_baseline::parse_floor(raw),
+        "components": components,
+        "by_generation": by_generation,
         "held_to": ["committed", "launch", "signing"],
-        "unusable_when_components_null": "a floor that does not parse refuses every SEV_SNP attestation"
+        "unusable_when_components_null": "a floor that parses neither as one level (components) nor as a level per generation (by_generation) refuses every SEV_SNP attestation",
+        "generations_not_named": "with by_generation, a platform of a generation it does not name, or whose report names no generation, is refused (OCCAM_ERR_008, cause snp_generation_not_admitted); the generations are Milan, Genoa, Siena (CPUID family 19h models A0h-AFh, Bergamo's too) and Turin"
     })
 }
 
@@ -430,6 +446,7 @@ pub fn tcb_posture_description() -> serde_json::Value {
         "decides": "nothing by itself: a warning, unless the deciding policy requires it (tcb_posture_required current or advisories refuses with fail_code tcb_posture_behind; report judges it, records the outcome on the attestation record and never refuses); tcb_status keeps its meaning (NotPublished on SEV_SNP)",
         "baseline": "{revision, digest}: the bulletin baseline it was judged against, the SHA-256 of its bytes; the discovery document's tcb_baseline publishes the one in service; null when none loaded",
         "generation": "SEV_SNP only: Milan, Genoa or Turin, from the report's CPUID; absent when unknown",
+        "platform": "optional: the processor platform the verifier read, absent when not known. SEV_SNP: the floor generation of the report's CPUID, Milan, Genoa, Siena (family 19h models A0h-AFh, Bergamo's too) or Turin, Siena where generation says Genoa (AMD KDS issues its VCEKs under Genoa); TDX: the Xeon family the PCK certificate's FMSPC names (Sapphire Rapids, Emerald Rapids, Granite Rapids, Granite Rapids-D, Sierra Forest, Clearwater Forest). A label, judged by nothing",
         "level": "lowest_of_committed_launch_signing (SEV_SNP: the component-wise minimum of snp_tcb.committed, launch and signing; lowest_of_committed_launch without signing) or pck_and_tee_tcb_svn (TDX: intel_tcb's PCK SGX components and PCESVN and the TD report's TEE_TCB_SVN); intel_tcb_level only in a TDX record of an earlier service (Intel's matched level and verdict)",
         "verdict": "current: every bulletin gives a value for this generation (TDX: this FMSPC) or lists it not_affected, and each is met; behind: at least one is not; unknown: no bulletin, one without a value, an unknown generation, an FMSPC the baseline does not cover or no baseline, never current for lack of data. TDX is judged against the baseline's Intel entries, not Intel's tcbStatus",
         "advisories": "one per bulletin of the baseline in its order, SEV_SNP the AMD entries and TDX the Intel ones, {id, status met|behind|no_value, missing: what is required and not met, with the value required}: SEV_SNP components fmc, bl, tee, snp, ucode; TDX parts sgx (16 SVNs), pcesvn, tdx (16 SVNs, bytes 0 and 1 judged by tdx_module when the module has a major version) and tdx_module ({TDX_<version>: svn}). TDX: an FMSPC the baseline covers and an advisory does not name is met (Intel lists it on no level of that FMSPC)",

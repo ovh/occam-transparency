@@ -637,10 +637,12 @@ impl TdxVerifier {
         // standard feed, stays what the policy decides on and is not this
         // verdict. And the platform family's id, from the FMSPC and PCE-ID
         // the PCK certificate carries (the PPID stays unread).
-        let tcb_posture = Some(occam_shared::tcb_baseline::tdx_posture(
-            occam_shared::tcb_baseline::embedded(),
-            &posture_level(&pck, &parsed.td_tcb),
-        ));
+        let level = posture_level(&pck, &parsed.td_tcb);
+        let mut posture = occam_shared::tcb_baseline::tdx_posture(occam_shared::tcb_baseline::embedded(), &level);
+        // The platform shown with the result (2026-12-14): the Xeon family
+        // the FMSPC names, absent for one not listed.
+        posture.platform = occam_shared::tcb_baseline::intel_platform(&level.fmspc).map(str::to_owned);
+        let tcb_posture = Some(posture);
         let platform_id = intel_tcb
             .as_ref()
             .and_then(|d| occam_shared::tcb_baseline::tdx_platform_id(&d.fmspc, &d.pce_id));
@@ -914,6 +916,9 @@ mod tests {
         );
         assert_eq!(result.platform_id, occam_shared::tcb_baseline::tdx_platform_id("70a06d070000", "0000"));
         assert!(result.platform_id.is_some());
+        // 2026-12-14: the platform shown with the result, the Xeon family its
+        // FMSPC names (a Xeon 6527P, Granite Rapids).
+        assert_eq!(posture.platform.as_deref(), Some("Granite Rapids"));
         let d = result.intel_tcb.expect("an accepted TDX quote carries intel_tcb");
         assert_eq!(d.fmspc, "70a06d070000");
         assert_eq!(d.pce_id, "0000");

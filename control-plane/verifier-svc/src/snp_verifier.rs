@@ -59,6 +59,7 @@ use x509_cert::der::Decode as _;
 use x509_cert::der::asn1::ObjectIdentifier;
 
 use crate::collateral_client::{CollateralFetcher, NopCollateralFetcher};
+use occam_shared::tcb_baseline::SnpFloor;
 use crate::pck_cache::{PckCache, PckCacheEntry};
 use crate::x509_util::extract_p384_pubkey_from_der;
 use crate::{VerificationResult, VerifyContext};
@@ -258,6 +259,18 @@ const fn amd_product_name(family: u8, model: u8) -> Option<&'static str> {
     }
 }
 
+/// The generation a report's processor is held to the SEV-SNP floor as
+/// (2026-12-14, `occam_shared::tcb_baseline::FLOOR_GENERATIONS`): the KDS
+/// product of [`amd_product_name`], except that Genoa's models A0h-AFh are
+/// `Siena` (EPYC 8004, a model AMD also ships as Bergamo, EPYC 97x4), whose
+/// VCEKs KDS still issues under Genoa. `None` where [`amd_product_name`] is.
+const fn amd_floor_generation(family: u8, model: u8) -> Option<&'static str> {
+    match (family, model) {
+        (0x19, 0xA0..=0xAF) => Some("Siena"),
+        _ => amd_product_name(family, model),
+    }
+}
+
 /// Every AMD product name a report can actually resolve to, in KDS order.
 ///
 /// Swept out of [`amd_product_name`] rather than written down a second time.
@@ -367,6 +380,13 @@ impl From<occam_shared::types::SnpTcbVersion> for TcbVersion {
 }
 
 impl ParsedSnpReport {
+    /// The generation this report's processor is held to the floor as
+    /// ([`amd_floor_generation`]), `None` on a version-2 report or a
+    /// processor not known here.
+    const fn floor_generation(&self) -> Option<&'static str> {
+        amd_floor_generation(self.cpuid_fam_id, self.cpuid_mod_id)
+    }
+
     /// Does this report come from a part whose TCB_VERSION uses the Turin
     /// layout?
     fn is_turin(&self) -> bool {
@@ -554,6 +574,9 @@ impl TcbVersion {
     /// The parser is `occam_shared::tcb_baseline::parse_floor` since
     /// TCB-POSTURE (2026-11-30), moved there unchanged so that the floor
     /// api-gw publishes in the discovery document is read by this very rule.
+    /// The service reads `parse_snp_floor` since 2026-12-14 (a level per
+    /// generation); this single level is the tests'.
+    #[cfg(test)]
     pub(crate) fn parse(spec: &str) -> Option<Self> {
         occam_shared::tcb_baseline::parse_floor(spec).map(Self::from)
     }
@@ -648,30 +671,59 @@ const fn tcb_status_is_refused(status: TcbStatus) -> bool {
     )
 }
 
-fn configured_tcb_floor() -> Option<TcbVersion> {
+/// `OCCAM_SNP_MIN_TCB`: one level for every generation, or a level per
+/// generation since 2026-12-14 (`occam_shared::tcb_baseline::parse_snp_floor`;
+/// the region's chart writes `Turin=0,0,1,71;Genoa=0,0,30,0;Milan=0,0,31,0`).
+fn configured_tcb_floor() -> Option<SnpFloor> {
     let raw = std::env::var("OCCAM_SNP_MIN_TCB").ok()?;
     let raw = raw.trim();
     if raw.is_empty() {
         return None;
     }
-    let Some(floor) = TcbVersion::parse(raw) else {
+    let Some(floor) = occam_shared::tcb_baseline::parse_snp_floor(raw) else {
         // Refuse to guess. A malformed floor that silently became "no
         // floor" would be the worst of both worlds: the operator believes
         // they set one - so an unusable value becomes an unsatisfiable one.
         tracing::error!(
             value = raw,
-            "OCCAM_SNP_MIN_TCB is not `bl,tee,snp,ucode[,fmc]` - treating it as \
-             an unusable configuration rather than as no floor"
+            "OCCAM_SNP_MIN_TCB is neither `bl,tee,snp,ucode[,fmc]` nor \
+             `Generation=bl,tee,snp,ucode[,fmc];...` - treating it as an unusable \
+             configuration rather than as no floor"
         );
-        return Some(TcbVersion {
+        return Some(SnpFloor::Every(occam_shared::types::SnpTcbVersion {
             fmc: Some(u8::MAX),
             bl: u8::MAX,
             tee: u8::MAX,
             snp: u8::MAX,
             ucode: u8::MAX,
-        });
+        }));
     };
     Some(floor)
+}
+
+/// The level of `floor` a platform of `generation` is held to (2026-12-14):
+/// `None` when no floor is configured; a refusal,
+/// `SnpGenerationNotAdmitted`, when the floor names a level per generation
+/// and none for this one (or the report names no generation). Decided before
+/// any AMD KDS call, like the floor itself.
+fn floor_for_generation(
+    floor: Option<&SnpFloor>,
+    generation: Option<&'static str>,
+) -> Result<Option<TcbVersion>, AttestationError> {
+    let Some(floor) = floor else { return Ok(None) };
+    floor.for_generation(generation).map(|level| Some(TcbVersion::from(level))).ok_or_else(|| {
+        tracing::warn!(?generation, admitted = ?floor.generations(), "the SEV-SNP floor does not admit this platform's generation");
+        AttestationError::tcb_refused(occam_shared::tcb_refusal::TcbRefusal {
+            snp_not_admitted: Some(occam_shared::tcb_refusal::SnpNotAdmitted {
+                generation: generation.map(str::to_owned),
+                admitted: floor.generations().into_iter().map(str::to_owned).collect(),
+            }),
+            ..occam_shared::tcb_refusal::TcbRefusal::new(
+                TcbStatus::Unknown,
+                occam_shared::tcb_refusal::TcbRefusalCause::SnpGenerationNotAdmitted,
+            )
+        })
+    })
 }
 
 // =============================================================================
@@ -1866,6 +1918,7 @@ fn check_report_tcb(
                 occam_shared::tcb_refusal::TcbRefusalCause::SnpCommittedBelowFloor,
                 committed,
                 floor,
+                parsed.floor_generation(),
             ));
         }
         // 4. And against `launch` (audit of 2026-10-28, M-1): the level the
@@ -1886,6 +1939,7 @@ fn check_report_tcb(
                 occam_shared::tcb_refusal::TcbRefusalCause::SnpLaunchBelowFloor,
                 launch,
                 floor,
+                parsed.floor_generation(),
             ));
         }
     }
@@ -2048,11 +2102,13 @@ fn below_floor(
     cause: occam_shared::tcb_refusal::TcbRefusalCause,
     platform: TcbVersion,
     floor: TcbVersion,
+    generation: Option<&str>,
 ) -> AttestationError {
     AttestationError::tcb_refused(occam_shared::tcb_refusal::TcbRefusal {
         snp: Some(occam_shared::tcb_refusal::SnpFloorShortfall {
             platform: platform.into(),
             floor: floor.into(),
+            generation: generation.map(str::to_owned),
         }),
         ..occam_shared::tcb_refusal::TcbRefusal::new(TcbStatus::OutOfDate, cause)
     })
@@ -2069,6 +2125,7 @@ fn below_floor(
 fn check_signing_tcb(
     signing: TcbVersion,
     floor: Option<TcbVersion>,
+    generation: Option<&str>,
 ) -> Result<(), AttestationError> {
     match floor {
         Some(floor) if !signing.at_least(floor) => {
@@ -2081,6 +2138,7 @@ fn check_signing_tcb(
                 occam_shared::tcb_refusal::TcbRefusalCause::SnpSigningBelowFloor,
                 signing,
                 floor,
+                generation,
             ))
         }
         _ => Ok(()),
@@ -2094,13 +2152,14 @@ impl<K: KmsClient> SnpVerifier<K> {
     ///
     /// `floor` is `OCCAM_SNP_MIN_TCB` ([`configured_tcb_floor`]), read once by
     /// the caller and passed in so that a test can hold a genuine report to a
-    /// floor without writing the process environment.
+    /// floor without writing the process environment; its level for the
+    /// report's generation is the one held ([`floor_for_generation`]).
     async fn verify_report(
         &self,
         quote: &[u8],
         user_data: &[u8],
         ctx: &VerifyContext,
-        floor: Option<TcbVersion>,
+        floor: Option<SnpFloor>,
     ) -> Result<(VerificationResult, Vec<u8>, Vec<u8>), AttestationError> {
         let parsed = Self::parse_report(quote)?;
 
@@ -2120,13 +2179,14 @@ impl<K: KmsClient> SnpVerifier<K> {
         // call: a report they refuse costs AMD nothing. There is no AMD TCB
         // collateral to compare against, so these, and `OCCAM_SNP_MIN_TCB`,
         // are the whole of what constrains the TCB on this path.
+        let floor = floor_for_generation(floor.as_ref(), parsed.floor_generation())?;
         let (reported, current, committed, launch) = check_report_tcb(&parsed, floor)?;
 
         // The VCEK that signed this report: chained to the pinned ARK, not
         // revoked, the signature verified (`verified_vcek`).
         let vcek = self.verified_vcek(&parsed, quote, ctx).await?;
         let signing = parsed.tcb_version(vcek.tcb);
-        check_signing_tcb(signing, floor)?;
+        check_signing_tcb(signing, floor, parsed.floor_generation())?;
         // AMD's semantics, never the cache's (audit of 2026-10-28, L-4): AMD
         // publishes no TCB status, so a SEV-SNP result's is the one constant
         // the AMD fetcher gives (`NotPublished`), whatever a `pck_cache`
@@ -2184,8 +2244,11 @@ impl<K: KmsClient> SnpVerifier<K> {
         // (TCB-POSTURE, 2026-11-30, warn only: nothing reads it to decide),
         // and the platform's id over the CHIP_ID as AMD KDS is asked for it.
         let generation = amd_product_name(parsed.cpuid_fam_id, parsed.cpuid_mod_id);
-        let tcb_posture =
+        let mut tcb_posture =
             occam_shared::tcb_baseline::snp_posture(occam_shared::tcb_baseline::embedded(), generation, &snp_tcb);
+        // The platform shown with the result (2026-12-14): the floor
+        // generation, Siena where the KDS generation says Genoa.
+        tcb_posture.platform = parsed.floor_generation().map(str::to_owned);
         let platform_id = generation.and_then(|g| {
             occam_shared::tcb_baseline::snp_platform_id(
                 g,
@@ -2265,6 +2328,101 @@ mod tests {
     use crate::QuoteVerifier;
     use occam_shared::audit_client::AuditClient;
     use occam_shared::kms_client::MockKmsClient;
+
+    /// A floor of one level for every generation, the form before 2026-12-14.
+    fn every(level: TcbVersion) -> SnpFloor {
+        SnpFloor::Every(level.into())
+    }
+
+    /// 2026-12-14: the floor generation of each CPUID model. Siena (Genoa's
+    /// A0h-AFh) is its own; the KDS product stays Genoa.
+    #[test]
+    fn each_cpuid_model_has_its_floor_generation() {
+        assert_eq!(amd_floor_generation(0x19, 0x01), Some("Milan"));
+        assert_eq!(amd_floor_generation(0x19, 0x11), Some("Genoa"));
+        assert_eq!(amd_floor_generation(0x19, 0xA0), Some("Siena"));
+        assert_eq!(amd_product_name(0x19, 0xA0), Some("Genoa"), "KDS issues Siena's VCEKs under Genoa");
+        assert_eq!(amd_floor_generation(0x1A, 0x02), Some("Turin"));
+        assert_eq!(amd_floor_generation(0x1A, 0x50), None, "a processor not known here has none");
+        assert_eq!(amd_floor_generation(0, 0), None, "a version-2 report names none");
+        for g in [(0x19, 0x01), (0x19, 0x11), (0x19, 0xA0), (0x1A, 0x02)] {
+            let name = amd_floor_generation(g.0, g.1).expect("named");
+            assert!(occam_shared::tcb_baseline::FLOOR_GENERATIONS.contains(&name), "{name}");
+        }
+    }
+
+    /// 2026-12-14: a floor per generation holds each generation to its own
+    /// level, refuses a generation it does not name (and a report naming
+    /// none) `SnpGenerationNotAdmitted` before any KDS call; a single floor
+    /// holds every generation, a report naming none included.
+    #[test]
+    fn a_floor_per_generation_holds_each_to_its_own_level() {
+        use occam_shared::tcb_refusal::TcbRefusalCause;
+        let floor = occam_shared::tcb_baseline::parse_snp_floor("Turin=0,0,1,71;Genoa=0,0,30,0;Siena=0,0,30,0")
+            .expect("parses");
+        assert_eq!(
+            floor_for_generation(Some(&floor), Some("Siena")).expect("admitted"),
+            Some(TcbVersion { fmc: None, bl: 0, tee: 0, snp: 30, ucode: 0 })
+        );
+        assert_eq!(
+            floor_for_generation(Some(&floor), Some("Turin")).expect("admitted"),
+            Some(TcbVersion { fmc: None, bl: 0, tee: 0, snp: 1, ucode: 71 })
+        );
+        for generation in [Some("Milan"), None] {
+            let refused = floor_for_generation(Some(&floor), generation).expect_err("not admitted");
+            assert!(
+                matches!(
+                    refused,
+                    AttestationError::UnacceptableTcbStatus { ref refusal, .. }
+                        if refusal.cause == TcbRefusalCause::SnpGenerationNotAdmitted
+                            && refusal.snp_not_admitted.as_ref().is_some_and(|n| n.generation.as_deref() == generation
+                                && n.admitted == ["Turin", "Genoa", "Siena"])
+                ),
+                "{generation:?}: {refused:?}"
+            );
+        }
+        let single = every(TcbVersion { fmc: None, bl: 0, tee: 0, snp: 1, ucode: 71 });
+        assert!(floor_for_generation(Some(&single), None).expect("held").is_some());
+        assert_eq!(floor_for_generation(None, Some("Milan")).expect("no floor"), None);
+    }
+
+    /// 2026-12-14: the refusal of 2026-12-14 reproduced. A Siena report
+    /// (family 19h, model A0h) committed at `bl=9 tee=0 snp=28 ucode=28` was
+    /// refused on its microcode by the Turin floor `0,0,1,71`; under a floor
+    /// per generation it is held to Siena's level, refused on its SNP
+    /// firmware alone, its generation named; at that level it passes.
+    #[test]
+    fn a_siena_report_is_held_to_sienas_floor_not_turins() {
+        use occam_shared::tcb_refusal::TcbRefusalCause;
+        let report_at = |snp: u8| {
+            let level = [9u8, 0, 0, 0, 0, 0, snp, 28];
+            let mut r = build_test_report([0x11u8; 48], [0x22u8; 48], 1, [0xAAu8; 64], false);
+            r[CPUID_FAM_ID_OFFSET] = 0x19;
+            r[CPUID_MOD_ID_OFFSET] = 0xA0;
+            for off in [CURRENT_TCB_OFFSET, REPORTED_TCB_OFFSET, COMMITTED_TCB_OFFSET, LAUNCH_TCB_OFFSET] {
+                r[off..off + 8].copy_from_slice(&level);
+            }
+            SnpVerifier::<MockKmsClient>::parse_report(&r).expect("the report parses")
+        };
+        let parsed = report_at(28);
+        assert_eq!(parsed.floor_generation(), Some("Siena"));
+        let turin_only = TcbVersion { fmc: None, bl: 0, tee: 0, snp: 1, ucode: 71 };
+        assert!(check_report_tcb(&parsed, Some(turin_only)).is_err(), "the Turin floor refused it on its microcode");
+        let floor = occam_shared::tcb_baseline::parse_snp_floor("Turin=0,0,1,71;Siena=0,0,30,0").expect("parses");
+        let held = floor_for_generation(Some(&floor), parsed.floor_generation()).expect("admitted");
+        let refused = check_report_tcb(&parsed, held).expect_err("snp 28 is below Siena's 30");
+        let AttestationError::UnacceptableTcbStatus { ref refusal, .. } = refused else {
+            panic!("refused by the floor, not {refused:?}")
+        };
+        assert_eq!(refusal.cause, TcbRefusalCause::SnpCommittedBelowFloor);
+        let shortfall = refusal.snp.as_ref().expect("the levels");
+        assert_eq!(shortfall.generation.as_deref(), Some("Siena"));
+        let sentence = refusal.sentence();
+        assert!(sentence.contains("behind: snp 28 < 30") && !sentence.contains("ucode 28"), "{sentence}");
+        let at = report_at(30);
+        check_report_tcb(&at, floor_for_generation(Some(&floor), at.floor_generation()).expect("admitted"))
+            .expect("a Siena at snp 30 meets Siena's floor");
+    }
 
     fn test_ctx() -> VerifyContext {
         VerifyContext {
@@ -2688,16 +2846,16 @@ mod tests {
         let current_key = TcbVersion::from_wire([0, 0, 0, 1, 0, 0, 0, 71], true);
 
         assert!(matches!(
-            check_signing_tcb(old_key, Some(floor)),
+            check_signing_tcb(old_key, Some(floor), None),
             Err(AttestationError::UnacceptableTcbStatus { status: TcbStatus::OutOfDate, ref refusal })
                 if refusal.cause == occam_shared::tcb_refusal::TcbRefusalCause::SnpSigningBelowFloor
-                    && refusal.snp.is_some_and(|s| {
+                    && refusal.snp.as_ref().is_some_and(|s| {
                         s.platform == occam_shared::types::SnpTcbVersion::from(old_key)
                             && s.floor == occam_shared::types::SnpTcbVersion::from(floor)
                     })
         ));
-        assert!(check_signing_tcb(current_key, Some(floor)).is_ok());
-        assert!(check_signing_tcb(old_key, None).is_ok(), "no floor, nothing to hold");
+        assert!(check_signing_tcb(current_key, Some(floor), None).is_ok());
+        assert!(check_signing_tcb(old_key, None, None).is_ok(), "no floor, nothing to hold");
     }
 
     #[test]
@@ -3396,7 +3554,7 @@ mod tests {
             let pck = Arc::new(PckCache::new(Arc::new(MockKmsClient::new()), "test"));
             SnpVerifier::with_fetcher(pck, test_pki::Kds::honest(test_pki::CRL_EMPTY))
                 .with_anchors(test_pki::anchors())
-                .verify_report(report, &[], &test_ctx(), floor)
+                .verify_report(report, &[], &test_ctx(), floor.map(every))
                 .await
         };
 
@@ -3480,10 +3638,10 @@ mod tests {
             .expect("the genuine report verifies, its posture behind or not");
         let levels = result.snp_tcb.expect("SEV-SNP levels");
         let posture = result.tcb_posture.expect("a SEV-SNP result carries a posture");
-        assert_eq!(
-            posture,
-            occam_shared::tcb_baseline::snp_posture(occam_shared::tcb_baseline::embedded(), Some("Turin"), &levels)
-        );
+        let mut expected =
+            occam_shared::tcb_baseline::snp_posture(occam_shared::tcb_baseline::embedded(), Some("Turin"), &levels);
+        expected.platform = Some("Turin".to_owned());
+        assert_eq!(posture, expected, "the posture, and the platform its CPUID names");
         assert_eq!(posture.generation.as_deref(), Some("Turin"));
         assert_eq!(posture.level, occam_shared::tcb_baseline::LEVEL_COMMITTED_LAUNCH_SIGNING);
         assert_eq!(posture.verdict, occam_shared::tcb_baseline::PostureVerdict::Behind, "{posture:?}");
@@ -4068,7 +4226,7 @@ mod tests {
         let verifier = SnpVerifier::with_fetcher(pck, fetcher.clone()).with_anchors(test_pki::anchors());
         let floor = TcbVersion { fmc: Some(0), bl: 0, tee: 0, snp: 1, ucode: 71 };
         let (result, vcek, _) = verifier
-            .verify_report(test_pki::REPORT_HIGH, &[], &test_ctx(), Some(floor))
+            .verify_report(test_pki::REPORT_HIGH, &[], &test_ctx(), Some(every(floor)))
             .await
             .expect("the test PKI's report verifies");
         assert_eq!(vcek, test_pki::VCEK_HIGH);
@@ -4126,7 +4284,7 @@ mod tests {
             verifier.cache_vcek(&parsed, &test_pki::HIGH, &sealed).await;
 
             let refused = verifier
-                .verify_report(test_pki::REPORT_FORGED, &[], &test_ctx(), floor)
+                .verify_report(test_pki::REPORT_FORGED, &[], &test_ctx(), floor.map(every))
                 .await
                 .expect_err("an old level's key does not pass for a high level's");
             assert!(

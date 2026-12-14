@@ -349,6 +349,7 @@ mod tests {
         TcbPosture {
             baseline: Some(BaselineRef { revision: 2, digest: "00".repeat(32) }),
             generation: Some("Turin".to_owned()),
+            platform: None,
             level: crate::tcb_baseline::LEVEL_COMMITTED_LAUNCH_SIGNING.to_owned(),
             verdict,
             advisories: advisories

@@ -64,19 +64,41 @@ pub enum TcbRefusalCause {
     SnpSigningBelowFloor,
     /// SEV-SNP: AMD revoked the VCEK that signed the report.
     SnpVcekRevoked,
+    /// SEV-SNP: the floor names a level per generation and none for this
+    /// platform's (2026-12-14): the operator has not admitted the
+    /// generation. [`TcbRefusal::snp_not_admitted`] names it.
+    SnpGenerationNotAdmitted,
     /// A refused status no cause above describes (a verifier newer than
     /// its reader, or a status the SEV-SNP path does not yet produce).
     Other,
 }
 
 /// The TCB the platform reported and the floor it was held to (SEV-SNP).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnpFloorShortfall {
     /// The platform's level that was compared: committed, launch or
     /// signing, as [`TcbRefusal::cause`] says.
     pub platform: SnpTcbVersion,
-    /// The operator's floor, `OCCAM_SNP_MIN_TCB`.
+    /// The operator's floor, `OCCAM_SNP_MIN_TCB`: the level of the
+    /// platform's generation when the floor names one per generation.
     pub floor: SnpTcbVersion,
+    /// The platform's floor generation (`Milan`, `Genoa`, `Siena`, `Turin`),
+    /// when its report names one (2026-12-14): the floor is the level of
+    /// that generation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<String>,
+}
+
+/// A platform whose generation the floor does not admit (SEV-SNP,
+/// [`TcbRefusalCause::SnpGenerationNotAdmitted`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnpNotAdmitted {
+    /// The platform's generation, `None` when its report names none (a
+    /// version-2 report, or a processor the verifier does not know).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<String>,
+    /// The generations the floor admits, in its order.
+    pub admitted: Vec<String>,
 }
 
 /// Why the platform's TCB was refused: the wire form of `tcb_refusal`.
@@ -93,6 +115,9 @@ pub struct TcbRefusal {
     /// The SEV-SNP level and floor, for a floor refusal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snp: Option<SnpFloorShortfall>,
+    /// The generation the floor does not admit, and those it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snp_not_admitted: Option<SnpNotAdmitted>,
 }
 
 /// What every TCB sentence ends with: why a policy cannot change it.
@@ -107,6 +132,7 @@ impl TcbRefusal {
             cause,
             intel: None,
             snp: None,
+            snp_not_admitted: None,
         }
     }
 
@@ -142,17 +168,21 @@ impl TcbRefusal {
                 status,
                 "the TCB the platform's firmware committed to",
                 self.snp.as_ref(),
+                "Update the host's BIOS until its SEV-SNP firmware and microcode reach that floor, commit that TCB on the host (SNP_COMMIT), then relaunch the guest",
             ),
             TcbRefusalCause::SnpLaunchBelowFloor => snp_floor(
                 status,
                 "the TCB the guest was launched under",
                 self.snp.as_ref(),
+                "The guest was started under an older firmware: relaunch it once the host's BIOS is updated to that floor and its TCB committed (SNP_COMMIT)",
             ),
             TcbRefusalCause::SnpSigningBelowFloor => snp_floor(
                 status,
                 "the TCB of the VCEK that signed the report",
                 self.snp.as_ref(),
+                "Update the host's BIOS until its SEV-SNP firmware and microcode reach that floor, and commit that TCB on the host (SNP_COMMIT)",
             ),
+            TcbRefusalCause::SnpGenerationNotAdmitted => not_admitted(status, self.snp_not_admitted.as_ref()),
             TcbRefusalCause::SnpVcekRevoked => format!(
                 "The platform's TCB is {status}: AMD revoked the VCEK that signed the report. Update the host's SEV-SNP firmware"
             ),
@@ -194,14 +224,62 @@ fn intel_verdict(status: TcbStatus, intel: &IntelTcbClaims) -> String {
     )
 }
 
-/// The SEV-SNP floor sentence.
-fn snp_floor(status: TcbStatus, which: &str, shortfall: Option<&SnpFloorShortfall>) -> String {
-    let values = shortfall.map_or_else(String::new, |s| {
-        format!(" ({} against {})", levels(s.platform), levels(s.floor))
-    });
+/// The SEV-SNP floor sentence: the generation, both levels, the components
+/// behind, and what to do.
+fn snp_floor(status: TcbStatus, which: &str, shortfall: Option<&SnpFloorShortfall>, todo: &str) -> String {
+    let Some(s) = shortfall else {
+        return format!("The platform's TCB is {status}: {which} is below the operator's floor. {todo}, or ask the operator");
+    };
+    let floor_of = s.generation.as_deref().map_or_else(
+        || "the operator's floor".to_owned(),
+        |g| format!("this region's floor for AMD {}", crate::tcb_baseline::generation_label(g)),
+    );
+    let behind = behind(s.platform, s.floor);
+    let behind = if behind.is_empty() { String::new() } else { format!("; behind: {}", behind.join(", ")) };
     format!(
-        "The platform's TCB is {status}: {which} is below the operator's floor{values}. Update the host's SEV-SNP firmware and microcode, or ask the operator"
+        "The platform's TCB is {status}: {which} is below {floor_of} (platform {} against the floor {}{behind}). {todo}, or ask the operator",
+        levels(s.platform),
+        levels(s.floor)
     )
+}
+
+/// The components of `platform` below `floor`'s, `snp 28 < 30`; FMC only
+/// when both name one, as the verifier compares it.
+fn behind(platform: SnpTcbVersion, floor: SnpTcbVersion) -> Vec<String> {
+    let mut out = Vec::new();
+    if let (Some(p), Some(f)) = (platform.fmc, floor.fmc) {
+        if p < f {
+            out.push(format!("fmc {p} < {f}"));
+        }
+    }
+    for (name, p, f) in [
+        ("bl", platform.bl, floor.bl),
+        ("tee", platform.tee, floor.tee),
+        ("snp", platform.snp, floor.snp),
+        ("ucode", platform.ucode, floor.ucode),
+    ] {
+        if p < f {
+            out.push(format!("{name} {p} < {f}"));
+        }
+    }
+    out
+}
+
+/// The sentence of a generation the floor does not admit.
+fn not_admitted(status: impl std::fmt::Display, n: Option<&SnpNotAdmitted>) -> String {
+    let platform = n.and_then(|n| n.generation.as_deref()).map_or_else(
+        || "this platform's report names no AMD processor generation this verifier knows (a version-2 report, or a newer processor not yet supported)".to_owned(),
+        |g| format!("this platform is an AMD {}", crate::tcb_baseline::generation_label(g)),
+    );
+    let admitted = n.map_or_else(Vec::new, |n| {
+        n.admitted.iter().map(|g| crate::tcb_baseline::generation_label(g)).collect()
+    });
+    let admitted = if admitted.is_empty() {
+        "This region's SEV-SNP floor names a level per processor generation".to_owned()
+    } else {
+        format!("This region admits SEV-SNP platforms of the generations {}, each held to a floor of its own", admitted.join(", "))
+    };
+    format!("The platform's TCB is {status}: {admitted}; {platform}, which it does not admit. Ask the operator")
 }
 
 /// `fmc=.. bl=.. tee=.. snp=.. ucode=..`, FMC only where the part has one.
@@ -212,7 +290,7 @@ fn levels(v: SnpTcbVersion) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{SnpFloorShortfall, TcbRefusal, TcbRefusalCause, NO_POLICY_ADMITS};
+    use super::{SnpFloorShortfall, SnpNotAdmitted, TcbRefusal, TcbRefusalCause, NO_POLICY_ADMITS};
     use crate::types::{
         IntelTcbClaims, IntelTcbInfoRef, IntelTcbLevel, IntelTdxModule, SnpTcbVersion, TcbStatus,
     };
@@ -277,12 +355,13 @@ mod tests {
             TcbRefusalCause::SnpLaunchBelowFloor,
             TcbRefusalCause::SnpSigningBelowFloor,
             TcbRefusalCause::SnpVcekRevoked,
+            TcbRefusalCause::SnpGenerationNotAdmitted,
             TcbRefusalCause::Other,
         ];
         let mut seen = std::collections::HashSet::new();
         for cause in causes {
             let refusal = TcbRefusal {
-                snp: Some(SnpFloorShortfall { platform: snp, floor }),
+                snp: Some(SnpFloorShortfall { platform: snp, floor, generation: None }),
                 ..TcbRefusal::new(TcbStatus::OutOfDate, cause)
             };
             let sentence = refusal.sentence();
@@ -291,14 +370,52 @@ mod tests {
             assert!(seen.insert(sentence.clone()), "{cause:?} repeats a sentence: {sentence}");
         }
         let floor_sentence = TcbRefusal {
-            snp: Some(SnpFloorShortfall { platform: snp, floor }),
+            snp: Some(SnpFloorShortfall { platform: snp, floor, generation: None }),
             ..TcbRefusal::new(TcbStatus::OutOfDate, TcbRefusalCause::SnpCommittedBelowFloor)
         }
         .sentence();
         assert!(
-            floor_sentence.contains("(fmc=0 bl=0 tee=0 snp=1 ucode=71 against fmc=0 bl=0 tee=0 snp=8 ucode=71)"),
+            floor_sentence.contains(
+                "below the operator's floor (platform fmc=0 bl=0 tee=0 snp=1 ucode=71 against the floor fmc=0 bl=0 tee=0 snp=8 ucode=71; behind: snp 1 < 8)"
+            ),
             "{floor_sentence}"
         );
+    }
+
+    /// 2026-12-14: a floor per generation names the generation, the
+    /// components behind and the BIOS, the commit and the relaunch; a
+    /// generation the floor does not admit is said so, with those it does.
+    #[test]
+    fn a_floor_per_generation_names_the_generation_and_what_to_do() {
+        let siena = SnpTcbVersion { fmc: None, bl: 9, tee: 0, snp: 28, ucode: 28 };
+        let floor = SnpTcbVersion { fmc: None, bl: 0, tee: 0, snp: 30, ucode: 0 };
+        let s = TcbRefusal {
+            snp: Some(SnpFloorShortfall { platform: siena, floor, generation: Some("Siena".to_owned()) }),
+            ..TcbRefusal::new(TcbStatus::OutOfDate, TcbRefusalCause::SnpCommittedBelowFloor)
+        }
+        .sentence();
+        for part in [
+            "below this region's floor for AMD Siena (EPYC 8004; Bergamo, EPYC 97x4, has the same CPUID model)",
+            "(platform bl=9 tee=0 snp=28 ucode=28 against the floor bl=0 tee=0 snp=30 ucode=0; behind: snp 28 < 30)",
+            "Update the host's BIOS",
+            "SNP_COMMIT",
+            "relaunch the guest",
+        ] {
+            assert!(s.contains(part), "{part}: {s}");
+        }
+        assert!(!s.contains("ucode 28"), "a component at or above the floor is not behind: {s}");
+        let n = TcbRefusal {
+            snp_not_admitted: Some(SnpNotAdmitted {
+                generation: Some("Milan".to_owned()),
+                admitted: vec!["Turin".to_owned(), "Siena".to_owned()],
+            }),
+            ..TcbRefusal::new(TcbStatus::Unknown, TcbRefusalCause::SnpGenerationNotAdmitted)
+        }
+        .sentence();
+        for part in ["Turin (EPYC 9005), Siena (EPYC 8004", "an AMD Milan (EPYC 7003)", "does not admit"] {
+            assert!(n.contains(part), "{part}: {n}");
+        }
+        assert!(n.ends_with(NO_POLICY_ADMITS), "{n}");
     }
 
     /// The collateral case says it is the service's side, so a customer is

@@ -186,8 +186,8 @@ async fn create_tenant(
     // enrollment-svc logged it as non-fatal, and audit_log stayed
     // empty while a real enclave enrolled. Measured 2026-09-15 -
     //
-    //     Key not found in OKMS list, looked up as T_475aeb15_ENC
-    //     created as                         T_GRA_occamsnp_475aeb15_ENC
+    //     Key not found in OKMS list, looked up as T_<tid8>_ENC
+    //     created as                         T_<region>_<host8>_<tid8>_ENC
     //
     // The HMAC key is not stored in the tenants table at all, so
     // audit-svc has no alternative to constructing it: the region-free

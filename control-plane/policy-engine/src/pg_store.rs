@@ -1974,6 +1974,7 @@ mod tests {
         occam_shared::tcb_baseline::TcbPosture {
             baseline: Some(occam_shared::tcb_baseline::BaselineRef { revision: 2, digest: "ab".repeat(32) }),
             generation: Some("Turin".to_owned()),
+            platform: None,
             level: occam_shared::tcb_baseline::LEVEL_COMMITTED_LAUNCH_SIGNING.to_owned(),
             verdict,
             advisories: advisories

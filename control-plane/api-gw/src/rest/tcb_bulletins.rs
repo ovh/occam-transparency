@@ -1808,6 +1808,7 @@ pub mod tests {
         let posture = generation.map(|g| TcbPosture {
             baseline: None,
             generation: Some(g.to_owned()),
+            platform: None,
             level: tcb_baseline::LEVEL_COMMITTED_LAUNCH_SIGNING.to_owned(),
             verdict: PostureVerdict::Unknown,
             advisories: Vec::new(),
@@ -1979,6 +1980,7 @@ pub mod tests {
         old.posture = Some(TcbPosture {
             baseline: None,
             generation: None,
+            platform: None,
             level: tcb_baseline::LEVEL_INTEL.to_owned(),
             verdict: PostureVerdict::Behind,
             advisories: Vec::new(),
