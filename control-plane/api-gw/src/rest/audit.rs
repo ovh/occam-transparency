@@ -155,9 +155,28 @@ enum LegacyDetails {
 /// to which a test on each side holds its code.
 const WITHHOLD_LEGACY_DETAILS: (&str, &str) = ("legacy_details", "withhold");
 
+/// The query pair that asks audit-svc for no `total`, so no `COUNT(*)`
+/// (`ListParams::count`), and the name of its cursor (`before_seq`): what
+/// every page of `export.csv` sends since 2026-12-20. Written once in
+/// `audit-svc/tests/fixtures/export_cursor_query.txt`, to which a test on
+/// each side holds its code.
+const NO_TOTAL: (&str, &str) = ("count", "false");
+const BEFORE_SEQ: &str = "before_seq";
+
 /// The `export.csv` header counting the entries exported with audit-svc's
 /// marker in place of their details.
 const DETAILS_WITHHELD_HEADER: &str = "x-occam-export-details-withheld";
+
+/// Where a page of audit-svc's listing starts: at an `offset` with its
+/// `total` (`GET /audit`, whose callers page by number), or below a `seq`
+/// with no `total` (`export.csv`, which walks the whole trail).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PageAt {
+    /// Skip this many entries, and count them all.
+    Offset(u64),
+    /// The entries below this `seq` (`None`: from the newest), uncounted.
+    Below(Option<u64>),
+}
 
 /// One page from audit-svc: the entries, and `total` - the number of
 /// entries its filters match (filtered since 2026-09-29), when it said.
@@ -365,7 +384,7 @@ async fn list_audit(
         &query,
         scope_tenant,
         limit,
-        query.offset,
+        PageAt::Offset(query.offset),
         LegacyDetails::Open,
     )
     .await
@@ -801,14 +820,19 @@ async fn fetch_audit_page(
     query: &AuditQuery,
     scope: Option<Uuid>,
     want: u64,
-    offset: u64,
+    at: PageAt,
     legacy: LegacyDetails,
 ) -> Result<AuditPage, Box<axum::response::Response>> {
-    let mut req = state
-        .http_client
-        .get(url)
-        .query(&[("limit", want.to_string())])
-        .query(&[("offset", offset.to_string())]);
+    let mut req = state.http_client.get(url).query(&[("limit", want.to_string())]);
+    match at {
+        PageAt::Offset(offset) => req = req.query(&[("offset", offset.to_string())]),
+        PageAt::Below(seq) => {
+            req = req.query(&[NO_TOTAL]);
+            if let Some(seq) = seq {
+                req = req.query(&[(BEFORE_SEQ, seq.to_string())]);
+            }
+        }
+    }
     if let Some(tid) = scope {
         req = req.query(&[("tenant_id", tid.to_string())]);
     }
@@ -918,12 +942,19 @@ struct CsvExport {
 /// matched than it holds, and how many went out with the legacy marker - or
 /// the response to send instead.
 ///
-/// Pages audit-svc until it answers an empty page, or until it has handed
-/// over as many entries as its `total` says its filters match. It no longer
-/// stops at the first short page: that rule was right only while every page
-/// was full until the end, and with audit-svc filtering after paging (until
-/// 2026-09-29) a filtered export stopped early and said
-/// `X-Occam-Export-Truncated: false` over an incomplete file.
+/// Walks audit-svc newest first by `seq` (`PageAt::Below`), each page below
+/// the last entry of the one before, until a page comes back empty.
+///
+/// Until 2026-12-20 it paged by `offset` and audit-svc counted every
+/// matching entry on every page: up to 250 round trips, each reading and
+/// dropping every entry above its offset and counting the whole filter
+/// again. On a tenant holding a million `attestation.completed` entries the
+/// export outlived the SDK's 30 s (`test-sdk-live.py`'s `audit-csv`,
+/// 2026-12-20). A cursor reads one page of the index whatever the depth,
+/// and no page is counted. It ends on an empty page, never a short one, so a
+/// service that caps its pages below `want` still exports everything; and
+/// before 2026-09-29, when audit-svc filtered after paging, a short page did
+/// not mean the end either.
 ///
 /// Every page asks audit-svc to withhold the details of entries written
 /// before 2026-09-29 ([`LegacyDetails::Withhold`]): each costs one OKMS round
@@ -933,9 +964,8 @@ struct CsvExport {
 ///
 /// At [`CSV_MAX_ROWS`] it asks for one more entry, and reports truncation
 /// only when there is one: the header says whether the file is incomplete,
-/// not merely whether the cap was reached. An entry that audit-svc repeats
-/// across two pages (one written during the export shifts the offsets) is
-/// written once, by `id`.
+/// not merely whether the cap was reached. An entry seen twice is written
+/// once, by `id`.
 async fn collect_csv(
     state: &AppState,
     query: &AuditQuery,
@@ -944,29 +974,32 @@ async fn collect_csv(
     let url = format!("{}/api/v1/audit", state.audit_svc_url);
     let mut out = CsvExport { body: csv_header(), rows: 0, truncated: false, details_withheld: 0 };
     let mut seen = std::collections::HashSet::new();
-    let mut offset: u64 = 0;
+    let mut below: Option<u64> = None;
     loop {
         if out.rows >= CSV_MAX_ROWS {
             let probe =
-                fetch_audit_page(state, &url, query, scope, 1, offset, LegacyDetails::Withhold).await?;
+                fetch_audit_page(state, &url, query, scope, 1, PageAt::Below(below), LegacyDetails::Withhold)
+                    .await?;
             out.truncated = probe.rows.iter().any(|r| !seen.contains(&r.id));
             return Ok(out);
         }
         let want = CSV_PAGE.min(CSV_MAX_ROWS - out.rows);
         let page =
-            fetch_audit_page(state, &url, query, scope, want, offset, LegacyDetails::Withhold).await?;
-        if page.rows.is_empty() {
+            fetch_audit_page(state, &url, query, scope, want, PageAt::Below(below), LegacyDetails::Withhold)
+                .await?;
+        // The lowest `seq` of the page is where the next one starts. A page
+        // whose entries carry no `seq` cannot be walked past: stopping there
+        // is what an empty page would do, and asking again would loop.
+        let lowest = page.rows.iter().filter_map(|r| r.id.parse::<u64>().ok()).min();
+        let Some(lowest) = lowest.filter(|l| below.is_none_or(|b| *l < b)) else {
             return Ok(out);
-        }
-        offset += page.rows.len() as u64;
+        };
+        below = Some(lowest);
         let fresh: Vec<AuditEntryView> =
             page.rows.into_iter().filter(|r| seen.insert(r.id.clone())).collect();
         out.rows += fresh.len() as u64;
         out.details_withheld += fresh.iter().filter(|r| r.details_withheld).count() as u64;
         append_csv_rows(&mut out.body, &fresh);
-        if page.total.is_some_and(|t| offset >= t) {
-            return Ok(out);
-        }
     }
 }
 
@@ -1597,6 +1630,10 @@ mod audit_svc_wire_tests {
     /// The pair audit-svc reads as "withhold" (`ListParams`, held by its test).
     const FIXTURE_EXPORT_PAGE_QUERY: &str =
         include_str!("../../../audit-svc/tests/fixtures/export_page_query.txt");
+    /// The pair and the cursor's name every export page sends (A-CSVCURSOR,
+    /// held by audit-svc's test too).
+    const FIXTURE_EXPORT_CURSOR_QUERY: &str =
+        include_str!("../../../audit-svc/tests/fixtures/export_cursor_query.txt");
     /// The job and its owner, as the fixtures name them.
     const JOB: &str = "7d1c6a2e-5b4f-4c3d-9e8a-1f2b3c4d5e6f";
     const OWNER: &str = "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d";
@@ -1664,7 +1701,15 @@ mod audit_svc_wire_tests {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0)
         };
-        let (limit, offset) = (param("limit").min(stub.page_cap), param("offset"));
+        let has = |name: &str| raw.split('&').any(|kv| kv.starts_with(&format!("{name}=")));
+        let limit = param("limit").min(stub.page_cap);
+        // Entry `i` (0 the newest) has `seq` = entries - i, so the entries
+        // below `before_seq` b start at i = entries + 1 - b.
+        let offset = if has("before_seq") {
+            (stub.entries + 1).saturating_sub(param("before_seq"))
+        } else {
+            param("offset")
+        };
         let template = fixture(FIXTURE_LIST_PAGE)["data"][0].clone();
         let withheld = fixture(FIXTURE_LIST_PAGE_WITHHELD)["data"][1].clone();
         let asked_to_withhold = asks_to_withhold(&raw);
@@ -1677,7 +1722,9 @@ mod audit_svc_wire_tests {
             })
             .collect();
         let body = serde_json::json!({
-            "data": data, "total": stub.entries, "offset": offset, "limit": limit,
+            "data": data,
+            "total": if raw.split('&').any(|kv| kv == "count=false") { serde_json::Value::Null } else { serde_json::json!(stub.entries) },
+            "offset": offset, "limit": limit,
             "request_id": "0f9e8d7c-6b5a-4938-8271-605f4e3d2c1b",
         });
         Json(body).into_response()
@@ -1880,10 +1927,10 @@ mod audit_svc_wire_tests {
         (String::from_utf8(bytes.to_vec()).expect("UTF-8"), flag)
     }
 
-    /// A page shorter than asked is not the end: the export pages on by
-    /// `total`. With a service answering at most 150 per page, the loop that
-    /// stopped at the first short page exported 150 of 450 and said
-    /// `truncated: false`.
+    /// A page shorter than asked is not the end: the export walks on until a
+    /// page comes back empty. With a service answering at most 150 per page,
+    /// the loop that stopped at the first short page exported 150 of 450 and
+    /// said `truncated: false`.
     #[tokio::test]
     async fn a_short_page_does_not_end_the_export() {
         let stub = Stub { page_cap: 150, ..Stub::new(450) };
@@ -1902,7 +1949,7 @@ mod audit_svc_wire_tests {
         let response = export(stub, query(Some("enclave.revoked"), Some("admin"))).await;
         assert_eq!(response.status(), StatusCode::OK);
         let queries = seen.lock().unwrap().clone();
-        assert_eq!(queries.len(), 3, "{queries:?}");
+        assert_eq!(queries.len(), 4, "three pages and the empty one that ends the walk: {queries:?}");
         for q in &queries {
             assert!(q.contains("action=enclave.revoked") && q.contains("actor=admin"), "{q}");
         }
@@ -2002,7 +2049,7 @@ mod audit_svc_wire_tests {
         let withheld_text = marker();
         assert_eq!(csv.lines().filter(|l| l.contains(&withheld_text)).count(), 120);
         let queries = seen.lock().unwrap().clone();
-        assert_eq!(queries.len(), 3, "{queries:?}");
+        assert_eq!(queries.len(), 4, "three pages and the empty one that ends the walk: {queries:?}");
         assert!(queries.iter().all(|q| asks_to_withhold(q.as_str())), "{queries:?}");
     }
 
@@ -2024,6 +2071,49 @@ mod audit_svc_wire_tests {
         let queries = seen.lock().unwrap().clone();
         assert_eq!(queries.len(), 1, "{queries:?}");
         assert!(!asks_to_withhold(&queries[0]), "{queries:?}");
+    }
+
+    /// The export walks by cursor and asks for no count: the first page
+    /// carries `count=false` and no cursor, every later page `count=false`
+    /// and `before_seq` the lowest `seq` of the page before, and no page an
+    /// `offset`, the pair and the name being the fixture's (audit-svc's test
+    /// reads the same file). Until 2026-12-20 every page carried an `offset`
+    /// and audit-svc counted the whole filter each time: on a million
+    /// entries the export outlived the SDK's 30 s.
+    #[tokio::test]
+    async fn the_export_walks_by_seq_and_asks_for_no_count() {
+        let fixture_pairs: Vec<&str> = FIXTURE_EXPORT_CURSOR_QUERY.trim().split('&').collect();
+        assert!(fixture_pairs.contains(&format!("{}={}", NO_TOTAL.0, NO_TOTAL.1).as_str()), "{fixture_pairs:?}");
+        assert!(fixture_pairs.iter().any(|kv| kv.starts_with(&format!("{BEFORE_SEQ}="))), "{fixture_pairs:?}");
+        let stub = Stub::new(450);
+        let seen = Arc::clone(&stub.queries);
+        let response = export(stub, query(None, None)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let (csv, truncated) = csv_of(response).await;
+        assert_eq!((csv.lines().count(), truncated.as_str()), (1 + 450, "false"));
+        let queries = seen.lock().unwrap().clone();
+        let cursors: Vec<Option<String>> = queries
+            .iter()
+            .map(|q| q.split('&').find_map(|kv| kv.strip_prefix("before_seq=").map(str::to_owned)))
+            .collect();
+        assert_eq!(
+            cursors,
+            vec![None, Some("251".to_owned()), Some("51".to_owned()), Some("1".to_owned())],
+            "{queries:?}"
+        );
+        for q in &queries {
+            assert!(q.split('&').any(|kv| kv == "count=false"), "{q}");
+            assert!(!q.split('&').any(|kv| kv.starts_with("offset=")), "{q}");
+        }
+    }
+
+    /// A page whose entries carry no `seq` (an older audit-svc, or a
+    /// malformed answer) ends the walk instead of asking for it again.
+    #[test]
+    fn a_page_without_seq_cannot_be_walked_past() {
+        let page = page_of(&serde_json::json!({ "data": [{ "timestamp": "2026-12-20T00:00:00Z" }] }));
+        assert_eq!(page.rows.len(), 1);
+        assert!(page.rows[0].id.parse::<u64>().is_err(), "no seq, no id to walk below");
     }
 
     /// The export's audit entry says how many entries went out with the

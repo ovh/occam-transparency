@@ -171,6 +171,14 @@ struct ListParams {
     actor: Option<String>,
     /// Filter by enclave ID.
     enclave_id: Option<Uuid>,
+    /// Only the entries below this `seq` (`ListQuery::before_seq`): the
+    /// cursor of a walk newest first.
+    before_seq: Option<u64>,
+    /// `false`: no `total` (answered `null`), so no `COUNT(*)` over every
+    /// entry the filters match. A walker by cursor stops on a short page and
+    /// never reads it; `export.csv` sends `false` since 2026-12-20. Absent:
+    /// counted, as before.
+    count: Option<bool>,
     /// `withhold`: entries sealed under OKMS (format 1) are listed unopened,
     /// with a fixed marker for details ([`LegacyDetails`]); absent or `open`:
     /// opened, one OKMS call each. Not a filter. api-gw's `export.csv` sends
@@ -285,6 +293,7 @@ async fn list_audit_entries(
         "Listing audit entries"
     );
 
+    let counted = params.count.unwrap_or(true);
     let query = match query_of(params) {
         Ok(query) => query,
         Err(reason) => {
@@ -293,10 +302,14 @@ async fn list_audit_entries(
         }
     };
 
-    let (entries, total) = tokio::try_join!(
-        state.audit_engine.list_entries(&query),
-        state.audit_engine.count_entries(&query),
-    )
+    let total = async {
+        if counted {
+            state.audit_engine.count_entries(&query).await.map(Some)
+        } else {
+            Ok(None)
+        }
+    };
+    let (entries, total) = tokio::try_join!(state.audit_engine.list_entries(&query), total)
     .map_err(|e| {
         tracing::error!(request_id = %request_id, error = %e, "Failed to list audit entries");
         ApiError {
@@ -315,7 +328,7 @@ async fn list_audit_entries(
 /// `tests/fixtures/list_page.json`, which a test here holds to this function.
 fn list_body(
     entries: &[EntryView],
-    total: u64,
+    total: Option<u64>,
     query: &ListQuery,
     request_id: Uuid,
 ) -> serde_json::Value {
@@ -345,6 +358,7 @@ fn query_of(params: ListParams) -> Result<ListQuery, String> {
         enclave_id: params.enclave_id,
         after: None,
         before: None,
+        before_seq: params.before_seq,
         legacy_details: params.legacy_details,
     })
 }
@@ -1280,6 +1294,7 @@ mod tests {
         include_str!("../tests/fixtures/list_page_key_destroyed.json");
     /// The parameter api-gw's `export.csv` adds to every page it asks for.
     const FIXTURE_EXPORT_PAGE_QUERY: &str = include_str!("../tests/fixtures/export_page_query.txt");
+    const FIXTURE_EXPORT_CURSOR_QUERY: &str = include_str!("../tests/fixtures/export_cursor_query.txt");
     const JOB: &str = "7d1c6a2e-5b4f-4c3d-9e8a-1f2b3c4d5e6f";
     const REQUEST: &str = "0f9e8d7c-6b5a-4938-8271-605f4e3d2c1b";
     const TENANT: &str = "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d";
@@ -1356,10 +1371,11 @@ mod tests {
             enclave_id: None,
             after: None,
             before: None,
+            before_seq: None,
             legacy_details: LegacyDetails::Open,
         };
         assert_eq!(
-            list_body(&[entry], 1, &query, REQUEST.parse().unwrap()),
+            list_body(&[entry], Some(1), &query, REQUEST.parse().unwrap()),
             fixture(FIXTURE_LIST_PAGE)
         );
     }
@@ -1403,9 +1419,10 @@ mod tests {
             enclave_id: None,
             after: None,
             before: None,
+            before_seq: None,
             legacy_details: LegacyDetails::Withhold,
         };
-        let body = list_body(&page, 2, &query, REQUEST.parse().unwrap());
+        let body = list_body(&page, Some(2), &query, REQUEST.parse().unwrap());
         assert_eq!(body, fixture(FIXTURE_LIST_PAGE_WITHHELD));
         assert_eq!(
             body["data"][1]["details"],
@@ -1447,9 +1464,10 @@ mod tests {
             enclave_id: None,
             after: None,
             before: None,
+            before_seq: None,
             legacy_details: LegacyDetails::Withhold,
         };
-        let body = list_body(&page, 2, &query, REQUEST.parse().unwrap());
+        let body = list_body(&page, Some(2), &query, REQUEST.parse().unwrap());
         assert_eq!(body, fixture(FIXTURE_LIST_PAGE_KEY_DESTROYED));
         assert_eq!(body["data"][1]["details"], crate::destroyed_keys::KEY_DESTROYED_MARKER);
         assert_eq!(body["data"][1]["details_withheld"], true);
@@ -1474,6 +1492,24 @@ mod tests {
         assert_eq!(read(FIXTURE_EXPORT_PAGE_QUERY.trim()).legacy_details, LegacyDetails::Withhold);
         assert_eq!(read("limit=200&offset=400").legacy_details, LegacyDetails::Open);
         assert_eq!(read("legacy_details=open").legacy_details, LegacyDetails::Open);
+    }
+
+    /// What every page of api-gw's `export.csv` sends since 2026-12-20
+    /// (`tests/fixtures/export_cursor_query.txt`, which api-gw's test holds its
+    /// requests to): `count=false` is read as no total, and `before_seq` as
+    /// the cursor. Absent, a listing is counted and has no cursor, as before.
+    #[test]
+    fn the_export_cursor_query_is_read_as_a_cursor_without_a_count() {
+        let read = |q: &str| {
+            let uri: axum::http::Uri = format!("/api/v1/audit?{q}").parse().expect("a URI");
+            let Query(params) = Query::<ListParams>::try_from_uri(&uri).expect("the parameters parse");
+            params
+        };
+        let cursor = read(FIXTURE_EXPORT_CURSOR_QUERY.trim());
+        assert_eq!((cursor.count, cursor.before_seq), (Some(false), Some(4821)));
+        assert_eq!(query_of(cursor).expect("a valid listing").before_seq, Some(4821));
+        let plain = read("limit=200&offset=400");
+        assert_eq!((plain.count, plain.before_seq), (None, None));
     }
 
     /// A `legacy_details` that names no mode is refused before the database
@@ -1556,6 +1592,7 @@ mod db_role_tests {
             enclave_id: None,
             after: None,
             before: None,
+            before_seq: None,
             legacy_details: LegacyDetails::Open,
         };
         assert_eq!(engine.list_entries(&query).await.expect("list").len(), 2);

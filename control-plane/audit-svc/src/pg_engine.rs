@@ -127,21 +127,22 @@ macro_rules! audit_filter_where {
         "WHERE ($1::uuid IS NULL OR tenant_id = $1) \
            AND ($2::text IS NULL OR action = $2) \
            AND ($3::text IS NULL OR actor_type = $3) \
-           AND ($4::uuid IS NULL OR enclave_id = $4)"
+           AND ($4::uuid IS NULL OR enclave_id = $4) \
+           AND ($5::bigint IS NULL OR seq < $5)"
     };
 }
 
-/// One page of entries, newest first: the filters are `$1`..`$4` (see
-/// `audit_filter_where!`), then `LIMIT $5 OFFSET $6`. sqlx binds by
+/// One page of entries, newest first: the filters are `$1`..`$5` (see
+/// `audit_filter_where!`; `$5` the cursor `before_seq`), then `LIMIT $6 OFFSET $7`. sqlx binds by
 /// position; [`fetch_list_rows`] is the one place that binds them.
 const LIST_ENTRIES_SQL: &str = concat!(
     "SELECT seq, timestamp, tenant_id, actor_type, actor_id, action, \
      enclave_id, details_enc, hmac, details_format, details_key_epoch FROM audit_log ",
     audit_filter_where!(),
-    " ORDER BY seq DESC LIMIT $5 OFFSET $6"
+    " ORDER BY seq DESC LIMIT $6 OFFSET $7"
 );
 
-/// How many entries the same filters match, `$1`..`$4` only.
+/// How many entries the same filters match, `$1`..`$5` only.
 const COUNT_ENTRIES_SQL: &str = concat!("SELECT COUNT(*) FROM audit_log ", audit_filter_where!());
 
 /// The four filter binds, in placeholder order, as the columns store them.
@@ -156,6 +157,8 @@ struct FilterBinds {
     actor_type: Option<String>,
     /// `$4`: one enclave.
     enclave_id: Option<Uuid>,
+    /// `$5`: the cursor, only the entries below this `seq`.
+    before_seq: Option<i64>,
 }
 
 impl FilterBinds {
@@ -166,6 +169,8 @@ impl FilterBinds {
             action: query.action.as_ref().map(ToString::to_string),
             actor_type: query.actor.as_ref().map(ToString::to_string),
             enclave_id: query.enclave_id,
+            // A cursor above every `seq` PostgreSQL can store cuts nothing.
+            before_seq: query.before_seq.map(|b| i64::try_from(b).unwrap_or(i64::MAX)),
         }
     }
 }
@@ -183,6 +188,7 @@ async fn fetch_list_rows<'e, E: sqlx::PgExecutor<'e>>(
         .bind(filters.action.clone())
         .bind(filters.actor_type.clone())
         .bind(filters.enclave_id)
+        .bind(filters.before_seq)
         .bind(limit)
         .bind(offset)
         .fetch_all(executor)
@@ -199,6 +205,7 @@ async fn fetch_count<'e, E: sqlx::PgExecutor<'e>>(
         .bind(filters.action.clone())
         .bind(filters.actor_type.clone())
         .bind(filters.enclave_id)
+        .bind(filters.before_seq)
         .fetch_one(executor)
         .await?;
     Ok(count)
@@ -1946,6 +1953,7 @@ mod filter_sql_tests {
             enclave_id: Some(Uuid::from_u128(2)),
             after: None,
             before: None,
+            before_seq: None,
             legacy_details: LegacyDetails::Open,
         }
     }
@@ -1958,12 +1966,13 @@ mod filter_sql_tests {
         let filtered_at = LIST_ENTRIES_SQL
             .find("AND ($2::text IS NULL OR action = $2)")
             .expect("the action filter is in the listing's SQL");
-        let paged_at = LIST_ENTRIES_SQL.find("LIMIT $5 OFFSET $6").expect("the listing pages");
+        let paged_at = LIST_ENTRIES_SQL.find("LIMIT $6 OFFSET $7").expect("the listing pages");
         assert!(filtered_at < paged_at, "{LIST_ENTRIES_SQL}");
         for filter in [
             "($1::uuid IS NULL OR tenant_id = $1)",
             "($3::text IS NULL OR actor_type = $3)",
             "($4::uuid IS NULL OR enclave_id = $4)",
+            "($5::bigint IS NULL OR seq < $5)",
         ] {
             assert!(LIST_ENTRIES_SQL.contains(filter), "{filter} missing: {LIST_ENTRIES_SQL}");
         }
@@ -1981,7 +1990,7 @@ mod filter_sql_tests {
         };
         assert_eq!(clause(COUNT_ENTRIES_SQL), clause(LIST_ENTRIES_SQL));
         assert!(COUNT_ENTRIES_SQL.starts_with("SELECT COUNT(*) FROM audit_log WHERE"));
-        assert!(!COUNT_ENTRIES_SQL.contains("$5"), "{COUNT_ENTRIES_SQL}");
+        assert!(!COUNT_ENTRIES_SQL.contains("$6"), "{COUNT_ENTRIES_SQL}");
     }
 
     /// The binds are the spellings `create_entry` stores (`Display`), in
@@ -1995,6 +2004,7 @@ mod filter_sql_tests {
                 action: Some("enclave.revoked".to_owned()),
                 actor_type: Some("admin".to_owned()),
                 enclave_id: Some(Uuid::from_u128(2)),
+                before_seq: None,
             }
         );
         let none = ListQuery {
@@ -2006,8 +2016,12 @@ mod filter_sql_tests {
         };
         assert_eq!(
             FilterBinds::of(&none),
-            FilterBinds { tenant_id: None, action: None, actor_type: None, enclave_id: None }
+            FilterBinds { tenant_id: None, action: None, actor_type: None, enclave_id: None, before_seq: None }
         );
+        let cursor = ListQuery { before_seq: Some(4821), ..query() };
+        assert_eq!(FilterBinds::of(&cursor).before_seq, Some(4821));
+        let beyond = ListQuery { before_seq: Some(u64::MAX), ..query() };
+        assert_eq!(FilterBinds::of(&beyond).before_seq, Some(i64::MAX), "a cursor above every seq cuts nothing");
     }
 }
 
@@ -2073,6 +2087,7 @@ mod pg_integration {
             action: action.map(str::to_owned),
             actor_type: actor.map(str::to_owned),
             enclave_id: enclave.map(Uuid::from_u128),
+            before_seq: None,
         }
     }
 
@@ -2091,6 +2106,13 @@ mod pg_integration {
         assert_eq!(seqs(first), vec![30, 27, 24, 21]);
         let last = fetch_list_rows(&mut conn, &revoked, 4, 8).await.unwrap();
         assert_eq!(seqs(last), vec![6, 3]);
+        // The cursor walks the same matches below a `seq`, without an
+        // offset: the export's walk since 2026-12-20.
+        let below = FilterBinds { before_seq: Some(21), ..filters(Some("enclave.revoked"), None, None) };
+        let next = fetch_list_rows(&mut conn, &below, 4, 0).await.unwrap();
+        assert_eq!(seqs(next), vec![18, 15, 12, 9]);
+        let tail = FilterBinds { before_seq: Some(3), ..filters(Some("enclave.revoked"), None, None) };
+        assert!(fetch_list_rows(&mut conn, &tail, 4, 0).await.unwrap().is_empty(), "nothing below the oldest");
 
         let both = filters(Some("enclave.revoked"), Some("admin"), None);
         assert_eq!(fetch_count(&mut conn, &both).await.unwrap(), 5);
@@ -2246,6 +2268,7 @@ mod pg_integration {
             enclave_id: None,
             after: None,
             before: None,
+            before_seq: None,
             legacy_details: LegacyDetails::Open,
         };
         for reader in [&engine, &PgAuditLogEngine::new(Arc::clone(&kms), pool.clone(), "eu-west-gra".into())] {
@@ -2329,6 +2352,7 @@ mod pg_integration {
             enclave_id: None,
             after: None,
             before: None,
+            before_seq: None,
             legacy_details: LegacyDetails::Open,
         };
         for reader in [&engine, &PgAuditLogEngine::new(Arc::clone(&kms), pool.clone(), "eu-west-gra".into())] {
@@ -2543,6 +2567,7 @@ mod pg_integration {
             enclave_id: None,
             after: None,
             before: None,
+            before_seq: None,
             legacy_details: LegacyDetails::Open,
         };
         assert!(

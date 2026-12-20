@@ -548,7 +548,7 @@ async fn store_secret(
                 StatusCode::BAD_REQUEST,
                 OccamErrorCode::ValidationFailed,
                 "This policy requires a split secret. Split it on your own \
-                 machine with tools/split-secret.py, store the share oCCAM \
+                 machine with occam-secret split (the SDK), store the share oCCAM \
                  keeps with is_share=true, and serve the other from your own \
                  releaser. A secret stored whole here can be released by this \
                  service alone, which is what the split exists to prevent.",
@@ -807,7 +807,7 @@ const STORE_SECRET_SQL: &str = "INSERT INTO released_secrets \
 const WHOLE_STORE_UNACKNOWLEDGED: &str = "A secret stored whole (is_share false) is sealed under \
      your tenant's OKMS key, which this control plane's operator can open without any \
      attestation: the enclave protects the verdict, not this secret. Store a 2-of-2 share \
-     instead (split it on your own machine with tools/split-secret.py or occam.secret_split, \
+     instead (split it on your own machine with occam-secret split or occam.secret_split, \
      store the share oCCAM keeps with is_share true, and serve the other from your own \
      releaser), or send acknowledge_operator_access true to accept that the operator can \
      read it.";

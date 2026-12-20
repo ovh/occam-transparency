@@ -478,6 +478,14 @@ pub struct ListQuery {
     pub after: Option<DateTime<Utc>>,
     /// Filter entries before this timestamp.
     pub before: Option<DateTime<Utc>>,
+    /// Only the entries whose `seq` is below this one: the cursor of a walk
+    /// newest first, which reads one page of the index whatever the depth,
+    /// where `offset` reads and drops every entry above it. api-gw's
+    /// `export.csv` walks this way since 2026-12-20: by `offset`, with the
+    /// count of every page, an export of a tenant holding a million
+    /// attestation entries outlived the SDK's 30 s.
+    #[serde(default)]
+    pub before_seq: Option<u64>,
     /// Whether format-1 rows are opened through OKMS or listed with the
     /// legacy marker ([`LegacyDetails`]). Not a filter: the same rows are
     /// listed either way, and `total` counts them all.
@@ -914,6 +922,7 @@ impl<K: KmsClient> AuditLogEngine<K> {
             })
             .filter(|e| query.after.is_none_or(|after| e.timestamp > after))
             .filter(|e| query.before.is_none_or(|before| e.timestamp < before))
+            .filter(|e| query.before_seq.is_none_or(|b| e.seq < b))
             .skip(offset)
             .take(limit)
             .cloned()
@@ -1761,6 +1770,7 @@ mod tests {
             enclave_id: None,
             after: None,
             before: None,
+            before_seq: None,
             legacy_details: LegacyDetails::Open,
         };
         let views = engine.list_entries(&query).await.unwrap();
@@ -1795,6 +1805,7 @@ mod tests {
             enclave_id: None,
             after: None,
             before: None,
+            before_seq: None,
             legacy_details: LegacyDetails::Open,
         };
         let views = engine.list_entries(&query).await.unwrap();
@@ -1881,6 +1892,7 @@ mod tests {
             enclave_id: None,
             after: None,
             before: None,
+            before_seq: None,
             legacy_details: LegacyDetails::Open,
         }
     }
@@ -2082,6 +2094,7 @@ mod tests {
             enclave_id: None,
             after: None,
             before: None,
+            before_seq: None,
             legacy_details: LegacyDetails::Open,
         };
         let views = engine
