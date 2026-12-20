@@ -807,10 +807,19 @@ mod tests {
     /// of them and leaves the entry as it is.
     #[test]
     fn a_table_that_leaves_generations_out_writes_them_not_affected() {
-        let held = current().amd.iter().find(|e| e.id == "AMD-SB-3058").expect("3058 in service");
+        // The baseline in service with no entry saying a generation is not
+        // affected (revision 4's state), so that a revision that writes some
+        // does not take this test's premise away (revision 4 had to be
+        // written into tests by hand; see tools/sync-baseline-copies.py).
+        let mut base = current().clone();
+        for e in &mut base.amd {
+            e.not_affected.clear();
+        }
+        let base = &base;
+        let held = base.amd.iter().find(|e| e.id == "AMD-SB-3058").expect("3058 in service");
         let r = amd_3058(held);
         assert_eq!(bulletins::not_affected_of(&r), ["Genoa", "Milan"]);
-        assert_eq!(bulletins::baseline_holds(current(), &r), (true, held.not_affected.is_empty()));
+        assert_eq!(bulletins::baseline_holds(base, &r), (true, true));
         let (revised, lowered) = revise(held, &r);
         assert_eq!(revised.not_affected, ["Genoa", "Milan"]);
         assert_eq!((revised.fixed, lowered), (held.fixed.clone(), Vec::new()), "only the omission moves");
@@ -819,11 +828,11 @@ mod tests {
             statuses: std::iter::once(approved("AMD-SB-3058")).collect(),
             live: Vec::new(),
         };
-        let next = view_of(&loaded, Some(current()), "2026-12-08").next.expect("a revision");
+        let next = view_of(&loaded, Some(base), "2026-12-08").next.expect("a revision");
         assert_eq!(next.refusal, None, "the reader loads it");
         let b = tcb_baseline::load(&next.file).expect("loads");
         assert_eq!(render(&b), next.file, "render and load agree");
-        assert!(next.diff.contains("+      \"not_affected\": [\"Genoa\", \"Milan\"]"), "{}", next.diff);
+        assert!(next.file.contains("      \"not_affected\": [\"Genoa\", \"Milan\"]"), "{}", next.file);
         let milan = tcb_baseline::snp_posture(Some(&b), Some("Milan"), &levels(31));
         assert_eq!(milan.verdict, PostureVerdict::Current, "{milan:?}");
         // AMD-SB-3054 still names no Genoa value until its own record is approved.
@@ -834,7 +843,7 @@ mod tests {
         unread.captures.clear();
         assert_eq!(bulletins::not_affected_of(&unread), Vec::<String>::new());
         assert_eq!(revise(held, &unread).0.not_affected, held.not_affected);
-        assert_eq!(bulletins::baseline_holds(current(), &unread), (true, false));
+        assert_eq!(bulletins::baseline_holds(base, &unread), (true, false));
         // A generation the entry fixes is never written not affected.
         let mut fixes_milan = held.clone();
         fixes_milan.fixed.insert("Milan".into(), held.fixed["Turin"].clone());
