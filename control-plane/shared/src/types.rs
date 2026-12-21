@@ -1691,6 +1691,24 @@ pub enum AuditAction {
     /// length (the note itself is in the row).
     #[serde(rename = "tcb_bulletin.status_changed")]
     TcbBulletinStatusChanged,
+    /// A run of the certificate watch, about to be stored (O-TLSEXPIRE,
+    /// 2026-12-21): `POST /api/v1/ops/certificates/report`, filed under the
+    /// system tenant; the details name the report's SHA-256, its status,
+    /// when it ran and its counts.
+    #[serde(rename = "cert_watch.reported")]
+    CertWatchReported,
+    /// An administrator's request to the certificate watch, about to be
+    /// stored (O-TLSEXPIRE): `POST /api/v1/ops/certificates/requests`, under
+    /// the system tenant; the details name the request, its kind (`renew`,
+    /// `check`) and the Certificate a renewal names.
+    #[serde(rename = "cert_watch.requested")]
+    CertWatchRequested,
+    /// The certificate watch's answer to a request, about to be stored
+    /// (O-TLSEXPIRE): `POST /api/v1/ops/certificates/requests/{id}/outcome`,
+    /// under the system tenant; the details name the request, the outcome
+    /// and the detail's length (the detail is in the row).
+    #[serde(rename = "cert_watch.request_answered")]
+    CertWatchRequestAnswered,
 }
 
 impl fmt::Display for AuditAction {
@@ -1776,6 +1794,9 @@ impl fmt::Display for AuditAction {
             Self::TcbWatchCaptureDownloaded => "tcb_watch.capture_downloaded",
             Self::TcbWatchCapturesPurged => "tcb_watch.captures_purged",
             Self::TcbBulletinStatusChanged => "tcb_bulletin.status_changed",
+            Self::CertWatchReported => "cert_watch.reported",
+            Self::CertWatchRequested => "cert_watch.requested",
+            Self::CertWatchRequestAnswered => "cert_watch.request_answered",
         };
         write!(f, "{s}")
     }
@@ -3008,6 +3029,9 @@ mod tests {
             AuditAction::TcbWatchCaptureDownloaded,
             AuditAction::TcbWatchCapturesPurged,
             AuditAction::TcbBulletinStatusChanged,
+            AuditAction::CertWatchReported,
+            AuditAction::CertWatchRequested,
+            AuditAction::CertWatchRequestAnswered,
         ] {
             let wire = serde_json::to_value(&action)
                 .expect("an audit action is a unit variant and always serialises");

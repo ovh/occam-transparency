@@ -22,8 +22,9 @@ use std::collections::BTreeSet;
 ///
 /// `v0001.sql` (every table, constraint, index, function, trigger, grant and
 /// seed row of a new deployment), `v0002.sql` (lot G: comments, bounds,
-/// forms, storage, BRIN) and `v0003.sql` (S-DBAD's closure: two column
-/// grants revoked). A new migration is added here; the test
+/// forms, storage, BRIN), `v0003.sql` (S-DBAD's closure: two column
+/// grants revoked) and `v0004.sql` (O-TLSEXPIRE: the certificate watch's
+/// three tables). A new migration is added here; the test
 /// `every_migration_of_the_directory_is_in_the_schema` refuses one left out.
 pub const SCHEMA: &str = concat!(
     include_str!("../../database/migrations/v0001.sql"),
@@ -31,10 +32,12 @@ pub const SCHEMA: &str = concat!(
     include_str!("../../database/migrations/v0002.sql"),
     "\n",
     include_str!("../../database/migrations/v0003.sql"),
+    "\n",
+    include_str!("../../database/migrations/v0004.sql"),
 );
 
 /// How many schema migrations [`SCHEMA`] holds.
-pub const SCHEMA_MIGRATIONS: usize = 3;
+pub const SCHEMA_MIGRATIONS: usize = 4;
 
 /// The superuser's migration, `admin/v0001.sql`: the roles, the schema
 /// `keycloak`, `public` owned by the superuser.

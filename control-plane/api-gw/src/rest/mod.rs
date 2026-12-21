@@ -49,6 +49,8 @@ pub mod secrets;
 pub mod stale_revocation;
 // A tenant's requirement of secret_wrap v2 (2026-10-24, lot PQ-2, Q-PQ-4).
 pub mod secret_wrap_policy;
+// The certificate watch, for the dashboard (2026-12-21, O-TLSEXPIRE).
+pub mod ops_certificates;
 pub mod tenant_purge;
 pub mod tcb_baseline_next;
 pub mod tcb_bulletins;
@@ -259,6 +261,7 @@ pub fn api_routes() -> Router<AppState> {
         .merge(tcb_bulletins::routes())
         .merge(tcb_captures::routes())
         .merge(tcb_baseline_next::routes())
+        .merge(ops_certificates::routes())
 }
 
 #[cfg(test)]
@@ -504,6 +507,12 @@ pub mod tests {
         "/api/v1/tcb/baseline/next",
         "/api/v1/tcb/baseline/next/file",
         "/api/v1/tcb/baseline/next/diff",
+        // 2026-12-21 (O-TLSEXPIRE): the certificate watch, its report, the
+        // dashboard's requests and the watch's answers.
+        "/api/v1/ops/certificates",
+        "/api/v1/ops/certificates/report",
+        "/api/v1/ops/certificates/requests",
+        "/api/v1/ops/certificates/requests/00000000-0000-0000-0000-000000000000/outcome",
     ];
 
     /// The number of distinct paths `api_routes()` declares under `/api/v1`.
@@ -553,8 +562,9 @@ pub mod tests {
     /// `/{bulletin}/status`, `/tcb/watch/bulletins`,
     /// `/tcb/watch/captures/{capture}`, `/read`, `/download`,
     /// `/tcb/watch/captures/purge`, `/tcb/baseline/next`, `/next/file`,
-    /// `/next/diff`.
-    const TENANT_ROUTE_COUNT: usize = 91;
+    /// `/next/diff`. 95 on 2026-12-21 (O-TLSEXPIRE): `/ops/certificates`,
+    /// `/report`, `/requests`, `/requests/{id}/outcome`.
+    const TENANT_ROUTE_COUNT: usize = 95;
 
     #[test]
     fn the_documented_list_covers_every_route() {

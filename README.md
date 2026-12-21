@@ -39,10 +39,10 @@ what the build reads.
 
 | | |
 |---|---|
-| oCCAM commit | `133ca58cb3b847238c88ac40d9c51151493bbecc` |
-| Commit time | 2026-12-20 12:07:11 UTC |
-| Decision-plane measurement | `15e4be9ad87cc30adf6b81d55277964259c632230eb5ada8ea68bb21330c341a4c65411e32eb8128f13213bc8bace645` |
-| Tag | `dp-15e4be9ad87c` |
+| oCCAM commit | `fadadfe2e73b9f693cf4d06aa239d149ac694c7f` |
+| Commit time | 2026-12-21 10:52:06 UTC |
+| Decision-plane measurement | `925b42b5adf633db0766b96a0ed0498328de833c7e58b627709cd1d133803cebe1e7256f77a9293363c2b3707bcd3275` |
+| Tag | `dp-925b42b5adf6` |
 | Rust toolchain | 1.100.0 |
 
 `MANIFEST.json` says the same in a form a program reads, with every file's SHA-256, size and mode
@@ -62,14 +62,14 @@ rebuild, Linux x86-64, git and Rust 1.100.0 by rustup
 
    ```bash
    occam-dp-bundle fetch --cp https://<the service> --out bundle
-   # or: occam-dp-bundle fetch --base-url <the bucket's address> --measurement 15e4be9ad87cc30adf6b81d55277964259c632230eb5ada8ea68bb21330c341a4c65411e32eb8128f13213bc8bace645 --out bundle
+   # or: occam-dp-bundle fetch --base-url <the bucket's address> --measurement 925b42b5adf633db0766b96a0ed0498328de833c7e58b627709cd1d133803cebe1e7256f77a9293363c2b3707bcd3275 --out bundle
    ```
 
 2. **The binaries inside that archive are the ones these sources build.** Extract them:
 
    ```bash
    git clone https://github.com/ovh/occam-transparency && cd occam-transparency
-   git checkout dp-15e4be9ad87c
+   git checkout dp-925b42b5adf6
    python3 deployment/snp/dp-archive.py extract ../bundle/<measurement>/initrd.img ../archive
    sha256sum ../archive/usr/bin/occam-api-gw ../archive/usr/bin/occam-verifier-svc ../archive/usr/bin/occam-policy-engine
    ```
@@ -91,7 +91,7 @@ rebuild, Linux x86-64, git and Rust 1.100.0 by rustup
    public, append-only log (RFC 9162 tree heads, signed by an offline release key whose key id you
    obtain outside oCCAM). Its predicate names `commit` and `decision_plane.measurement`: they must
    be this repository's `MANIFEST.json` `occam_commit` and `decision_plane_measurement`, and its tag
-   `dp-15e4be9ad87c` the measurement's first 12 hex characters.
+   `dp-925b42b5adf6` the measurement's first 12 hex characters.
 
    ```bash
    occam-release-log fetch --url <the log's address, the discovery document's release_log> --out release-log
@@ -129,7 +129,7 @@ the version you rely on:
 
 ```toml
 [dependencies]
-occam-verify = { git = "https://github.com/ovh/occam-transparency", tag = "dp-15e4be9ad87c" }
+occam-verify = { git = "https://github.com/ovh/occam-transparency", tag = "dp-925b42b5adf6" }
 ```
 
 Cargo resolves its dependencies afresh for your project; this repository's `Cargo.lock` is the
