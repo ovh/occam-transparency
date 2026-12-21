@@ -9,12 +9,12 @@ publish it, at a pinned version.
 |---|---|---|---|
 | The decision plane (AMD SEV-SNP) | virtee's `sev-snp-measure` | the `ovhcloud-occam[image]` extra | `occam-dp-bundle verify` |
 | An SEV-SNP image | virtee's `sev-snp-measure` | the `ovhcloud-occam[image]` extra | `occam-image verify OUT --firmware --independent` |
-| An Intel TDX image (MRTD, RTMR0 to RTMR2, the TD measurement) | virtee's `tdx-measure` | `49655cd3e8187338c74d53f389fa78875d540a60` | `occam-image verify OUT --firmware --independent` |
+| An Intel TDX image (MRTD, RTMR0 to RTMR2, the TD measurement) | virtee's `tdx-measure` | `52d54366fb76fefb2bb0c1d32abde40d8f3c3639` | `occam-image verify OUT --firmware --independent` |
 
 `tdx-measure` is a Rust program, not part of the SDK:
 
 ```bash
-cargo install --git https://github.com/virtee/tdx-measure --rev 49655cd3e8187338c74d53f389fa78875d540a60 --locked tdx-measure-cli
+cargo install --git https://github.com/virtee/tdx-measure --rev 52d54366fb76fefb2bb0c1d32abde40d8f3c3639 --locked tdx-measure-cli
 ```
 
 RTMR0 hashes the ACPI tables QEMU generates for a launch profile; a profile
@@ -23,7 +23,7 @@ proves nothing.
 
 ## The last comparison of oCCAM's TDX arithmetic with tdx-measure
 
-Run on 2026-12-07 (WSL), tdx-measure `49655cd3e8187338c74d53f389fa78875d540a60`:
+Run on 2026-12-21 (WSL), tdx-measure `52d54366fb76fefb2bb0c1d32abde40d8f3c3639`:
 the public vector (a real TD's registers, Ubuntu's public packages) and each
 TDX launch profile oCCAM ships. 11 PASS, 0 FAIL,
 1 SKIP. `results.json` is the record.

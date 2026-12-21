@@ -1005,7 +1005,13 @@ impl IntoResponse for EnrollmentErrorResponse {
             }
             // A configuration the operator fixes (2026-10-05); the sentence
             // names neither tenant.
-            EnrollmentError::CredentialTenantMismatch => self.0.to_string(),
+            // And a recovery sent beside a credential or a token
+            // (R-AGENTRECOVER, 2026-12-21), the request the client fixes.
+            EnrollmentError::CredentialTenantMismatch | EnrollmentError::RecoveryNotAlone => self.0.to_string(),
+            // A refused recovery by attestation (R-AGENTRECOVER,
+            // 2026-12-21): one sentence whatever the cause, which is in the
+            // log line above and the audit entry.
+            EnrollmentError::RecoveryRefused { .. } => RECOVERY_REFUSED_MESSAGE.to_owned(),
             _ => sanitized_message(error_code),
         };
         let body = ErrorResponse {
@@ -1039,6 +1045,15 @@ const TCB_REFUSED_MESSAGE: &str = concat!(
     "floor for its processor generation (OCCAM_SNP_MIN_TCB), its generation is not ",
     "admitted, or AMD revoked its VCEK. Update the platform's BIOS and firmware ",
     "(on SEV-SNP, then commit its TCB and relaunch the guest), or ask the operator"
+);
+
+/// What every refused recovery by attestation is answered (403
+/// `OCCAM_ERR_002`, R-AGENTRECOVER, 2026-12-21). It starts `recovery refused:`
+/// and names no cause; the agent falls back to its enrolment credential.
+const RECOVERY_REFUSED_MESSAGE: &str = concat!(
+    "recovery refused: the certificate presented cannot recover this node ",
+    "(not the last one issued to it, revoked, expired too long ago, or not this ",
+    "enclave's); enrol with the enrolment credential"
 );
 
 /// What a spent enrolment nonce is answered (403 `OCCAM_ERR_002`), 2026-09-29.
@@ -1856,6 +1871,34 @@ mod tests {
         let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
         let answer: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(answer["message"], "Quote verification failed", "{answer}");
+    }
+
+    /// R-AGENTRECOVER (2026-12-21): a refused recovery is 403
+    /// `OCCAM_ERR_002` with one sentence starting `recovery refused:` and
+    /// naming no cause, never the credential's `OCCAM_ERR_018` (final for the
+    /// agent); a recovery beside a credential or a token is 400
+    /// `OCCAM_ERR_014`, the sentence saying what to send.
+    #[tokio::test]
+    async fn r_agentrecover_a_refused_recovery_is_403_002_and_says_so() {
+        for cause in ["serial_unknown", "not_newest", "outside_window", "not_this_enclave"] {
+            let response =
+                EnrollmentErrorResponse(occam_shared::errors::EnrollmentError::RecoveryRefused { cause }).into_response();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{cause}");
+            let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+            let answer: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(answer["error_code"], "OCCAM_ERR_002", "{cause}: {answer}");
+            let message = answer["message"].as_str().expect("a message");
+            assert!(message.starts_with("recovery refused:"), "{message}");
+            assert!(!message.contains(cause), "the cause leaked: {message}");
+            assert_eq!(message, RECOVERY_REFUSED_MESSAGE, "one sentence whatever the cause");
+        }
+        let response =
+            EnrollmentErrorResponse(occam_shared::errors::EnrollmentError::RecoveryNotAlone).into_response();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        let answer: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(answer["error_code"], "OCCAM_ERR_014", "{answer}");
+        assert!(answer["message"].as_str().is_some_and(|m| m.contains("enrolment_recovery")), "{answer}");
     }
 
     /// What a stub verifier-svc answers, its status and body; `None` for

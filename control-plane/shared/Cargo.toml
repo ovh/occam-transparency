@@ -33,7 +33,9 @@ reqwest.workspace = true
 # reqwest 0.12's rustls-tls loaded by itself. Released with webpki-roots;
 # the test holds the two to one count.
 webpki-root-certs = "1"
-p256.workspace = true
+# `pkcs8`: enrolment_recovery::prove reads the agent's mTLS key as the agent
+# holds it (PKCS#8 DER); the agent enabled it already, so nothing new is built.
+p256 = { workspace = true, features = ["pkcs8"] }
 sha2.workspace = true
 # The audit chain's MAC (src/audit_mac.rs). OKMS has no MAC operation, so the
 # service computes HMAC-SHA256 itself under a key OKMS wraps.

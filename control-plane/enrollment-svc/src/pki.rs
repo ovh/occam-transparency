@@ -1657,6 +1657,20 @@ impl<K: KmsClient> PkiManager<K> {
         Ok(root)
     }
 
+    /// The CA row `id`, live or retired (R-AGENTRECOVER, 2026-12-21): what a
+    /// recovery verifies the presented certificate against, the row it was
+    /// recorded under (`agent_certificates.issuer_ca_id`). A retired CA still
+    /// answers: a certificate it signed before a planned rotation is still
+    /// its own; a compromise rotation revokes those certificates, and a
+    /// revoked certificate recovers nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`PkiError::Store`] if the lookup fails.
+    pub async fn ca_by_id(&self, id: Uuid) -> Result<Option<CaRecord>, PkiError> {
+        self.ca_store.by_id(id).await
+    }
+
     /// A tenant's live issuing CA, creating and persisting it on first use.
     ///
     /// Read from the store at every call since 2026-10-06, never from

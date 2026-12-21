@@ -1,8 +1,8 @@
 {
   "tool": "https://github.com/virtee/tdx-measure",
-  "rev": "49655cd3e8187338c74d53f389fa78875d540a60",
-  "pin": "49655cd3e8187338c74d53f389fa78875d540a60",
-  "date": "2026-12-07",
+  "rev": "52d54366fb76fefb2bb0c1d32abde40d8f3c3639",
+  "pin": "52d54366fb76fefb2bb0c1d32abde40d8f3c3639",
+  "date": "2026-12-21",
   "machine": "WSL",
   "runs": [
     {

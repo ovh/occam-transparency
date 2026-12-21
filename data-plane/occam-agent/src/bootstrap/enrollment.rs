@@ -68,6 +68,21 @@
 //! restart. Until then it exited 1 and systemd enrolled it again about every
 //! 5 s for as long as the machine ran.
 //!
+//! # A certificate that expired: recovery by attestation (2026-12-21)
+//!
+//! On 2026-12-21 the ingress served an expired certificate for four hours and
+//! every agent's certificate expired meanwhile: the ingress then refuses the
+//! handshake, so the renewal over mTLS can never pass again, and the agents
+//! retried it for ever. [`EnrollmentClient::recover`] posts to the public
+//! `/v1/enroll`, no client certificate, with a fresh nonce and quote like any
+//! enrolment, and instead of the credential `enrolment_recovery`: the last
+//! certificate and a signature with its key, still in memory, over the binding
+//! the quote commits to (`occam_shared::enrolment_recovery`). Refused, the
+//! answer is `403 OCCAM_ERR_002`, never final here: the heartbeat loop stops,
+//! systemd restarts the agent, which enrols with its credential. A credential
+//! refusal (`OCCAM_ERR_018`, an older control plane that ignores the field)
+//! is not recorded as final on this route.
+//!
 //! # When the certificate is renewed
 //!
 //! From the certificate's own validity (`notAfter − notBefore`) on a
@@ -80,7 +95,7 @@ use std::time::{Duration, Instant};
 
 use occam_shared::enrolment_credential::Credential;
 use occam_shared::enrolment_nonce::NONCE_LEN;
-use occam_shared::types::{EnrolmentAuthorization, EnrollNonceResponse};
+use occam_shared::types::{EnrolmentAuthorization, EnrolmentRecovery, EnrollNonceResponse};
 use occam_shared::{EnrollRequest, EnrollResponse, MtlsIdentity};
 use p256::pkcs8::EncodePrivateKey;
 use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair, PKCS_ECDSA_P256_SHA256};
@@ -621,6 +636,40 @@ impl EnrollmentClient {
         }
     }
 
+    /// Recover this node's identity by attestation (2026-12-21): its
+    /// certificate expired (an outage longer than the certificate's life),
+    /// so neither the ingress nor the renewal over mTLS takes it any more.
+    /// `POST /v1/enroll` over the plain client, with the certificate the
+    /// cert store still holds and the proof of its key; the new identity
+    /// replaces it in the store on success, nothing restarted.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::enroll`]; [`Self::failure_is_transient`] tells an outage
+    /// (retried) from a refusal (the caller stops, and the restarted agent
+    /// enrols with its credential). No stored certificate is a refusal.
+    pub async fn recover(
+        &self,
+        config: &AgentConfig,
+        quote_engine: &dyn QuoteEngine,
+        cert_store: &CertStore,
+    ) -> Result<(Uuid, Uuid), occam_shared::AgentError> {
+        let (Some(cert_der), Some(private_key)) = (cert_store.cert_der().await, cert_store.private_key_der().await)
+        else {
+            self.failure_transient.store(false, Ordering::SeqCst);
+            return Err(occam_shared::AgentError::BootstrapFailed {
+                reason: "no stored certificate to recover with".to_owned(),
+            });
+        };
+        let material = RecoveryMaterial {
+            cert_der,
+            private_key: Zeroizing::new(private_key),
+        };
+        self.run(config, quote_engine, cert_store, Route::Recover(&material))
+            .await
+            .map_err(|failed| failed.error)
+    }
+
     /// One enrolment or renewal through `route`: keys, attempt, settlement,
     /// and the identity stored on success.
     async fn run(
@@ -700,7 +749,7 @@ impl EnrollmentClient {
 
     /// The proof of this guest's credential for one attempt, or `None` when
     /// it holds none or the route is the renewal (authenticated by its
-    /// certificate). Over the binding v2 - the same 32 bytes the quote
+    /// certificate) or a recovery (by its last certificate, 2026-12-21). Over the binding v2 - the same 32 bytes the quote
     /// commits to, through `occam_shared::enrolment_binding`, the one
     /// function - so it cannot be lifted onto another CSR, key or nonce.
     fn authorization(
@@ -709,7 +758,7 @@ impl EnrollmentClient {
         nonce: &[u8; NONCE_LEN],
         keys: &EnrolmentKeys,
     ) -> Option<EnrolmentAuthorization> {
-        if matches!(route, Route::Renew(_)) {
+        if matches!(route, Route::Renew(_) | Route::Recover(_)) {
             return None;
         }
         let credential = self.credential.as_ref()?;
@@ -724,6 +773,41 @@ impl EnrollmentClient {
             credential_id: credential.id(),
             signature: credential.authorize(&binding),
         })
+    }
+
+    /// The recovery proof of one attempt on [`Route::Recover`] (2026-12-21):
+    /// the last certificate and its key's signature over the same binding the
+    /// quote commits to, through `occam_shared::enrolment_recovery`, the one
+    /// function. `None` on any other route. A proof that cannot be made (the
+    /// key is not the certificate's) is a refusal: no retry makes it.
+    fn recovery(
+        route: Route<'_>,
+        nonce: &[u8; NONCE_LEN],
+        keys: &EnrolmentKeys,
+    ) -> Result<Option<EnrolmentRecovery>, AttemptFailed> {
+        let Route::Recover(material) = route else {
+            return Ok(None);
+        };
+        let binding = occam_shared::enrolment_binding::enrolment_binding_for(
+            nonce,
+            &keys.csr_der,
+            &keys.encryption_pubkey,
+            Some(&keys.xwing_pubkey),
+            Some(&keys.mlkem1024p384_pubkey),
+        );
+        let signature = occam_shared::enrolment_recovery::prove(&material.private_key, &material.cert_der, &binding)
+            .map_err(|e| AttemptFailed {
+                error: occam_shared::AgentError::BootstrapFailed {
+                    reason: format!("the recovery proof cannot be made with the stored certificate: {e}"),
+                },
+                delivery: Delivery::Refused,
+                route_missing: false,
+                rate_limited: false,
+            })?;
+        Ok(Some(EnrolmentRecovery {
+            certificate: material.cert_der.clone(),
+            signature,
+        }))
     }
 
     /// One attempt with `keys`: a nonce, a quote bound to it, a `POST` to
@@ -805,6 +889,9 @@ impl EnrollmentClient {
             // The tenant's credential, proved (2026-10-05): what admits this
             // enrolment into the tenant, which is the credential's.
             enrolment_authorization: self.authorization(route, &nonce, keys),
+            // The recovery by attestation, on `Route::Recover` only
+            // (2026-12-21).
+            enrolment_recovery: Self::recovery(route, &nonce, keys)?,
         };
 
         // Before the request leaves: the certificate's validity starts no
@@ -917,7 +1004,11 @@ impl EnrollmentClient {
             if let Some(refusal) = retired_policy_refusal(status, &body) {
                 *self.retired.lock().unwrap_or_else(PoisonError::into_inner) = Some(refusal);
             }
-            if let Some(refusal) = credential_refusal(status, &body) {
+            // Not on a recovery (2026-12-21): a control plane older than the
+            // field reads it as an enrolment without a credential and answers
+            // 018, and a restart then enrols with the credential this guest
+            // holds; taking that 018 as final would exit 79 for nothing.
+            if let Some(refusal) = credential_refusal(status, &body).filter(|_| !matches!(route, Route::Recover(_))) {
                 *self.credential_refused.lock().unwrap_or_else(PoisonError::into_inner) = Some(refusal);
             }
             if let Some(refusal) = revoked_node_refusal(status, &body) {
@@ -947,8 +1038,8 @@ impl EnrollmentClient {
 }
 
 /// Where an attempt is posted (2026-10-05): `POST /v1/enroll` with the plain
-/// client - a first enrolment, a reboot, a renewal's fallback - or
-/// `POST /v1/enroll/renew` with the mTLS client that presents the
+/// client - a first enrolment, a reboot, a renewal's fallback, a recovery -
+/// or `POST /v1/enroll/renew` with the mTLS client that presents the
 /// certificate being renewed.
 #[derive(Clone, Copy)]
 enum Route<'a> {
@@ -956,22 +1047,33 @@ enum Route<'a> {
     Enrol,
     /// `POST /v1/enroll/renew`, over this client.
     Renew(&'a reqwest::Client),
+    /// `POST /v1/enroll` with the plain client, presenting this expired
+    /// certificate and the proof of its key instead of the credential
+    /// (2026-12-21).
+    Recover(&'a RecoveryMaterial),
 }
 
 impl<'a> Route<'a> {
     const fn path(self) -> &'static str {
         match self {
-            Self::Enrol => "/v1/enroll",
+            Self::Enrol | Self::Recover(_) => "/v1/enroll",
             Self::Renew(_) => occam_shared::enrolment_credential::RENEWAL_PATH,
         }
     }
 
     const fn client(self, plain: &'a reqwest::Client) -> &'a reqwest::Client {
         match self {
-            Self::Enrol => plain,
+            Self::Enrol | Self::Recover(_) => plain,
             Self::Renew(mtls) => mtls,
         }
     }
+}
+
+/// What a recovery presents (2026-12-21): the last certificate and its key,
+/// copied out of the cert store for one attempt. The key is zeroized on drop.
+struct RecoveryMaterial {
+    cert_der: Vec<u8>,
+    private_key: Zeroizing<Vec<u8>>,
 }
 
 /// The nonce out of `POST /v1/enroll/nonce`'s answer, if it has the length
@@ -1174,6 +1276,7 @@ mod tests {
             bootstrap_token: None,
             enrolment_nonce: Some(vec![9; NONCE_LEN]),
             enrolment_authorization: None,
+            enrolment_recovery: None,
         };
         let v = serde_json::to_value(&req).expect("serialises");
         assert_eq!(v["enrolment_nonce"].as_array().map(Vec::len), Some(NONCE_LEN));
@@ -1362,6 +1465,7 @@ mod tests {
             bootstrap_token: None,
             enrolment_nonce: Some(vec![9; NONCE_LEN]),
             enrolment_authorization: None,
+            enrolment_recovery: None,
         }
     }
 

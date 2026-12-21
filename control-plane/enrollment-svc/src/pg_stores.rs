@@ -1184,6 +1184,26 @@ impl EnclaveStore for PgEnclaveStore {
         row.map(stored_credential).transpose()
     }
 
+    async fn recovery_certificate(
+        &self,
+        serial: &[u8],
+    ) -> Result<Option<crate::enrollment::RecoveryCertificate>, EnrollmentError> {
+        let row: Option<(Uuid, Uuid, Option<Uuid>, bool, bool)> = sqlx::query_as(RECOVERY_CERTIFICATE)
+            .bind(serial)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| EnrollmentError::DatabaseError(Box::new(e)))?;
+        Ok(row.map(|(enclave_id, tenant_id, issuer_ca_id, revoked, newest)| {
+            crate::enrollment::RecoveryCertificate {
+                enclave_id,
+                tenant_id,
+                issuer_ca_id,
+                revoked,
+                newest,
+            }
+        }))
+    }
+
     async fn admit_with_credential(
         &self,
         id: Uuid,
@@ -1278,6 +1298,16 @@ const AGENT_CERTIFICATE_INSERT: &str = "WITH issuer AS ( \
                             ORDER BY p.issued_at DESC LIMIT 1)), \
             issuer.id FROM issuer \
      WHERE $10::uuid IS NULL OR EXISTS (SELECT 1 FROM admitting)";
+
+/// A certificate presented for a recovery (R-AGENTRECOVER, 2026-12-21), by
+/// its serial: its enclave, tenant and CA row, whether it is revoked, and
+/// whether no certificate of its enclave was issued after it. `SELECT` on
+/// `agent_certificates` only. One bind, the serial.
+pub const RECOVERY_CERTIFICATE: &str = "SELECT c.enclave_id, c.tenant_id, c.issuer_ca_id, \
+     c.revoked_at IS NOT NULL, \
+     NOT EXISTS (SELECT 1 FROM agent_certificates n \
+                 WHERE n.enclave_id = c.enclave_id AND n.issued_at > c.issued_at) \
+     FROM agent_certificates c WHERE c.serial = $1";
 
 /// After [`AGENT_CERTIFICATE_INSERT`] recorded nothing for a certificate a
 /// credential admitted: is that credential revoked? One bind, its id.
@@ -5593,6 +5623,68 @@ mod db_role_tests {
             .record_agent_certificate(&a_certificate(4, &enclave, ca_id, None))
             .await
             .expect("a renewal of an enclave whose credential was revoked alone goes on");
+        pool.close().await;
+        db.drop().await;
+    }
+
+    /// R-AGENTRECOVER (2026-12-21), as `occam_enrollment`: the recovery's
+    /// read (`RECOVERY_CERTIFICATE`) names a certificate's enclave, tenant
+    /// and CA, says it the newest of its enclave until a later one is
+    /// recorded and revoked once revoked, and finds nothing for a serial
+    /// never recorded; a certificate issued by a recovery is recorded
+    /// `issued_via = 'recovery'`, which `v0005.sql`'s CHECK admits.
+    ///
+    /// To watch it fail: drop `NOT` from the newest test in
+    /// `RECOVERY_CERTIFICATE`, or `'recovery'` from `v0005.sql`.
+    #[tokio::test]
+    #[ignore = "pg_integration: needs OCCAM_TEST_DATABASE_URL (a superuser)"]
+    async fn pg_integration_r_agentrecover_the_recovery_reads_the_newest_unrevoked_certificate() {
+        let Some(url) = test_url() else { return };
+        let db = ScratchDb::new(&url).await;
+        let pool = db.pool_as(Service::EnrollmentSvc).await;
+        let kms: Arc<dyn KmsClient> = Arc::new(EncryptingMockKmsClient::new());
+        let (tenant_id, ca_id) = tenant_with_a_ca(&db, &pool).await;
+        let enclaves = PgEnclaveStore::new(pool.clone(), "GRA".to_owned(), Arc::clone(&kms));
+        let enclave = an_enclave(tenant_id, "node-recover");
+        enclaves.insert(&enclave).await.expect("an enclave");
+        enclaves
+            .record_agent_certificate(&a_certificate(1, &enclave, ca_id, None))
+            .await
+            .expect("a first certificate");
+        let first = enclaves.recovery_certificate(&[0x5C, 1]).await.expect("read").expect("found");
+        assert_eq!(
+            first,
+            crate::enrollment::RecoveryCertificate {
+                enclave_id: enclave.enclave_id,
+                tenant_id,
+                issuer_ca_id: Some(ca_id),
+                revoked: false,
+                newest: true,
+            }
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let mut recovered = a_certificate(2, &enclave, ca_id, None);
+        recovered.issued_via = crate::enrollment::IssuedVia::Recovery;
+        enclaves
+            .record_agent_certificate(&recovered)
+            .await
+            .expect("a certificate issued by a recovery, admitted by the CHECK");
+        let via: Option<String> = sqlx::query_scalar("SELECT issued_via FROM agent_certificates WHERE serial = $1")
+            .bind(vec![0x5C_u8, 2])
+            .fetch_one(&db.admin)
+            .await
+            .expect("the recovery's row");
+        assert_eq!(via.as_deref(), Some("recovery"));
+        let first = enclaves.recovery_certificate(&[0x5C, 1]).await.expect("read").expect("found");
+        assert!(!first.newest, "a superseded certificate read as the newest");
+        assert!(enclaves.recovery_certificate(&[0x5C, 2]).await.expect("read").expect("found").newest);
+        sqlx::query("UPDATE agent_certificates SET revoked_at = NOW(), revoke_reason = 'superseded', revoked_by = 'test' WHERE serial = $1")
+            .bind(vec![0x5C_u8, 2])
+            .execute(&db.admin)
+            .await
+            .expect("revoked");
+        assert!(enclaves.recovery_certificate(&[0x5C, 2]).await.expect("read").expect("found").revoked);
+        assert_eq!(enclaves.recovery_certificate(&[0x5C, 9]).await.expect("read"), None);
         pool.close().await;
         db.drop().await;
     }

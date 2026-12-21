@@ -492,6 +492,29 @@ pub struct EnrollRequest {
     /// with a reason (403 `OCCAM_ERR_018`), never refused by deserialisation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enrolment_authorization: Option<EnrolmentAuthorization>,
+    /// The recovery of an admitted node whose certificate expired
+    /// (R-AGENTRECOVER, 2026-12-21, [`crate::enrolment_recovery`]): its last
+    /// certificate and the proof of its key over the binding the quote
+    /// commits to, on `POST /v1/enroll` instead of a credential. Never with
+    /// `enrolment_authorization` or `bootstrap_token` (400).
+    ///
+    /// `Option`, with `serde(default)`, so that every request of before reads
+    /// as it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enrolment_recovery: Option<EnrolmentRecovery>,
+}
+
+/// A recovery presented (R-AGENTRECOVER, 2026-12-21): the certificate and the
+/// proof.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrolmentRecovery {
+    /// The agent's last certificate, DER, as this control plane issued it -
+    /// a JSON array of integers like every byte field of the enrolment API.
+    pub certificate: Vec<u8>,
+    /// ECDSA P-256 / SHA-256 with that certificate's key, DER, over
+    /// `enrolment_recovery::recovery_input(serial, enrolment_binding_for(nonce,
+    /// csr, encryption keys...))`.
+    pub signature: Vec<u8>,
 }
 
 /// An enrolment credential proved: which one, and the proof of possession.

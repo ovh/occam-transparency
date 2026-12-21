@@ -34,6 +34,17 @@
 //!   (AI-EVD-06), which this trigger never counts, and the weights key is
 //!   released only on GPU claims (release condition 13).
 //!
+//! - Once its certificate has expired (an outage longer than the
+//!   certificate's life: the incident of 2026-12-21), sends no heartbeat, no
+//!   attestation and no renewal over mTLS - the ingress refuses that
+//!   certificate at the handshake, as a transport error and not as a 401, so
+//!   until then the agent retried for ever and never restarted - and
+//!   recovers by attestation on the public route instead
+//!   ([`EnrollmentClient::recover`]), retried on the heartbeat's backoff while
+//!   the control plane is unreachable or answers 5xx or 429. Refused (another
+//!   4xx), it stops: the process exits 1, systemd restarts it, and it enrols
+//!   with its credential. The final exits (77, 79) are unchanged.
+//!
 //! SECURITY: The heartbeat carries the enclave status. If the CP responds
 //! with `ok: false`, the agent stops processing workloads immediately.
 
@@ -70,6 +81,20 @@ enum Renewal {
     /// (`OCCAM_ERR_018`). The agent stops; `main` exits with the status of
     /// whichever it was (77, or 79 for the two others).
     Final,
+}
+
+/// What a recovery by attestation came to (`HeartbeatLoop::recover`,
+/// 2026-12-21).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Recovery {
+    /// A new certificate is in the store: the loop goes on.
+    Recovered,
+    /// The control plane unreachable, a 5xx or a 429: retried on the
+    /// heartbeat's backoff, nothing else sent meanwhile.
+    Unavailable,
+    /// Refused: the agent stops (exit 1, or 77 or 79 for the final codes
+    /// `main` reads), and the restarted agent enrols with its credential.
+    Stop,
 }
 
 /// What an attestation came to (`HeartbeatLoop::run_attestation`).
@@ -501,6 +526,19 @@ impl HeartbeatLoop {
                 break;
             }
 
+            // Step 0 (2026-12-21): the certificate has expired. Nothing goes
+            // over mTLS any more - no renewal, no heartbeat, no attestation:
+            // the ingress refuses the certificate at the handshake, which
+            // reads as unreachable, so `identity_lost` never fired and the
+            // agent retried the mTLS renewal for ever. The recovery by
+            // attestation goes over the public route instead. Recovered, the
+            // heartbeat below resets the refusal counters on its success.
+            match self.after_expiry(&mut backoff_secs).await {
+                Some(Recovery::Unavailable) => continue,
+                Some(Recovery::Stop) => break,
+                Some(Recovery::Recovered) | None => {}
+            }
+
             // Step 1: Check certificate expiry. A renewal refused for good -
             // a retired policy, a refused credential - ends the agent
             // (2026-10-05); see `renew`.
@@ -614,17 +652,105 @@ impl HeartbeatLoop {
             }
 
             // Step 3: Sleep for the determined interval (or until shutdown).
-            let sleep_duration = Duration::from_secs(interval_secs);
-            tokio::select! {
-                () = tokio::time::sleep(sleep_duration) => {}
-                _ = self.shutdown_rx.changed() => {
-                    tracing::info!("Heartbeat loop interrupted by shutdown signal");
-                    break;
-                }
+            if self.sleep_or_stop(interval_secs).await {
+                break;
             }
         }
 
         tracing::info!("Heartbeat loop exiting");
+    }
+
+    /// Step 0 of the loop (2026-12-21): `None` while the certificate is
+    /// current; once it has expired, the recovery's outcome, with what it
+    /// implies done here. Recovered: the backoff reset. Unavailable: the
+    /// jittered backoff slept (or the shutdown heard, then `Stop`). Stop: the
+    /// identity cleared and the process told to stop.
+    async fn after_expiry(&mut self, backoff_secs: &mut u64) -> Option<Recovery> {
+        if !self.cert_store.holds_expired_identity().await {
+            return None;
+        }
+        match self.recover().await {
+            Recovery::Recovered => {
+                *backoff_secs = INITIAL_BACKOFF_SECS;
+                Some(Recovery::Recovered)
+            }
+            Recovery::Unavailable => {
+                let pause = jittered_backoff_secs(*backoff_secs, rand::random::<f64>());
+                *backoff_secs = (*backoff_secs * 2).min(MAX_BACKOFF_SECS);
+                if self.sleep_or_stop(pause).await {
+                    return Some(Recovery::Stop);
+                }
+                Some(Recovery::Unavailable)
+            }
+            Recovery::Stop => {
+                self.cert_store.clear().await;
+                let _ = self.shutdown_tx.send(true);
+                Some(Recovery::Stop)
+            }
+        }
+    }
+
+    /// Sleep `secs`, or until the shutdown signal: whether it came.
+    async fn sleep_or_stop(&mut self, secs: u64) -> bool {
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_secs(secs)) => false,
+            _ = self.shutdown_rx.changed() => {
+                tracing::info!("Heartbeat loop interrupted by shutdown signal");
+                true
+            }
+        }
+    }
+
+    /// Recover the identity by attestation once the certificate has expired
+    /// (2026-12-21): `POST /v1/enroll` on the public route, the expired
+    /// certificate and the proof of its key instead of the credential
+    /// ([`EnrollmentClient::recover`]).
+    ///
+    /// Recovered, the new identity is in the store and the loop goes on, no
+    /// restart. Unreachable, a 5xx or a 429: tried again on the backoff.
+    /// Refused under a retired policy or as a revoked node: stop, `main`
+    /// exiting 77 or 79 as for a renewal. Any other refusal: stop, exit 1,
+    /// and the restarted agent enrols with its credential (the way back the
+    /// incident lacked when the credential itself was valid).
+    async fn recover(&self) -> Recovery {
+        tracing::warn!(
+            "The certificate has expired: recovering by attestation over the public route \
+             (POST /v1/enroll), not over mTLS"
+        );
+        match self
+            .enrollment_client
+            .recover(&self.config, self.quote_engine.as_ref(), &self.cert_store)
+            .await
+        {
+            Ok((enclave_id, tenant_id)) => {
+                tracing::info!(
+                    enclave_id = %enclave_id,
+                    tenant_id = %tenant_id,
+                    "recovered by attestation"
+                );
+                Recovery::Recovered
+            }
+            Err(e) => {
+                if let Some(refusal) = self.enrollment_client.policy_retired() {
+                    tracing::error!(error = %e, refusal = %refusal, "The recovery was refused: the policy that governs this enclave is retired. Stopping, not to be restarted.");
+                    return Recovery::Stop;
+                }
+                if let Some(answer) = self.enrollment_client.node_revoked() {
+                    tracing::error!(error = %e, answer = %answer, "The recovery was refused: this node was revoked (OCCAM_ERR_010). Stopping, not to be restarted.");
+                    return Recovery::Stop;
+                }
+                if self.enrollment_client.failure_is_transient() {
+                    tracing::warn!(error = %e, "The recovery did not reach a decision (unreachable, 5xx or 429): retrying on the backoff");
+                    return Recovery::Unavailable;
+                }
+                tracing::error!(
+                    error = %e,
+                    "The control plane refused the recovery by attestation: stopping, so that the \
+                     agent restarts and enrols with its enrolment credential"
+                );
+                Recovery::Stop
+            }
+        }
     }
 
     /// Renew the certificate before it expires.
@@ -1114,6 +1240,168 @@ mod tests {
         (looped, probe)
     }
 
+    // ---- Recovery by attestation (2026-12-21) ----
+
+    /// A real P-256 certificate and its key (PKCS#8), as an enrolment leaves
+    /// them in the store.
+    fn a_certificate_and_key() -> (Vec<u8>, Vec<u8>) {
+        let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("P-256 keypair");
+        let cert = rcgen::CertificateParams::new(vec!["node".to_owned()])
+            .expect("params")
+            .self_signed(&kp)
+            .expect("self-signed");
+        (cert.der().to_vec(), kp.serialize_der())
+    }
+
+    /// A loop holding a certificate past its validity, `mtls` its client for
+    /// what goes over mTLS (heartbeats, renewals), the plain enrolment client
+    /// on `stub`; and the certificate held.
+    async fn expired_loop(stub: &Stub, mtls: reqwest::Client) -> (HeartbeatLoop, watch::Receiver<bool>, Vec<u8>) {
+        let config = Arc::new(crate::test_http::agent_config(&stub.url));
+        let plain = reqwest::Client::new();
+        let (tx, rx) = watch::channel(false);
+        let probe = tx.subscribe();
+        let engine: Arc<dyn QuoteEngine> =
+            Arc::new(crate::quote_engine::MockQuoteEngine::new(occam_shared::TeeType::SevSnp));
+        let (cert_der, key) = a_certificate_and_key();
+        let cert_store = Arc::new(CertStore::new());
+        cert_store
+            .store(crate::bootstrap::cert_store::StoredIdentity {
+                identity: occam_shared::MtlsIdentity {
+                    cert_der: cert_der.clone(),
+                    private_key: key,
+                    encryption_private_key: None,
+                    encryption_xwing_seed: None,
+                    encryption_mlkem1024p384_seed: None,
+                },
+                enclave_id: uuid::Uuid::new_v4(),
+                ca_chain_pem: Vec::new(),
+                issued_at: std::time::Instant::now(),
+                validity: Duration::ZERO,
+            })
+            .await;
+        assert!(cert_store.holds_expired_identity().await);
+        let looped = HeartbeatLoop::new(
+            config,
+            cert_store,
+            Arc::new(EnrollmentClient::with_client(plain.clone(), &stub.url)),
+            engine,
+            Arc::new(AttestationClient::new(mtls.clone(), &stub.url)),
+            mtls,
+            rx,
+            tx,
+        );
+        (looped, probe, cert_der)
+    }
+
+    /// A client whose every request fails to connect: the mTLS route as the
+    /// ingress leaves it to an expired client certificate, a transport error.
+    fn unreachable_client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all("http://127.0.0.1:9").expect("a proxy"))
+            .build()
+            .expect("a client")
+    }
+
+    /// What `/v1/enroll` answers a recovery that passes: a new certificate.
+    fn recovered_answer() -> String {
+        serde_json::to_string(&occam_shared::EnrollResponse {
+            enclave_id: uuid::Uuid::new_v4(),
+            tenant_id: uuid::Uuid::new_v4(),
+            certificate: a_certificate_and_key().0,
+            ca_cert: Vec::new(),
+            cert_ttl: 14_400,
+        })
+        .expect("serialises")
+    }
+
+    /// The production finding of 2026-12-21: the certificate expired and the
+    /// mTLS route fails as a transport error, never a 401. The loop recovers
+    /// on the public route - one `/v1/enroll` carrying the expired
+    /// certificate and a proof of its key over the binding the request's
+    /// quote commits to, no credential - stores the new identity and goes on,
+    /// not stopped.
+    #[tokio::test]
+    async fn r_agentrecover_an_expired_certificate_recovers_on_the_public_route_when_mtls_is_unreachable() {
+        let stub = control_plane("200 OK", recovered_answer()).await;
+        let (mut looped, stop, held) = expired_loop(&stub, unreachable_client()).await;
+        run_for(&mut looped, &stop, 4).await;
+        assert_eq!(stub.asked().iter().filter(|p| *p == "/v1/enroll").count(), 1, "{:?}", stub.asked());
+        let body = stub.body_of("/v1/enroll").expect("the recovery's body");
+        assert!(body.get("enrolment_authorization").is_none(), "a credential was sent: {body}");
+        let bytes = |v: &serde_json::Value| -> Vec<u8> { serde_json::from_value(v.clone()).expect("bytes") };
+        let recovery = &body["enrolment_recovery"];
+        assert_eq!(bytes(&recovery["certificate"]), held, "not the expired certificate");
+        let nonce: [u8; 32] = bytes(&body["enrolment_nonce"]).try_into().expect("32 bytes");
+        let binding = occam_shared::enrolment_binding::enrolment_binding_for(
+            &nonce,
+            &bytes(&body["csr"]),
+            &bytes(&body["encryption_pubkey"]),
+            Some(&bytes(&body["encryption_pubkey_xwing"])),
+            Some(&bytes(&body["encryption_pubkey_mlkem1024p384"])),
+        );
+        occam_shared::enrolment_recovery::verify(&held, &bytes(&recovery["signature"]), &binding)
+            .expect("the proof verifies over the request's binding");
+        assert!(looped.cert_store.has_valid_identity().await, "the recovered identity is not in the store");
+        assert_ne!(looped.cert_store.cert_der().await, Some(held));
+    }
+
+    /// With the mTLS route answering, still nothing goes over it once the
+    /// certificate has expired: no renewal, no heartbeat before the recovery.
+    #[tokio::test]
+    async fn r_agentrecover_an_expired_certificate_sends_nothing_over_mtls_before_recovering() {
+        let stub = control_plane("200 OK", recovered_answer()).await;
+        let (mut looped, stop, _held) = expired_loop(&stub, reqwest::Client::new()).await;
+        run_for(&mut looped, &stop, 2).await;
+        let asked = stub.asked();
+        assert_eq!(asked.get(..2), Some(&["/v1/enroll/nonce".to_owned(), "/v1/enroll".to_owned()][..]), "{asked:?}");
+        assert!(!asked.iter().any(|p| p == "/v1/enroll/renew"), "{asked:?}");
+    }
+
+    /// A refused recovery (403 `OCCAM_ERR_002`, the service's answer) stops
+    /// the agent - the identity cleared, the process told to stop - and is
+    /// not final: no credential refusal recorded, so `main` exits 1 and the
+    /// restarted agent enrols with its credential. An `OCCAM_ERR_018` (a
+    /// control plane older than the field) is not taken as final either.
+    #[tokio::test]
+    async fn r_agentrecover_a_refused_recovery_stops_the_agent_for_a_restart() {
+        for (code, message) in [
+            (OccamErrorCode::CertExpiredOrRevoked, "recovery refused: enrol with the enrolment credential"),
+            (OccamErrorCode::EnrolmentCredentialRefused, "Enrolment not authorised"),
+        ] {
+            let stub = control_plane("403 Forbidden", service_body(code, message)).await;
+            let (mut looped, stop, _held) = expired_loop(&stub, unreachable_client()).await;
+            tokio::time::timeout(Duration::from_secs(20), looped.run())
+                .await
+                .expect("the loop went on after a refused recovery");
+            assert!(*stop.borrow(), "{code}: the loop ended without stopping the process");
+            assert!(looped.cert_store.enclave_id().await.is_none(), "{code}: the identity was kept");
+            assert_eq!(looped.enrollment_client.credential_refused(), None, "{code}: taken as final (exit 79)");
+            assert_eq!(looped.enrollment_client.node_revoked(), None, "{code}");
+            assert_eq!(looped.enrollment_client.policy_retired(), None, "{code}");
+            assert_eq!(stub.asked().iter().filter(|p| *p == "/v1/enroll").count(), 1, "{:?}", stub.asked());
+        }
+    }
+
+    /// A recovery the control plane could not decide (503) is retried on the
+    /// backoff, the agent not stopped.
+    #[tokio::test]
+    async fn r_agentrecover_an_unanswered_recovery_is_retried() {
+        let stub = control_plane(
+            "503 Service Unavailable",
+            service_body(OccamErrorCode::KmsUnavailable, "Service temporarily unavailable"),
+        )
+        .await;
+        let (mut looped, stop, _held) = expired_loop(&stub, unreachable_client()).await;
+        run_for(&mut looped, &stop, 6).await;
+        assert!(
+            stub.asked().iter().filter(|p| *p == "/v1/enroll").count() >= 2,
+            "the recovery was not retried: {:?}",
+            stub.asked()
+        );
+        assert!(looped.cert_store.holds_expired_identity().await);
+    }
+
     /// The control plane's routes for a renewal, the enrolment answered
     /// `status` with `body`; no heartbeat route, so a heartbeat is a 404.
     async fn control_plane(status: &'static str, body: String) -> Stub {
@@ -1440,6 +1728,11 @@ mod tests {
             run.matches("interval_secs = jittered_backoff_secs(backoff_secs, rand::random::<f64>());").count(),
             2,
             "the 401 and the unreachable branches"
+        );
+        assert_eq!(
+            run.matches("let pause = jittered_backoff_secs(*backoff_secs, rand::random::<f64>());").count(),
+            1,
+            "the recovery's unavailable branch (2026-12-21)"
         );
         assert!(!run.contains("interval_secs = backoff_secs;"), "a pause not jittered");
     }

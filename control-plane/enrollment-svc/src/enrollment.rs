@@ -37,6 +37,7 @@ use zeroize::Zeroizing;
 use occam_shared::audit_client::{AuditClient, AuditEntry, AuditUnavailable};
 use occam_shared::enrolment_credential::{self, Refusal, StoredCredential};
 use occam_shared::enrolment_nonce;
+use occam_shared::enrolment_recovery::{self, PresentedCertificate, RecoveryRefusal};
 use occam_shared::errors::EnrollmentError;
 use occam_shared::kms_client::KmsClient;
 use occam_shared::types::{
@@ -805,6 +806,10 @@ pub enum IssuedVia {
     Legacy,
     /// Auto-provisioning with an operator's bootstrap token.
     BootstrapToken,
+    /// `POST /v1/enroll` with `enrolment_recovery` (R-AGENTRECOVER,
+    /// 2026-12-21): authenticated by the node's last certificate, expired,
+    /// and the proof of its key, beside the quote.
+    Recovery,
 }
 
 impl IssuedVia {
@@ -816,6 +821,7 @@ impl IssuedVia {
             Self::RenewalMtls => "renewal_mtls",
             Self::Legacy => "legacy",
             Self::BootstrapToken => "bootstrap_token",
+            Self::Recovery => "recovery",
         }
     }
 }
@@ -845,6 +851,23 @@ pub struct RenewalIdentity {
     pub enclave_id: Uuid,
     /// Its tenant.
     pub tenant_id: Uuid,
+}
+
+/// A certificate presented for a recovery, as `agent_certificates` holds it
+/// (R-AGENTRECOVER, 2026-12-21): [`EnclaveStore::recovery_certificate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecoveryCertificate {
+    /// The enclave it was issued to.
+    pub enclave_id: Uuid,
+    /// Its tenant.
+    pub tenant_id: Uuid,
+    /// The `pki_certificates` row of the CA that signed it; `None` for a
+    /// certificate recorded before the column, which recovers nothing.
+    pub issuer_ca_id: Option<Uuid>,
+    /// Revoked (superseded, by an administrator, by a compromise rotation).
+    pub revoked: bool,
+    /// No certificate of its enclave was issued after it.
+    pub newest: bool,
 }
 
 /// Persistence layer for enclave records.
@@ -1153,6 +1176,18 @@ pub trait EnclaveStore: Send + Sync {
         id: Uuid,
         node_id: &str,
     ) -> Result<CredentialAdmission, EnrollmentError>;
+
+    /// The certificate `serial`, as a recovery reads it (R-AGENTRECOVER,
+    /// 2026-12-21): its enclave and tenant, the CA it was recorded under,
+    /// whether it is revoked and whether it is its enclave's newest. `None`
+    /// when no certificate has that serial. `SELECT` on `agent_certificates`
+    /// only.
+    ///
+    /// # Errors
+    ///
+    /// [`EnrollmentError::DatabaseError`] on persistence failure; the
+    /// recovery is then refused (503) and retried.
+    async fn recovery_certificate(&self, serial: &[u8]) -> Result<Option<RecoveryCertificate>, EnrollmentError>;
 }
 
 // ---------------------------------------------------------------------------
@@ -1421,6 +1456,15 @@ impl InMemoryEnclaveStore {
             rec.status = EnclaveStatus::Revoked;
         }
         drop(guard);
+    }
+
+    /// Revoke a certificate by its serial, as `POST /pki/certificates/{serial}/
+    /// revoke` does (R-AGENTRECOVER's tests).
+    pub async fn revoke_certificate(&self, serial: &[u8]) {
+        self.revoked
+            .write()
+            .await
+            .push((serial.to_vec(), "admin_revoked".to_owned(), "test".to_owned()));
     }
 
     /// Register an enrolment credential, as `POST /enrolment-credentials`
@@ -1777,6 +1821,30 @@ impl EnclaveStore for InMemoryEnclaveStore {
         nodes.push(node_id.to_owned());
         drop(guard);
         Ok(CredentialAdmission::Admitted { first: true })
+    }
+
+    /// Mirrors the SQL: newest is the last recorded of its enclave (the
+    /// vector is in issue order), revoked is on the revoked list.
+    async fn recovery_certificate(&self, serial: &[u8]) -> Result<Option<RecoveryCertificate>, EnrollmentError> {
+        let certificates = self.certificates.read().await;
+        let Some(found) = certificates.iter().find(|c| c.serial == serial) else {
+            return Ok(None);
+        };
+        let newest = certificates
+            .iter()
+            .rev()
+            .find(|c| c.enclave_id == found.enclave_id)
+            .is_some_and(|last| last.serial == serial);
+        let (enclave_id, tenant_id, issuer_ca_id) = (found.enclave_id, found.tenant_id, found.issuer_ca_id);
+        drop(certificates);
+        let revoked = self.revoked.read().await.iter().any(|(s, _, _)| s == serial);
+        Ok(Some(RecoveryCertificate {
+            enclave_id,
+            tenant_id,
+            issuer_ca_id: Some(issuer_ca_id),
+            revoked,
+            newest,
+        }))
     }
 }
 
@@ -2993,6 +3061,11 @@ where
         explicit_tenant_id: Option<Uuid>,
         req: &EnrollRequest,
     ) -> Result<EnrollResponse, EnrollmentError> {
+        // A recovery by attestation (R-AGENTRECOVER, 2026-12-21) is its own
+        // path: no credential, no header, no auto-provisioning.
+        if let Some(recovery) = req.enrolment_recovery.as_ref() {
+            return self.recover(req, recovery).await;
+        }
         let request_id = Uuid::new_v4();
 
         tracing::info!(
@@ -3169,6 +3242,10 @@ where
             tenant_id = %identity.tenant_id,
             "Renewal over mTLS received"
         );
+        // A recovery is sent on the public route only (R-AGENTRECOVER).
+        if req.enrolment_recovery.is_some() {
+            return Err(EnrollmentError::RecoveryNotAlone);
+        }
         let (verified, _binding) = self.verified_request(req, request_id).await?;
         let node_id = derive_node_id(
             &req.node_id,
@@ -3206,6 +3283,195 @@ where
             },
         )
         .await
+    }
+
+    /// Recover an admitted node whose certificate expired, by attestation
+    /// (R-AGENTRECOVER, 2026-12-21; `occam_shared::enrolment_recovery`).
+    ///
+    /// The incident of 2026-12-21: an expired certificate on the ingress for
+    /// four hours, every agent's 4-hour certificate expired meanwhile, and
+    /// the renewal over mTLS then impossible. The node presents its last
+    /// certificate on the public route and proves its key over the binding
+    /// the quote commits to.
+    ///
+    /// The order: the request's cheap checks, then the proof (pure
+    /// cryptography, unaudited, before verifier-svc is asked, as a
+    /// credential's is since M-4: a caller without the certificate's key
+    /// costs no quote verification); the nonce spent and the quote verified;
+    /// then the certificate as recorded (on file, signed by its CA row,
+    /// unrevoked, its enclave's newest, within the window) and the enclave
+    /// the quote derives, each refusal audited; then every gate a renewal
+    /// faces ([`Self::admit_and_issue`], `renewal_of` the certificate's
+    /// enclave), recorded `issued_via = 'recovery'`.
+    ///
+    /// # Errors
+    ///
+    /// [`EnrollmentError::RecoveryNotAlone`] with a credential or a token
+    /// beside it; [`EnrollmentError::RecoveryRefused`] for the certificate
+    /// or the enclave; the variants of [`Self::renew`] otherwise.
+    async fn recover(
+        &self,
+        req: &EnrollRequest,
+        recovery: &occam_shared::types::EnrolmentRecovery,
+    ) -> Result<EnrollResponse, EnrollmentError> {
+        let request_id = Uuid::new_v4();
+        tracing::info!(
+            request_id = %request_id,
+            node_id = %req.node_id,
+            tee_type = %req.tee_type,
+            "Enrolment recovery received"
+        );
+        if req.enrolment_authorization.is_some() || req.bootstrap_token.is_some() {
+            return Err(EnrollmentError::RecoveryNotAlone);
+        }
+        let checked = self.checked_request(req, request_id)?;
+        let presented = enrolment_recovery::verify(&recovery.certificate, &recovery.signature, &checked.binding)
+            .map_err(|refusal| {
+                tracing::warn!(
+                    request_id = %request_id,
+                    node_id = %req.node_id,
+                    cause = refusal.cause(),
+                    "Enrolment recovery refused on its proof before the quote is verified (not audited)"
+                );
+                EnrollmentError::RecoveryRefused { cause: refusal.cause() }
+            })?;
+        let verified = self.verified_checked(req, &checked, request_id).await?;
+        let node_id = derive_node_id(&req.node_id, req.tee_type, &verified.mrenclave, &verified.mrsigner);
+        let enclave = self
+            .recovered_enclave(&presented, &recovery.certificate, &node_id, request_id)
+            .await?;
+        tracing::info!(
+            request_id = %request_id,
+            enclave_id = %enclave.enclave_id,
+            tenant_id = %enclave.tenant_id,
+            "Enrolment recovery: the certificate and the quote are this enclave's"
+        );
+        self.admit_and_issue(
+            req,
+            Admission {
+                request_id,
+                tenant_id: enclave.tenant_id,
+                node_id,
+                verified,
+                credential: None,
+                via: IssuedVia::Recovery,
+                renewal_of: Some(enclave.enclave_id),
+            },
+        )
+        .await
+    }
+
+    /// The enclave a recovery's certificate names, once the certificate as
+    /// recorded admits it and the quote derives it: a revoked enclave is
+    /// refused as revoked (`OCCAM_ERR_010`, final for the agent as at a
+    /// renewal), anything else refused audited.
+    async fn recovered_enclave(
+        &self,
+        presented: &PresentedCertificate,
+        cert_der: &[u8],
+        node_id: &str,
+        request_id: Uuid,
+    ) -> Result<EnclaveRecord, EnrollmentError> {
+        let serial = presented.serial.as_slice();
+        let Some(row) = self.enclave_store.recovery_certificate(serial).await? else {
+            return Err(self
+                .refuse_recovery(None, None, node_id, serial, RecoveryRefusal::UnknownSerial, request_id)
+                .await);
+        };
+        if let Some(refusal) = self.recovery_refusal(&row, presented, cert_der).await? {
+            return Err(self
+                .refuse_recovery(Some(row.tenant_id), Some(row.enclave_id), node_id, serial, refusal, request_id)
+                .await);
+        }
+        match self.enclave_store.find_by_id(row.enclave_id).await? {
+            Some(e) if e.status == EnclaveStatus::Revoked => Err(EnrollmentError::EnclaveRevoked {
+                enclave_id: e.enclave_id,
+            }),
+            Some(e) if e.tenant_id == row.tenant_id && e.node_id == node_id => Ok(e),
+            _ => Err(self
+                .refuse_recovery(
+                    Some(row.tenant_id),
+                    Some(row.enclave_id),
+                    node_id,
+                    serial,
+                    RecoveryRefusal::NotThisEnclave,
+                    request_id,
+                )
+                .await),
+        }
+    }
+
+    /// What refuses a recorded certificate for a recovery, in this order:
+    /// not signed by the tenant CA row it was recorded under, revoked, not
+    /// its enclave's newest, expired more than the window ago.
+    async fn recovery_refusal(
+        &self,
+        row: &RecoveryCertificate,
+        presented: &PresentedCertificate,
+        cert_der: &[u8],
+    ) -> Result<Option<RecoveryRefusal>, EnrollmentError> {
+        let issuer = match row.issuer_ca_id {
+            Some(id) => self
+                .pki
+                .ca_by_id(id)
+                .await
+                .map_err(|e| EnrollmentError::DatabaseError(Box::new(e)))?,
+            None => None,
+        };
+        let issued_here = issuer.is_some_and(|ca| {
+            ca.tenant_id == Some(row.tenant_id) && occam_shared::x509::issued_by(cert_der, &ca.cert_der)
+        });
+        Ok(if !issued_here {
+            Some(RecoveryRefusal::Issuer)
+        } else if row.revoked {
+            Some(RecoveryRefusal::Revoked)
+        } else if !row.newest {
+            Some(RecoveryRefusal::NotNewest)
+        } else {
+            enrolment_recovery::window_refusal(presented.not_after_unix, Utc::now().timestamp())
+        })
+    }
+
+    /// Refuse a recovery, audited like the other enrolment refusals
+    /// (`EnrollmentRejected`, the cause and the serial in the details), filed
+    /// under the certificate's tenant, or the system tenant for a serial no
+    /// row names. Answered with one message whatever the cause; unrecorded,
+    /// 503 `AuditUnavailable` instead.
+    async fn refuse_recovery(
+        &self,
+        tenant_id: Option<Uuid>,
+        enclave_id: Option<Uuid>,
+        node_id: &str,
+        serial: &[u8],
+        refusal: RecoveryRefusal,
+        request_id: Uuid,
+    ) -> EnrollmentError {
+        let serial = hex::encode(serial);
+        tracing::warn!(
+            request_id = %request_id,
+            tenant_id = ?tenant_id,
+            enclave_id = ?enclave_id,
+            node_id = %node_id,
+            serial = %serial,
+            cause = refusal.cause(),
+            "Enrolment recovery refused"
+        );
+        if self
+            .audit_client
+            .require(AuditEntry {
+                tenant_id: tenant_id.unwrap_or(occam_shared::SYSTEM_TENANT_ID),
+                actor: ActorType::Agent,
+                actor_id: node_id.to_owned(),
+                action: AuditAction::EnrollmentRejected,
+                enclave_id,
+                details_plaintext: format!("enrolment_recovery: {} serial={serial}", refusal.cause()).into_bytes(),
+            })
+            .await
+            .is_err()
+        {
+            return audit_unavailable();
+        }
+        EnrollmentError::RecoveryRefused { cause: refusal.cause() }
     }
 
     /// Every gate after the tenant is known, then the issue: step 2b (a
@@ -3927,6 +4193,7 @@ mod tests {
             bootstrap_token: None,
             enrolment_nonce: Some(fresh_enrolment_nonce()),
             enrolment_authorization: None,
+            enrolment_recovery: None,
         };
 
         (req, mrenclave)
@@ -4337,6 +4604,7 @@ mod tests {
             bootstrap_token: None,
             enrolment_nonce: Some(fresh_enrolment_nonce()),
             enrolment_authorization: None,
+            enrolment_recovery: None,
         };
 
         let err = svc.enroll(Some(tenant_id), &fresh(&req)).await.unwrap_err();
@@ -4663,6 +4931,9 @@ mod tests {
             node_id: &str,
         ) -> Result<CredentialAdmission, EnrollmentError> {
             self.inner.admit_with_credential(id, node_id).await
+        }
+        async fn recovery_certificate(&self, serial: &[u8]) -> Result<Option<RecoveryCertificate>, EnrollmentError> {
+            self.inner.recovery_certificate(serial).await
         }
     }
 
@@ -6678,5 +6949,261 @@ mod tests {
             "the re-issue carried another CA's chain than the one that signed it"
         );
         assert_ne!(again.ca_cert, first.ca_cert);
+    }
+
+    // -----------------------------------------------------------------------
+    // R-AGENTRECOVER (2026-12-21): recovery by attestation.
+    // -----------------------------------------------------------------------
+
+    /// A CSR for a key the test keeps, and that key as the agent holds it
+    /// (PKCS#8 DER).
+    fn kept_key_csr() -> (Vec<u8>, Vec<u8>) {
+        let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("P-256 keypair");
+        let csr = rcgen::CertificateParams::new(vec!["node-under-test".to_string()])
+            .expect("certificate params")
+            .serialize_request(&kp)
+            .expect("PKCS#10 request")
+            .der()
+            .to_vec();
+        (kp.serialize_der(), csr)
+    }
+
+    /// `req` on a fresh nonce with a new CSR, presenting `certificate` and the
+    /// proof of `key` over the request's binding, as the agent's
+    /// `Route::Recover` builds it.
+    fn recovering(req: &EnrollRequest, key: &[u8], certificate: &[u8]) -> EnrollRequest {
+        let mut r = fresh(req);
+        r.csr = kept_key_csr().1;
+        r.enrolment_authorization = None;
+        let nonce: [u8; occam_shared::enrolment_nonce::NONCE_LEN] =
+            r.enrolment_nonce.clone().expect("a nonce").try_into().expect("32 bytes");
+        let binding = occam_shared::enrolment_binding::enrolment_binding_for(
+            &nonce,
+            &r.csr,
+            r.encryption_pubkey.as_deref().unwrap_or_default(),
+            r.encryption_pubkey_xwing.as_deref(),
+            r.encryption_pubkey_mlkem1024p384.as_deref(),
+        );
+        r.enrolment_recovery = Some(occam_shared::types::EnrolmentRecovery {
+            certificate: certificate.to_vec(),
+            signature: enrolment_recovery::prove(key, certificate, &binding).expect("proves"),
+        });
+        r
+    }
+
+    /// An enrolled node of a tenant that now requires a credential, the key
+    /// of its certificate, and that certificate.
+    #[allow(clippy::type_complexity)]
+    async fn enrolled_for_recovery() -> (
+        EnrollmentService<
+            MockKmsClient,
+            MockQuoteVerifier,
+            InMemoryMrenclaveRegistry,
+            InMemoryEnclaveStore,
+            InMemoryTenantStore,
+            InMemoryDefaultPolicyCreator,
+        >,
+        Arc<InMemoryMrenclaveRegistry>,
+        Arc<InMemoryEnclaveStore>,
+        (Uuid, EnrollRequest, Measurement, Vec<u8>, EnrollResponse),
+    ) {
+        let (svc, registry, store, tenant_store) = make_service();
+        let tenant_id = create_tenant(&tenant_store).await;
+        let (mut req, mrenclave) = make_request();
+        registry.add(tenant_id, mrenclave.clone()).await.unwrap();
+        let (key, csr) = kept_key_csr();
+        req.csr = csr;
+        let enrolled = svc.enroll(Some(tenant_id), &fresh(&req)).await.expect("enrolled");
+        // Its tenant requires a credential since: a recovery needs none.
+        tenant_store.require_credential(tenant_id).await;
+        (svc, registry, store, (tenant_id, req, mrenclave, key, enrolled))
+    }
+
+    fn recovery_cause(err: &EnrollmentError) -> &'static str {
+        match err {
+            EnrollmentError::RecoveryRefused { cause } => cause,
+            other => panic!("not a recovery refusal: {other:?}"),
+        }
+    }
+
+    /// A node presenting its last certificate and the proof of its key is
+    /// re-issued a certificate for the same enclave, recorded `recovery`,
+    /// with no credential and no header, into a tenant that requires one.
+    #[tokio::test]
+    async fn r_agentrecover_a_node_recovers_with_its_last_certificate() {
+        let (svc, _registry, store, (tenant_id, req, _m, key, enrolled)) = enrolled_for_recovery().await;
+        let recovered = svc
+            .enroll(None, &recovering(&req, &key, &enrolled.certificate))
+            .await
+            .expect("recovered");
+        assert_eq!(recovered.enclave_id, enrolled.enclave_id);
+        assert_eq!(recovered.tenant_id, tenant_id);
+        let certs = store.certificates().await;
+        assert_eq!(certs.len(), 2);
+        assert_eq!(certs[1].issued_via, IssuedVia::Recovery);
+        assert_eq!(certs[1].enclave_id, enrolled.enclave_id);
+        assert_eq!(IssuedVia::Recovery.as_str(), "recovery");
+    }
+
+    /// The certificate as recorded: revoked, or no longer its enclave's
+    /// newest, it recovers nothing; and the answer is 403 `OCCAM_ERR_002`,
+    /// never the credential's `OCCAM_ERR_018`, which the agent takes as final.
+    #[tokio::test]
+    async fn r_agentrecover_a_revoked_or_superseded_certificate_recovers_nothing() {
+        let (svc, _registry, _store, (tenant_id, req, _m, key, enrolled)) = enrolled_for_recovery().await;
+
+        // Superseded: a renewal issued a newer certificate.
+        let identity = RenewalIdentity { enclave_id: enrolled.enclave_id, tenant_id };
+        svc.renew(identity, &fresh(&req)).await.expect("renewed");
+        let err = svc
+            .enroll(None, &recovering(&req, &key, &enrolled.certificate))
+            .await
+            .expect_err("an older certificate recovered");
+        assert_eq!(recovery_cause(&err), "not_newest");
+        assert_eq!(response_code(&err), OccamErrorCode::CertExpiredOrRevoked);
+
+        // Revoked.
+        let (svc, _registry, store, (_t, req, _m, key, enrolled)) = enrolled_for_recovery().await;
+        store.revoke_certificate(&store.certificates().await[0].serial).await;
+        let err = svc
+            .enroll(None, &recovering(&req, &key, &enrolled.certificate))
+            .await
+            .expect_err("a revoked certificate recovered");
+        assert_eq!(recovery_cause(&err), "revoked");
+        assert_eq!(store.certificates().await.len(), 1, "a certificate was issued");
+    }
+
+    /// A proof over another binding (another CSR than the one sent) is
+    /// refused before the quote, and the nonce is not spent; a proof by
+    /// another key than the certificate's is not even made.
+    #[tokio::test]
+    async fn r_agentrecover_a_proof_over_another_binding_is_refused_before_the_quote() {
+        let (svc, _registry, store, (_t, req, _m, key, enrolled)) = enrolled_for_recovery().await;
+        let good = recovering(&req, &key, &enrolled.certificate);
+        let mut lifted = good.clone();
+        lifted.csr = kept_key_csr().1;
+        let err = svc.enroll(None, &lifted).await.expect_err("a lifted proof recovered");
+        assert_eq!(recovery_cause(&err), "signature");
+        assert_eq!(store.certificates().await.len(), 1);
+        // The nonce was not spent: the right request on it recovers.
+        svc.enroll(None, &good).await.expect("the nonce was spent by the refusal");
+        let (other_key, _) = kept_key_csr();
+        assert_eq!(
+            enrolment_recovery::prove(&other_key, &enrolled.certificate, &[0; 32]),
+            Err(RecoveryRefusal::Key)
+        );
+    }
+
+    /// A certificate another control plane issued: its serial is unknown
+    /// here; and one whose serial is on file but not signed by the CA row it
+    /// was recorded under is refused as such.
+    #[tokio::test]
+    async fn r_agentrecover_a_certificate_not_issued_here_recovers_nothing() {
+        use x509_cert::der::Decode as _;
+        let (svc, _registry, store, (_t, req, _m, _key, _enrolled)) = enrolled_for_recovery().await;
+        let (other_svc, _r2, _s2, (_t2, _req2, _m2, other_key, other)) = enrolled_for_recovery().await;
+        drop(other_svc);
+        let err = svc
+            .enroll(None, &recovering(&req, &other_key, &other.certificate))
+            .await
+            .expect_err("a foreign certificate recovered");
+        assert_eq!(recovery_cause(&err), "serial_unknown");
+
+        // Its serial recorded here, under this tenant's CA: the signature is
+        // the other CA's.
+        let mine = store.certificates().await[0].clone();
+        let foreign_serial = x509_cert::Certificate::from_der(&other.certificate)
+            .expect("parses")
+            .tbs_certificate()
+            .serial_number()
+            .as_bytes()
+            .to_vec();
+        store
+            .record_agent_certificate(&AgentCertificateRecord { serial: foreign_serial, ..mine })
+            .await
+            .expect("recorded");
+        let err = svc
+            .enroll(None, &recovering(&req, &other_key, &other.certificate))
+            .await
+            .expect_err("a certificate signed by another CA recovered");
+        assert_eq!(recovery_cause(&err), "issuer");
+    }
+
+    /// The quote must derive the certificate's enclave: another node name
+    /// (or measurement) is refused, audited; with the audit refusing, 503.
+    #[tokio::test]
+    async fn r_agentrecover_another_node_presenting_the_certificate_is_refused() {
+        let (mut svc, _registry, _store, (_t, req, _m, key, enrolled)) = enrolled_for_recovery().await;
+        let mut other = req.clone();
+        other.node_id = "node-43".to_owned();
+        let err = svc
+            .enroll(None, &recovering(&other, &key, &enrolled.certificate))
+            .await
+            .expect_err("another node recovered this enclave");
+        assert_eq!(recovery_cause(&err), "not_this_enclave");
+        svc.audit_client = AuditClient::refuse_all();
+        let err = svc
+            .enroll(None, &recovering(&other, &key, &enrolled.certificate))
+            .await
+            .expect_err("refused");
+        assert_eq!(response_code(&err), OccamErrorCode::AuditUnavailable);
+    }
+
+    /// Every gate a renewal faces: a revoked node (refused as revoked, the
+    /// agent's final 010), a withdrawn measurement, a retired policy.
+    #[tokio::test]
+    async fn r_agentrecover_the_renewal_gates_still_apply() {
+        let (svc, _registry, store, (_t, req, _m, key, enrolled)) = enrolled_for_recovery().await;
+        store.revoke(enrolled.enclave_id).await;
+        let err = svc
+            .enroll(None, &recovering(&req, &key, &enrolled.certificate))
+            .await
+            .expect_err("a revoked node recovered");
+        assert!(matches!(err, EnrollmentError::EnclaveRevoked { .. }), "got {err:?}");
+
+        let (svc, registry, store, (tenant_id, req, mrenclave, key, enrolled)) = enrolled_for_recovery().await;
+        registry.remove(tenant_id, &mrenclave).await.unwrap();
+        let err = svc
+            .enroll(None, &recovering(&req, &key, &enrolled.certificate))
+            .await
+            .expect_err("a withdrawn measurement recovered");
+        assert!(matches!(err, EnrollmentError::MrenclaveNotWhitelisted { .. }), "got {err:?}");
+        assert_eq!(store.certificates().await.len(), 1);
+
+        let (svc, registry, store, (_t, req, _m, key, enrolled)) = enrolled_for_recovery().await;
+        registry
+            .set_retired_policy_refusal(occam_shared::policy_retirement::refusal("prod", Some(Utc::now())))
+            .await;
+        let err = svc
+            .enroll(None, &recovering(&req, &key, &enrolled.certificate))
+            .await
+            .expect_err("a node under a retired policy recovered");
+        assert!(matches!(err, EnrollmentError::PolicyRetired { .. }), "got {err:?}");
+        assert_eq!(store.certificates().await.len(), 1);
+    }
+
+    /// One authorisation per request: a recovery beside a bootstrap token,
+    /// or on the renewal route, is 400 `OCCAM_ERR_014`.
+    #[tokio::test]
+    async fn r_agentrecover_a_recovery_is_sent_alone_on_the_public_route() {
+        let (svc, _registry, _store, (tenant_id, req, _m, key, enrolled)) = enrolled_for_recovery().await;
+        let mut with_token = recovering(&req, &key, &enrolled.certificate);
+        with_token.bootstrap_token = Some("a.b".to_owned());
+        let err = svc.enroll(None, &with_token).await.expect_err("admitted");
+        assert!(matches!(err, EnrollmentError::RecoveryNotAlone), "got {err:?}");
+        assert_eq!(response_code(&err), OccamErrorCode::ValidationFailed);
+        // Beside a credential's proof, even the node's own.
+        let mut with_credential = recovering(&req, &key, &enrolled.certificate);
+        with_credential.enrolment_authorization = req.enrolment_authorization.clone().or_else(|| {
+            Some(occam_shared::types::EnrolmentAuthorization { credential_id: Uuid::new_v4(), signature: vec![0x30; 8] })
+        });
+        let err = svc.enroll(None, &with_credential).await.expect_err("admitted beside a credential");
+        assert!(matches!(err, EnrollmentError::RecoveryNotAlone), "got {err:?}");
+        let identity = RenewalIdentity { enclave_id: enrolled.enclave_id, tenant_id };
+        let err = svc
+            .renew(identity, &recovering(&req, &key, &enrolled.certificate))
+            .await
+            .expect_err("admitted on the renewal route");
+        assert!(matches!(err, EnrollmentError::RecoveryNotAlone), "got {err:?}");
     }
 }

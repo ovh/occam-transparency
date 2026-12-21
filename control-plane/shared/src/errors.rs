@@ -190,6 +190,25 @@ pub enum EnrollmentError {
     #[error("The renewal's quote is not the certificate's enclave")]
     RenewalNotThisEnclave,
 
+    /// A recovery by attestation refused (R-AGENTRECOVER, 2026-12-21,
+    /// `crate::enrolment_recovery`): the certificate presented, its proof,
+    /// or the enclave it names. Answered 403 `OCCAM_ERR_002` with one message
+    /// starting `recovery refused:` whatever the cause, which stays in the log
+    /// and the audit entry; never `OCCAM_ERR_018`, which the agent treats as
+    /// final: a refused recovery is followed by an enrolment with the
+    /// credential.
+    #[error("Enrolment recovery refused: {cause}")]
+    RecoveryRefused {
+        /// [`crate::enrolment_recovery::RecoveryRefusal::cause`].
+        cause: &'static str,
+    },
+
+    /// A recovery sent with an enrolment credential or a bootstrap token, or
+    /// on the renewal route (R-AGENTRECOVER): one authorisation per request.
+    /// Answered 400 `OCCAM_ERR_014`.
+    #[error("enrolment_recovery is sent alone: without enrolment_authorization or bootstrap_token, on POST /v1/enroll only")]
+    RecoveryNotAlone,
+
     /// Erreur interne.
     #[error("Internal enrollment error")]
     Internal(#[from] anyhow::Error),
@@ -445,8 +464,12 @@ impl EnrollmentError {
             // gives a nonce it will not take.
             // A credential of another tenant than the request names: a request
             // the caller can fix as well (2026-10-05).
-            Self::NonceRefused { .. } | Self::CredentialTenantMismatch => OccamErrorCode::ValidationFailed,
-            Self::NonceReplayed => OccamErrorCode::CertExpiredOrRevoked,
+            Self::NonceRefused { .. } | Self::CredentialTenantMismatch | Self::RecoveryNotAlone => {
+                OccamErrorCode::ValidationFailed
+            }
+            // A refused recovery (R-AGENTRECOVER, 2026-12-21): the certificate
+            // presented is expired or refused, the code a spent nonce gets.
+            Self::NonceReplayed | Self::RecoveryRefused { .. } => OccamErrorCode::CertExpiredOrRevoked,
             Self::PolicyRetired { .. } => OccamErrorCode::PolicyRetired,
             Self::CredentialRefused { .. } => OccamErrorCode::EnrolmentCredentialRefused,
             Self::CertSigningFailed(_) | Self::DatabaseError(_) | Self::Internal(_) => {

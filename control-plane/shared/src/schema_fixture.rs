@@ -23,8 +23,9 @@ use std::collections::BTreeSet;
 /// `v0001.sql` (every table, constraint, index, function, trigger, grant and
 /// seed row of a new deployment), `v0002.sql` (lot G: comments, bounds,
 /// forms, storage, BRIN), `v0003.sql` (S-DBAD's closure: two column
-/// grants revoked) and `v0004.sql` (O-TLSEXPIRE: the certificate watch's
-/// three tables). A new migration is added here; the test
+/// grants revoked), `v0004.sql` (O-TLSEXPIRE: the certificate watch's
+/// three tables) and `v0005.sql` (R-AGENTRECOVER: `issued_via` admits
+/// `recovery`). A new migration is added here; the test
 /// `every_migration_of_the_directory_is_in_the_schema` refuses one left out.
 pub const SCHEMA: &str = concat!(
     include_str!("../../database/migrations/v0001.sql"),
@@ -34,10 +35,12 @@ pub const SCHEMA: &str = concat!(
     include_str!("../../database/migrations/v0003.sql"),
     "\n",
     include_str!("../../database/migrations/v0004.sql"),
+    "\n",
+    include_str!("../../database/migrations/v0005.sql"),
 );
 
 /// How many schema migrations [`SCHEMA`] holds.
-pub const SCHEMA_MIGRATIONS: usize = 4;
+pub const SCHEMA_MIGRATIONS: usize = 5;
 
 /// The superuser's migration, `admin/v0001.sql`: the roles, the schema
 /// `keycloak`, `public` owned by the superuser.
@@ -336,7 +339,9 @@ mod tests {
         let all = statements(SCHEMA);
         assert!(all.iter().any(|s| s.starts_with("CREATE TABLE tenants (")));
         assert!(all.iter().any(|s| s.contains("ADD CONSTRAINT released_secrets_ciphertext_length CHECK")));
-        assert!(!up(SCHEMA).contains("DROP CONSTRAINT"), "no Down section is read");
+        // v0004's Down drops its tables (v0005's Up drops and re-adds a
+        // constraint, so "DROP CONSTRAINT" is no longer the Down's alone).
+        assert!(!up(SCHEMA).contains("DROP TABLE cert_watch_reports"), "no Down section is read");
         let secrets = table_ddl(SCHEMA, "policies");
         assert!(secrets[0].starts_with("CREATE OR REPLACE FUNCTION text_elements_at_most("), "{}", secrets[0]);
         assert!(secrets.iter().any(|s| s.contains("policies_tee_types_elements")));

@@ -336,6 +336,34 @@ fn verify_p256_der(sec1_point: &[u8], message: &[u8], signature: &[u8]) -> Resul
         .map_err(|_| X509Error::ProofOfPossession)
 }
 
+/// Whether `cert_der` is signed by the key of the certificate `issuer_der`.
+///
+/// ECDSA P-256 / SHA-256 (2026-12-21, R-AGENTRECOVER): what enrollment-svc
+/// asks of a certificate presented for a recovery, against the CA row it was
+/// recorded under. The signature only: no name, date or extension is read.
+/// Either certificate unreadable, or another algorithm, is `false`.
+#[must_use]
+pub fn issued_by(cert_der: &[u8], issuer_der: &[u8]) -> bool {
+    let (Ok(cert), Ok(issuer)) = (
+        x509_cert::Certificate::from_der(cert_der),
+        x509_cert::Certificate::from_der(issuer_der),
+    ) else {
+        return false;
+    };
+    if cert.signature_algorithm().oid != OID_ECDSA_SHA256 {
+        return false;
+    }
+    let (Ok(tbs), Some(signature)) = (cert.tbs_certificate().to_der(), cert.signature().as_bytes()) else {
+        return false;
+    };
+    verify_p256_der(
+        issuer.tbs_certificate().subject_public_key_info().subject_public_key.raw_bytes(),
+        &tbs,
+        signature,
+    )
+    .is_ok()
+}
+
 /// Wrap an uncompressed SEC1 P-256 point as a `SubjectPublicKeyInfo`.
 ///
 /// OKMS hands back public keys as `0x04 || x || y`; X.509 needs them wrapped

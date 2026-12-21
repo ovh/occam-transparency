@@ -194,6 +194,15 @@ impl CertStore {
         guard.as_ref().is_some_and(StoredIdentity::is_current)
     }
 
+    /// Whether the store holds an identity whose certificate is past its
+    /// validity (2026-12-21): what sends the heartbeat loop to the recovery
+    /// by attestation, since neither the ingress nor the renewal over mTLS
+    /// takes that certificate any more. `false` with no identity at all.
+    pub async fn holds_expired_identity(&self) -> bool {
+        let guard = self.identity.read().await;
+        guard.as_ref().is_some_and(|s| !s.is_current())
+    }
+
     /// Check whether the certificate needs renewal.
     ///
     /// The threshold is `occam_shared::cert_lifetime::RENEWAL_WINDOW_SECS`,

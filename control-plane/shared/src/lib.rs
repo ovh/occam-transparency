@@ -102,6 +102,11 @@ pub mod enrolment_nonce;
 // credential required?". The SDK's `occam.enrolment_credential` is the
 // independent customer half.
 pub mod enrolment_credential;
+// The recovery of an admitted node whose certificate expired (R-AGENTRECOVER,
+// 2026-12-21): its last certificate and a signature with that certificate's
+// key over the enrolment binding, presented on the public route instead of a
+// credential. enrollment-svc verifies, the agent proves.
+pub mod enrolment_recovery;
 pub mod errors;
 // The stable code of an attestation refusal (F-CODES, 2026-10-06): one table
 // of the sentences the policy engine, the shared types and api-gw record as
