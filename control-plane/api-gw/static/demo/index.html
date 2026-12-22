@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-oZpIcjimaCiEhtsL5p63Bgbb2YrWclrKozHVurN845c=' 'sha256-ojfdn/ylEqqcSl72AfEgLq7AK/SOnTBYAxGPdALmleM='; style-src 'sha256-6ka2Kg2x6ztT/cFi9LeKsw4ZM4ZcXEdanGD2a5dXuAo=' 'sha256-F4N+0fD8AXO5fJF5ZDkQLBJC7ooiFrZP8unKnZyfQzk='; img-src data:; font-src data:; connect-src 'self' https://occam-eu-west-gra.occam-lab.ovh https://occam-storage-eu-west-gra.s3.gra.io.cloud.ovh.net; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-Cd4ouA+CNg2Hl6IgrDWWTXq0dqvJJ6L+C2of9f/vSsE=' 'sha256-by4rX/yEWsAVW6uT8nimpThmrnt+p3CuBnEnMEqy1Q8='; style-src 'sha256-6ka2Kg2x6ztT/cFi9LeKsw4ZM4ZcXEdanGD2a5dXuAo=' 'sha256-F4N+0fD8AXO5fJF5ZDkQLBJC7ooiFrZP8unKnZyfQzk='; img-src data:; font-src data:; connect-src 'self' https://occam-eu-west-gra.occam-lab.ovh https://occam-storage-eu-west-gra.s3.gra.io.cloud.ovh.net; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <title>oCCAM · démo publique · public demo</title>
 <style>
@@ -2724,6 +2724,8 @@ EOF</pre>
           if (!ok) fail("eat", "the signature does not verify under the proven key");
           var claims = JSON.parse(utf8(b64url(parts[1])));
           if (claims.eat_nonce !== opts.nonce) fail("nonce", "eat_nonce is not the question drawn in this tab");
+          // Signed by the hardware too: without it, only the service's word ties the report to this question.
+          if (claims.eat_nonce_bound !== true) fail("nonce", "eat_nonce is not bound by the hardware: the report did not commit to it");
           var d = opts.discovery;
           if (!d) fail("discovery", "no discovery document: iss and aud cannot be checked");
           if (claims.iss !== d.issuer) fail("claims", "iss " + claims.iss + " is not the issuer " + d.issuer);
@@ -2800,6 +2802,9 @@ EOF</pre>
         || typeof l.vcpu_type !== "string" || typeof l.cmdline !== "string" || !l.cmdline) return ["le lancement est incomplet", "the launch is incomplete"];
     if (l.vcpus < 1 || l.vcpus > BUNDLE_MAX_VCPUS) return ["le lancement nomme " + l.vcpus + " vCPU, de 1 à " + BUNDLE_MAX_VCPUS, "the launch names " + l.vcpus + " vCPUs, 1 to " + BUNDLE_MAX_VCPUS];
     if (l.vcpu_type.length > BUNDLE_MAX_VCPU_TYPE || l.cmdline.length > BUNDLE_MAX_CMDLINE) return ["le type de vCPU ou la ligne de commande est trop long", "the launch's vcpu_type or cmdline is too long"];
+    // Both are in the command a visitor is given to paste.
+    if (!/^[A-Za-z0-9._-]+$/.test(l.vcpu_type)) return ["le type de vCPU porte un caractère refusé", "the launch's vcpu_type is not letters, digits, '.', '_' and '-'"];
+    if (/[\u0000-\u001f\u007f-\u009f]/.test(l.cmdline)) return ["la ligne de commande porte un caractère de contrôle", "the launch's cmdline carries a control character"];
     var f = m.files;
     if (!isObject(f) || Object.keys(f).sort().join(",") !== BUNDLE_FILES.slice().sort().join(",")) return ["les fichiers ne sont pas " + BUNDLE_FILES.join(", "), "the files are not " + BUNDLE_FILES.join(", ")];
     for (var i = 0; i < BUNDLE_FILES.length; i++) {
@@ -3271,22 +3276,31 @@ EOF</pre>
   function logName(n) { return ("00000" + n).slice(-6) + ".dsse.json"; }
   // Fetches the published copy as occam.release_log.fetch_log probes it, with get(url) resolving to
   // { status, bytes }: the key, entries 000000 onwards until the first absent, then a head of each size
-  // up to the count plus one. 403 and 404 are absent. A request the browser refuses before any answer
-  // (CORS, the network) refuses the read "unreachable"; one refused after an answer is read as absent
-  // and counted (a bucket may send no CORS header with its 403 for a missing object).
+  // up to the count plus one. 403 and 404 are absent, and nothing else is: a request without an answer
+  // (CORS, the network), a 429 or a 5xx is asked again twice, then refuses the read, "unreachable" when
+  // nothing answered at all, "incomplete" otherwise (2026-12-22). Until then a request refused after an
+  // answer was read as absent, so one dropped request ended the log there. The bucket answers its 403
+  // with the CORS header (read on 2026-12-22), so an absent object is never a refused request.
+  var LOG_TRIES = 3, LOG_RETRY_MS = 400;
   function fetchReleaseLog(base, get) {
-    var answered = 0, unreadable = 0, out = { keys: [], entries: [], heads: [], unreadable: 0 };
-    function read(url, limit) {
+    var answered = 0, out = { keys: [], entries: [], heads: [] };
+    function ask(url, tries) {
       return Promise.resolve().then(function () { return get(url); }).then(function (r) {
         answered++;
+        return r.status === 429 || r.status >= 500 ? { failed: "HTTP " + r.status } : r;
+      }, function () { return { failed: "no answer" }; }).then(function (r) {
+        if (!r.failed) return r;
+        if (tries < LOG_TRIES) return new Promise(function (again) { setTimeout(again, LOG_RETRY_MS * tries); }).then(function () { return ask(url, tries + 1); });
+        if (!answered) refuseLog("unreachable", url);
+        return refuseLog("incomplete", url + ": " + r.failed);
+      });
+    }
+    function read(url, limit) {
+      return ask(url, 1).then(function (r) {
         if (r.status === 403 || r.status === 404) return null;
         if (r.status !== 200) refuseLog("log", url + ": HTTP " + r.status);
         if (r.bytes.length > limit) refuseLog("log", url + ": larger than " + limit + " bytes");
         return r.bytes;
-      }, function () {
-        if (!answered) refuseLog("unreachable", url);
-        unreadable++;
-        return null;
       });
     }
     function entries(n) {
@@ -3308,7 +3322,7 @@ EOF</pre>
       if (k === null) refuseLog("log", "release-key.pub.pem is absent from the log");
       out.keys = [k];
       return entries(0);
-    }).then(function (n) { return heads(1, n + 1); }).then(function () { out.unreadable = unreadable; return out; });
+    }).then(function (n) { return heads(1, n + 1); }).then(function () { return out; });
   }
   function parsedJson(bytes, what) {
     try { return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); } catch (e) { return refuseLog("log", what + ": not JSON"); }
@@ -3316,8 +3330,8 @@ EOF</pre>
   // The fetched copy verified whole, release_log.read_log's rules: every entry a statement under the
   // key, no statement twice, at least one head, each head signed, of the size its name says, over no
   // more entries than were read, its root the entries' own, none in the future (now plus 300 s), none
-  // issued before a smaller one. Resolves to { ok: true, keyId, entries, heads, newest, unpublished,
-  // unreadable } or { ok: false, code, message }: any refusal refuses the whole log. f.keys holds the
+  // issued before a smaller one. Resolves to { ok: true, keyId, entries, heads, newest, unpublished }
+  // or { ok: false, code, message }: any refusal refuses the whole log. f.keys holds the
   // release keys' PEM files (the bucket's release-key.pub.pem; more after a rotation), keyId the first's.
   function readReleaseLog(f, nowMs) {
     var keyId = null, entries = [], hashes = [], heads = [], payloads = {};
@@ -3366,7 +3380,7 @@ EOF</pre>
       published.forEach(function (e) { e.release.retires.forEach(function (m) { retired[m] = true; }); });
       return { ok: true, keyId: keyId, entries: published, heads: heads, newest: newest,
         retired: Object.keys(retired).sort(),
-        unpublished: entries.length - newest.treeSize, unreadable: f.unreadable || 0 };
+        unpublished: entries.length - newest.treeSize };
     }, function (e) {
       if (e instanceof LogRefusal) return { ok: false, code: e.code, message: e.message };
       throw e;
@@ -3388,6 +3402,9 @@ EOF</pre>
     if (!read.ok && read.code === "unreachable") return { state: "unknown",
       fr: "Votre navigateur n'a pas pu lire le journal : le seau n'autorise peut-être pas cette origine (CORS), ou n'a pas répondu. Rien n'est vérifié ici ; les liens et les commandes ci-dessous ne dépendent pas de cette page.",
       en: "Your browser could not read the log: the bucket may not allow this origin (CORS), or did not answer. Nothing is verified here; the links and commands below do not depend on this page." };
+    if (!read.ok && read.code === "incomplete") return { state: "unknown",
+      fr: "Le journal n'a pas été lu en entier (" + read.message + ") : rien n'en est conclu ici. Relancez la lecture.",
+      en: "The log was not read whole (" + read.message + "): nothing is concluded from it here. Read it again." };
     // At the address the page pins (none announced), a log not published there is absent, not refused.
     if (!read.ok && named.pinned && /^release-key\.pub\.pem is absent from the log$/.test(read.message)) return { state: "absent",
       fr: "Aucun journal n'est publié à l'adresse que cette page épingle : rien n'est vérifié ici.",
@@ -3473,6 +3490,8 @@ EOF</pre>
     if (!read) return fallback("Le journal de publication n'est pas encore lu. ", "The release log is not read yet. ");
     if (!read.ok && read.code === "unreachable") return fallback("Votre navigateur n'a pas pu lire le journal de publication (CORS ou réseau) : rien n'en est vérifié. ",
       "Your browser could not read the release log (CORS or the network): nothing of it is verified. ");
+    if (!read.ok && read.code === "incomplete") return fallback("Le journal de publication n'a pas été lu en entier (" + read.message + ") : rien n'en est conclu, relancez la vérification. ",
+      "The release log was not read whole (" + read.message + "): nothing is concluded from it, run the check again. ");
     if (!read.ok && read.code === "unnamed") return fallback("Le service ne nomme aucun journal que cette page puisse lire. ", "The service names no log this page can read. ");
     if (!read.ok) return verdict("bad", "Le journal de publication ne se vérifie pas : " + read.code + ": " + read.message + ".",
       "The release log does not verify: " + read.code + ": " + read.message + ".");
@@ -4750,6 +4769,7 @@ EOF</pre>
       if (isInt(nbf) && now + leeway < nbf) fail("result", "the result is not valid yet (" + (nbf - now) + " s early)");
       if (claims.nonce !== expected) fail("result", "this result was not produced for your request: its value for your random number differs");
       if (claims.eat_nonce !== expected) fail("eat_nonce", "eat_nonce is not the binding of this key configuration and your random number");
+      if (claims.eat_nonce_bound !== true) fail("unbound_nonce", "eat_nonce is not bound by the hardware: the report did not commit to it");
       if (!isInt(claims.iat) || now - claims.iat > (opts.maxResultAge || DEMO_CI.maxResultAge)) fail("stale", "the result was issued " + (now - claims.iat) + " s ago, more than " + (opts.maxResultAge || DEMO_CI.maxResultAge) + " s");
       return { header: header, claims: claims };
     });
@@ -4990,7 +5010,17 @@ EOF</pre>
   }
   var EQ = " <span class=\"eq\">=</span>", OK = " <span class=\"eq\">✓</span>";
   function flowPlat(pl) { return pl === "tdx" || pl === "k8s" ? pl : "snp"; }
+  // A run belongs to the platform and the workload it started on (2026-12-22): setPlat bumps runSeq, and
+  // every wait of a run goes through live(), whose promise never settles once its run is no longer the
+  // current one. No later step of it is reached: no card, status, nonce or diagram of the new view is
+  // written, and nothing more is asked of the service.
+  var runSeq = 0;
+  function live(p) {
+    var seq = runSeq, never = new Promise(function () {});
+    return p.then(function (v) { return seq === runSeq ? v : never; }, function (e) { if (seq !== runSeq) return never; throw e; });
+  }
   function setPlat(pl) {
+    runSeq++; go.disabled = false;
     root.setAttribute("data-plat", pl);
     // The disk card's texts follow the demo VM's key mode (2026-11-02).
     root.setAttribute("data-keymode", OccamDemo.cvm(pl).keyMode === "customer" ? "customer" : "split");
@@ -5355,7 +5385,7 @@ EOF</pre>
       + (linkRef && linkRef.value ? "<br>" + bi("Et une mesure de référence, le repli : ", "And a reference measurement, the fallback: ") + "<code>" + esc(linkRef.value) + "</code>"
       : linkRef && linkRef.error ? "<br>" + bi(esc(linkRef.error[0]), esc(linkRef.error[1])) : "");
   }
-  // The release log (DEMO-4): read once, when the discovery document names it under the bucket this page's
+  // The release log (DEMO-4): read once it verifies (a refused reading is read again), when the discovery document names it under the bucket this page's
   // policy admits (OccamLog.releaseLogBase), verified in this browser by OccamLog.readReleaseLog. A copy
   // opened from disk reads none: the bucket admits the service's origin only (its CORS rule).
   var logRead = null, logReading = null;
@@ -5371,7 +5401,12 @@ EOF</pre>
     if (!lbase) { logRead = disc ? { ok: false, code: "unnamed", message: String(disc.release_log) } : null; return Promise.resolve(logRead); }
     function refusal(e) { return { ok: false, code: e && e.code ? e.code : "log", message: e && e.message ? e.message : String(e) }; }
     logReading = OccamLog.fetchReleaseLog(lbase, getBytes).then(function (f) { return OccamLog.readReleaseLog(f, Date.now()); }, refusal)
-      .then(null, refusal).then(function (r) { logRead = r; return r; });
+      .then(null, refusal).then(function (r) {
+        logRead = r;
+        // Only a log that verified is kept for the page's life: the next run reads a refused one again.
+        if (!r.ok) logReading = null;
+        return r;
+      });
     return logReading;
   }
   function logState() { return { key: linkKey, read: logRead, disk: fromDisk }; }
@@ -5380,7 +5415,7 @@ EOF</pre>
     if (!linkKey || !linkKey.value) return bi("non lu : le lien ne donne pas #keyid=", "not read: the link gives no #keyid=");
     if (fromDisk) return bi("non lu : page ouverte depuis le disque", "not read: page opened from disk");
     if (!logRead) return bi("non lu", "not read");
-    if (!logRead.ok) return "<span class=\"" + (logRead.code === "unreachable" || logRead.code === "unnamed" ? "amber-t" : "bad-t") + "\">" + esc(logRead.code + ": " + logRead.message) + "</span>";
+    if (!logRead.ok) return "<span class=\"" + (logRead.code === "unreachable" || logRead.code === "incomplete" || logRead.code === "unnamed" ? "amber-t" : "bad-t") + "\">" + esc(logRead.code + ": " + logRead.message) + "</span>";
     var n = logRead.entries.length;
     return bi(n + " déclaration(s) publiée(s), sous la clé ", n + " published statement(s), under the key ") + "<code>" + esc(logRead.keyId) + "</code>"
       + (logRead.keyId === linkKey.value ? EQ : "")
@@ -5435,11 +5470,11 @@ EOF</pre>
     if (hasRelay) renderNonce(nonce); else renderNonce();
     OccamFlow.stop(); OccamFlow.show(OccamFlow.stepOf("discovery"));
     function bad(steps) { return guests.filter(function (g) { return g.err && steps.indexOf(g.err.step) >= 0; }); }
-    return getJson(base + "/.well-known/attestation-service").then(function (r) {
+    return live(getJson(base + "/.well-known/attestation-service")).then(function (r) {
       disc = r.ok && r.json && r.json.issuer ? r.json : null;
     }, function () { disc = null; }).then(function () {
       OccamFlow.show(OccamFlow.stepOf("jwks"));
-      return getJson(base + "/.well-known/jwks.json");
+      return live(getJson(base + "/.well-known/jwks.json"));
     }).then(function (r) {
       if (!r.ok || !r.json || !r.json.keys) throw new Error("JWKS: HTTP " + r.status);
       jwks = r.json;
@@ -5451,9 +5486,9 @@ EOF</pre>
         return p.then(function () {
           var url = base + "/.well-known/signer-evidence?kid=" + encodeURIComponent(k.kid);
           OccamFlow.show(OccamFlow.stepOf("evidence"));
-          return getJson(url).then(function (er) {
+          return live(getJson(url)).then(function (er) {
             if (!er.ok || !er.json) { guests.push({ kid: k.kid, err: { step: "doc", message: "signer evidence for kid " + k.kid + ": HTTP " + er.status + (er.status === 404 ? " (no guest key: the API is not served by an attested guest)" : "") } }); return; }
-            return OccamVerify.verifySignerEvidence(er.json, {})
+            return live(OccamVerify.verifySignerEvidence(er.json, {}))
               .then(function (f) { guests.push({ kid: k.kid, jwksKey: k, doc: er.json, facts: f }); },
                     function (e) { guests.push({ kid: k.kid, jwksKey: k, doc: er.json, err: e }); });
           });
@@ -5477,10 +5512,10 @@ EOF</pre>
         amdBad.length ? "Refusé : " + amdBad[0].err.message : "", amdBad.length ? "Refused: " + amdBad[0].err.message : "",
         kv(rows) + (first ? raw("Document brut reçu : /.well-known/signer-evidence (champs longs tronqués)", "Raw document received: /.well-known/signer-evidence (long fields truncated)", trunc(first.doc)) : ""));
       if (amdBad.length) { failed = true; return; }
-      return wait(300).then(function () {
+      return live(wait(300)).then(function () {
         // 2. The measurement. Guests on several measurements are refused, unless the older ones
         // are guests stopped by a restart whose keys are still listed (OccamVerify.splitByRestart).
-        return readLog(disc); }).then(function () {
+        return live(readLog(disc)); }).then(function () {
         var ref = referenceOf();
         split = OccamVerify.splitByRestart(guests.map(function (g) { return { kid: g.kid, measurement: g.facts.measurement, generatedAt: g.doc.generated_at, facts: g.facts, g: g }; }),
           serverNow === null ? Date.now() / 1000 : serverNow);
@@ -5507,7 +5542,7 @@ EOF</pre>
         mrows.push([bi("journal de publication", "release log"), logRow(res)]);
         setCheck("image", res.state, res.fr, res.en, kv(mrows));
         if (res.state === "bad") { failed = true; return; }
-        return wait(300).then(function () {
+        return live(wait(300)).then(function () {
           // 3. The key: REPORT_DATA binds it, the kid is its thumbprint, the JWKS publishes the same key.
           var keyBad = bad(["binding"]), rows3 = [];
           guests.forEach(function (g, i) {
@@ -5584,7 +5619,7 @@ EOF</pre>
     byId["k8s-c-shape"].className = "check run"; updateChain();
     var keys = {};
     guests.forEach(function (g) { if (g.facts) keys[g.facts.kid] = g.facts.jwk; });
-    return call("POST", base + OccamDemo.DEMO_K8S.relay.path, JSON.stringify({ nonce: nonce })).then(function (r) {
+    return live(call("POST", base + OccamDemo.DEMO_K8S.relay.path, JSON.stringify({ nonce: nonce }))).then(function (r) {
       if (!(r.ok && r.json && typeof r.json.attestation_jwt === "string")) {
         var ra = r.headers && r.headers.get("retry-after");
         var why = r.status === 429 ? ["Le relais de pod est à son budget (429" + (ra ? ", Retry-After " + ra + " s" : "") + ") : réessayez.", "The pod relay is at its budget (429" + (ra ? ", Retry-After " + ra + " s" : "") + "): try again."]
@@ -5595,7 +5630,7 @@ EOF</pre>
       }
       var answer = r.json;
       OccamFlow.show(OccamFlow.stepOf("pod-check"));
-      return OccamDemo.checkPodAnswer(answer, { nonce: nonce, keys: keys, discovery: disc, floor: OccamTcb.parseFloor($("p4").value), dpPinned: dpPinned(), leeway: LEEWAY }).then(function (v) {
+      return live(OccamDemo.checkPodAnswer(answer, { nonce: nonce, keys: keys, discovery: disc, floor: OccamTcb.parseFloor($("p4").value), dpPinned: dpPinned(), leeway: LEEWAY })).then(function (v) {
         v.checks.forEach(function (c) {
           var n = noteOf(c.state, c.fr, c.en), green = c.state === "ok" || c.state === "attested";
           setCheck(c.id, c.state, n[0], n[1], (green && (c.fr || c.en) ? "<p class=\"pair-note ok-t\">" + bi(esc(c.fr), esc(c.en)) + "</p>" : "") + podEvidence(c.id, c.state, answer, v.claims));
@@ -5604,7 +5639,7 @@ EOF</pre>
         if (v.state === "bad") { stopAfter(["k8s-c-revoc"], STOP_FR, STOP_EN); return null; }
         byId["k8s-c-revoc"].className = "check run"; updateChain();
         OccamFlow.show(OccamFlow.stepOf("revoc"));
-        return checkRevocation(v.claims.jti).then(function (rv) {
+        return live(checkRevocation(v.claims.jti)).then(function (rv) {
           var ans = rv.r.json ? rv.r.json.status : rv.r.status;
           var d = OccamDemo.snpRevocation(OccamDemo.worstRevocation([rv.state]), dpPinned());
           var n = noteOf(d.state, d.fr, d.en);
@@ -5665,7 +5700,8 @@ EOF</pre>
     var keys = {};
     guests.forEach(function (g) { if (g.facts) keys[g.facts.kid] = g.facts.jwk; });
     var sent = JSON.stringify({ nonce: nonce });
-    return call("POST", base + path, sent).then(function (r) {
+    function ask() { return call("POST", base + path, sent); }
+    return live(ask()).then(function (r) {
       if (!(r.ok && r.json && typeof r.json.attestation_jwt === "string")) {
         var why = r.status === 429
           ? ["Le relais est à son budget (429" + (r.headers.get("retry-after") ? ", Retry-After " + r.headers.get("retry-after") + " s" : "") + ") : réessayez, ou lisez le flux ci-dessous.", "The relay is at its budget (429" + (r.headers.get("retry-after") ? ", Retry-After " + r.headers.get("retry-after") + " s" : "") + "): try again, or read the feed below."]
@@ -5693,7 +5729,7 @@ EOF</pre>
     return { cm: cm, state: cm.state === "signed" ? OccamDemo.proofLevel(dpPinned(), "attested") : cm.state };
   }
   function verifyEat(jwt, nonce, keys, disc, pl) {
-    return OccamVerify.verifyEat(jwt, { nonce: nonce, keys: keys, discovery: disc, leeway: LEEWAY }).then(function (v) {
+    return live(OccamVerify.verifyEat(jwt, { nonce: nonce, keys: keys, discovery: disc, leeway: LEEWAY })).then(function (v) {
       var c = v.claims, cpu = c.cpu_claims || {};
       lastEat = c; renderMeasured(); renderNonce(nonce, c.eat_nonce);
       var fs = checkFreshness(c.eat_nonce, nonce), fn = noteOf(fs, "", "");
@@ -5729,14 +5765,14 @@ EOF</pre>
   // revoked enclave; the unsigned lookup can only refuse).
   function afterVerdict(c, pl) {
     OccamFlow.show(OccamFlow.stepOf("feed"));
-    return loadFeed().then(function () {
+    return live(loadFeed()).then(function () {
       OccamFlow.show(OccamFlow.stepOf("receipts"));
       return checkReleaseReceipts(pl, { enclaveId: OccamDemo.verdictEnclave(c) });
     }).then(function () {
       checkRootDisk(pl);
       if (!c) return;
       OccamFlow.show(OccamFlow.stepOf("revoc"));
-      return checkRevocation(c.jti).then(function (rv) {
+      return live(checkRevocation(c.jti)).then(function (rv) {
         var ans = rv.r.json ? rv.r.json.status : rv.r.status;
         var d = OccamDemo.snpRevocation(rv.state, dpPinned()), state = d.state;
         var n = noteOf(state, d.fr, d.en);
@@ -5753,7 +5789,7 @@ EOF</pre>
     var n = OccamDemo.noRelay(pl);
     ["fresh", "verdict", "conform", "revoc"].forEach(function (id) { setCheck(id, n.state, n.fr, n.en); });
     OccamFlow.show(OccamFlow.stepOf("feed"));
-    return loadFeed().then(function () {
+    return live(loadFeed()).then(function () {
       OccamFlow.show(OccamFlow.stepOf("receipts"));
       return checkReleaseReceipts(pl, { enclaveId: null });
     }).then(function () { checkRootDisk(pl); });
@@ -5775,9 +5811,9 @@ EOF</pre>
     if (!feed) { setCheck("disk", "na", "Flux non lu : aucun reçu à vérifier.", "Feed not read: no receipt to verify."); return Promise.resolve(null); }
     if (!lastDisc) { setCheck("disk", "na", "Pas de document de découverte : l'émetteur des reçus ne peut pas être vérifié.", "No discovery document: the receipts' issuer cannot be verified."); return Promise.resolve(null); }
     var mine = OccamDemo.ofDemoVm(feed, pl), receipts = mine.receipts;
-    return Promise.all([OccamVerify.nameCommitment(v.image + "-root"), OccamVerify.nameCommitment(v.image + "-data")]).then(function (cm) {
+    return live(Promise.all([OccamVerify.nameCommitment(v.image + "-root"), OccamVerify.nameCommitment(v.image + "-data")])).then(function (cm) {
       var commitments = { root: cm[0], data: cm[1] };
-      return OccamDemo.verifyFeedReceipts(mine, lastCurrent, lastDisc.issuer).then(function (res) {
+      return live(OccamDemo.verifyFeedReceipts(mine, lastCurrent, lastDisc.issuer)).then(function (res) {
         var verified = res.verified, left = res.left, refusal = res.refusal;
         if (refusal) { setCheck("disk", "bad", refusal[0], refusal[1]); return { state: "bad", fr: refusal[0], en: refusal[1] }; }
         var pick = OccamDemo.pickReceipts(pl, verified, { enclaveId: ctx.enclaveId || null, commitments: commitments, dpPinned: dpPinned(), tenant: OccamDemo.DEMO_CVMS.tenant });

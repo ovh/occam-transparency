@@ -814,9 +814,63 @@ const KDS_FETCH_BURST: u32 = 32;
 /// And one more fetch each this long after: twelve a minute, sustained.
 const KDS_FETCH_REFILL: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Of [`KDS_FETCH_BURST`], the fetches no tenant's attestation can take
+/// (G4, the code review of 2026-12-22): they stay for the fetches made
+/// without a tenant, an enrolment's and the decision plane's own reports.
+const KDS_FETCH_RESERVE: u32 = 8;
+
+/// At most this many of those fetches in a burst for one tenant's
+/// attestations: half of what the reserve leaves (G4).
+const KDS_TENANT_BURST: u32 = 12;
+
+/// And one more each this long after: half the replica's own rate, so that
+/// one tenant alone leaves the other half to the rest.
+const KDS_TENANT_REFILL: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A token bucket: `burst` tokens at most, one back every `refill`.
+#[derive(Debug)]
+struct Bucket {
+    tokens: u32,
+    /// When the tokens were last counted.
+    counted_at: std::time::Instant,
+    burst: u32,
+    refill: std::time::Duration,
+}
+
+impl Bucket {
+    /// A full bucket, counted from `now`.
+    const fn full(burst: u32, refill: std::time::Duration, now: std::time::Instant) -> Self {
+        Self { tokens: burst, counted_at: now, burst, refill }
+    }
+
+    /// Count the tokens come back since the last time.
+    fn earn(&mut self, now: std::time::Instant) {
+        let earned = now.saturating_duration_since(self.counted_at).as_nanos() / self.refill.as_nanos();
+        if earned == 0 {
+            return;
+        }
+        let earned = u32::try_from(earned).unwrap_or(u32::MAX);
+        self.tokens = self.tokens.saturating_add(earned).min(self.burst);
+        // Full, the time beyond the last token is not banked; otherwise the
+        // part of a refill period not yet earned is kept.
+        self.counted_at = if self.is_full() { now } else { self.counted_at + self.refill * earned };
+    }
+
+    const fn is_full(&self) -> bool {
+        self.tokens == self.burst
+    }
+
+    /// Spend one token: `false` when none is left.
+    const fn spend(&mut self) -> bool {
+        let left = self.tokens > 0;
+        self.tokens = self.tokens.saturating_sub(1);
+        left
+    }
+}
+
 /// The replica's budget of AMD KDS VCEK fetches (S-KDSFLOOD): a token
 /// bucket of [`KDS_FETCH_BURST`] tokens, one back every
-/// [`KDS_FETCH_REFILL`].
+/// [`KDS_FETCH_REFILL`], and in front of it one per tenant.
 ///
 /// [`KdsAbsent`] remembers a `404` per (chip, level), so a report forged
 /// with a new `CHIP_ID` at every presentation made two KDS calls each time,
@@ -830,10 +884,53 @@ const KDS_FETCH_REFILL: std::time::Duration = std::time::Duration::from_secs(5);
 /// no audit entry since nothing is fetched. A deployment's genuine misses
 /// (a new host, a host's new level after a firmware update) are a few at a
 /// time, far below the burst.
+///
+/// # One tenant does not spend it all (G4, 2026-12-22)
+///
+/// The one bucket was shared by everybody, so a single tenant attesting such
+/// reports emptied it and every other tenant's genuine miss was refused. An
+/// attestation, the one call that names its tenant, now also spends its
+/// tenant's own smaller bucket, and never the last [`KDS_FETCH_RESERVE`].
+/// An enrolment names no tenant here and shares the whole bucket with the
+/// decision plane's reports: several tenants together, or enrolments, can
+/// still empty it.
 #[derive(Debug)]
 struct KdsBudget {
-    /// Tokens left, and when they were last counted.
-    state: std::sync::Mutex<(u32, std::time::Instant)>,
+    state: std::sync::Mutex<KdsTokens>,
+}
+
+/// [`KdsBudget`]'s tokens.
+#[derive(Debug)]
+struct KdsTokens {
+    /// Every fetch of the replica.
+    all: Bucket,
+    /// The tenants whose own bucket is not full. A bucket is made by a fetch
+    /// `all` paid for and dropped once full again, so their number is bounded
+    /// by the fetches of [`KDS_TENANT_BURST`] refill periods, whatever the
+    /// number of tenants: some fifty.
+    tenants: std::collections::HashMap<Uuid, Bucket>,
+}
+
+impl KdsTokens {
+    /// Spend one fetch for `tenant` at `now`: `false`, nothing spent, when
+    /// its bucket or the replica's part open to it is empty.
+    fn take(&mut self, tenant: Option<Uuid>, now: std::time::Instant) -> bool {
+        self.all.earn(now);
+        let Some(tenant) = tenant else {
+            return self.all.spend();
+        };
+        self.tenants.retain(|_, bucket| {
+            bucket.earn(now);
+            !bucket.is_full()
+        });
+        self.all.tokens > KDS_FETCH_RESERVE
+            && self
+                .tenants
+                .entry(tenant)
+                .or_insert_with(|| Bucket::full(KDS_TENANT_BURST, KDS_TENANT_REFILL, now))
+                .spend()
+            && self.all.spend()
+    }
 }
 
 impl KdsBudget {
@@ -843,32 +940,31 @@ impl KdsBudget {
     }
 
     /// A full budget, counted from `now`.
-    const fn full_at(now: std::time::Instant) -> Self {
-        Self { state: std::sync::Mutex::new((KDS_FETCH_BURST, now)) }
+    fn full_at(now: std::time::Instant) -> Self {
+        Self {
+            state: std::sync::Mutex::new(KdsTokens {
+                all: Bucket::full(KDS_FETCH_BURST, KDS_FETCH_REFILL, now),
+                tenants: std::collections::HashMap::new(),
+            }),
+        }
     }
 
-    /// Spend one fetch at `now`: `false` when none is left.
+    /// Spend one fetch at `now` for an attestation of `tenant`, or for a
+    /// call that names none: `false` when it may not be made.
+    fn take_for(&self, tenant: Option<Uuid>, now: std::time::Instant) -> bool {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take(tenant, now)
+    }
+
+    /// [`Self::take_for`] without a tenant.
+    #[cfg(test)]
     fn take(&self, now: std::time::Instant) -> bool {
-        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (tokens, counted_at) = &mut *state;
-        let earned = now.saturating_duration_since(*counted_at).as_nanos() / KDS_FETCH_REFILL.as_nanos();
-        if earned > 0 {
-            let earned = u32::try_from(earned).unwrap_or(u32::MAX);
-            *tokens = tokens.saturating_add(earned).min(KDS_FETCH_BURST);
-            // Full, the time beyond the last token is not banked; otherwise
-            // the part of a refill period not yet earned is kept.
-            *counted_at = if *tokens == KDS_FETCH_BURST {
-                now
-            } else {
-                *counted_at + KDS_FETCH_REFILL * earned
-            };
-        }
-        let spent = *tokens > 0;
-        if spent {
-            *tokens -= 1;
-        }
-        drop(state);
-        spent
+        self.take_for(None, now)
+    }
+
+    /// How many tenants have a bucket.
+    #[cfg(test)]
+    fn tenants(&self) -> usize {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).tenants.len()
     }
 }
 
@@ -1525,14 +1621,17 @@ impl<K: KmsClient> SnpVerifier<K> {
             }
         };
 
-        // The replica's KDS budget (S-KDSFLOOD): spent here, by a fetch
-        // only, never by a cached VCEK or a remembered `404`.
-        if !self.kds_budget.take(std::time::Instant::now()) {
+        // The replica's KDS budget, and the tenant's (S-KDSFLOOD, G4): spent
+        // here, by a fetch only, never by a cached VCEK or a remembered
+        // `404`.
+        if !self.kds_budget.take_for(ctx.tenant_id, std::time::Instant::now()) {
             tracing::warn!(
                 processor_model,
-                "AMD KDS VCEK fetch budget of this replica spent ({KDS_FETCH_BURST}, one more every {} s) - \
-                 not asked; retryable, as KDS's own 429",
-                KDS_FETCH_REFILL.as_secs()
+                tenant_id = ?ctx.tenant_id,
+                "AMD KDS VCEK fetch budget spent, this replica's ({KDS_FETCH_BURST}, one more every {} s) or the \
+                 tenant's ({KDS_TENANT_BURST}, one more every {} s) - not asked; retryable, as KDS's own 429",
+                KDS_FETCH_REFILL.as_secs(),
+                KDS_TENANT_REFILL.as_secs()
             );
             return Err(AttestationError::PckCacheUnavailable);
         }
@@ -4019,6 +4118,77 @@ mod tests {
             assert!(budget.take(later), "fetch {n} after a long rest");
         }
         assert!(!budget.take(later), "a long rest banks no more than the burst");
+    }
+
+    /// G4 (2026-12-22): one tenant spends its own burst and no more, another
+    /// still has its own, and all tenants together leave the reserve to the
+    /// fetches that name none.
+    #[test]
+    fn g4_a_tenant_spends_its_own_burst_and_never_the_reserve() {
+        let start = std::time::Instant::now();
+        let budget = KdsBudget::full_at(start);
+        let spend = |tenant: u128| {
+            (0..KDS_FETCH_BURST).filter(|_| budget.take_for(Some(Uuid::from_u128(tenant)), start)).count()
+        };
+        let burst = usize::try_from(KDS_TENANT_BURST).expect("fits");
+        assert_eq!(spend(1), burst);
+        assert_eq!(spend(2), burst, "the first tenant did not spend the second's");
+        assert_eq!(spend(3), 0, "the reserve is not a tenant's");
+        for n in 0..KDS_FETCH_RESERVE {
+            assert!(budget.take(start), "fetch {n} of the reserve");
+        }
+        assert!(!budget.take(start), "and no more than the replica's burst");
+
+        let budget = KdsBudget::full_at(start);
+        let one = Some(Uuid::from_u128(1));
+        while budget.take_for(one, start) {}
+        assert!(!budget.take_for(one, start + KDS_FETCH_REFILL), "the replica's rate is not one tenant's");
+        assert!(budget.take_for(one, start + KDS_TENANT_REFILL), "its own is");
+        assert!(!budget.take_for(one, start + KDS_TENANT_REFILL));
+    }
+
+    /// G4: the tenants' buckets are dropped once full, so that a call naming
+    /// a new tenant each time does not grow the map without end.
+    #[test]
+    fn g4_the_tenants_buckets_are_bounded() {
+        let start = std::time::Instant::now();
+        let budget = KdsBudget::full_at(start);
+        let mut most = 0;
+        for n in 0..10_000u32 {
+            let _ = budget.take_for(Some(Uuid::from_u128(u128::from(n))), start + std::time::Duration::from_secs(1) * n);
+            most = most.max(budget.tenants());
+        }
+        assert!((1..=48).contains(&most), "{most} buckets at once");
+    }
+
+    /// G4, through the fetch itself: a tenant whose reports name a new chip
+    /// each time stops at its burst, and a fetch without a tenant (an
+    /// enrolment) is still made.
+    #[tokio::test]
+    async fn g4_one_tenants_forged_chips_leave_an_enrolment_its_fetch() {
+        let pck = Arc::new(PckCache::new(Arc::new(MockKmsClient::new()), "test"));
+        let fetcher = OneLevelCollateral::not_found();
+        let verifier = SnpVerifier::with_fetcher(pck, fetcher.clone());
+        let forged = |chip: u32| {
+            let mut report = altered_live_report();
+            report[CHIP_ID_OFFSET..CHIP_ID_OFFSET + 4].copy_from_slice(&chip.to_le_bytes());
+            report[CHIP_ID_OFFSET + 4] = 0xC6;
+            report
+        };
+        let tenant = VerifyContext { tenant_id: Some(Uuid::from_u128(1)), ..test_ctx() };
+        for chip in 0..KDS_FETCH_BURST {
+            let report = forged(chip);
+            let parsed = SnpVerifier::<MockKmsClient>::parse_report(&report).expect("it parses");
+            verifier.verified_vcek(&parsed, &report, &tenant).await.expect_err("a forged chip");
+        }
+        let burst = usize::try_from(KDS_TENANT_BURST).expect("fits");
+        // One more at most, should the test last a refill period.
+        let asked = fetcher.asked().len();
+        assert!((burst..=burst + 1).contains(&asked), "{asked} KDS calls, the tenant's burst {burst}");
+        let report = forged(u32::MAX);
+        let parsed = SnpVerifier::<MockKmsClient>::parse_report(&report).expect("it parses");
+        verifier.verified_vcek(&parsed, &report, &test_ctx()).await.expect_err("a forged chip");
+        assert!(fetcher.asked().len() > asked, "a call without a tenant is still asked");
     }
 
     /// S-KDSFLOOD: reports forged with a new `CHIP_ID` each time, every one

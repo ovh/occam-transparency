@@ -553,6 +553,10 @@ async fn inventory(
         .into_response()
 }
 
+/// What the inventory says of an OKMS key listing that fills a page (G37).
+const LISTING_CUT: &str =
+    "OKMS's key listing fills a page and may be cut: a key of this tenant that is in neither the registry nor this page is not shown";
+
 /// The tenant's OKMS keys: its registry rows and, by the naming rule, the
 /// keys OKMS lists. The registry is the database's (a failure is a 503); an
 /// OKMS that does not answer leaves the registry's names and says so.
@@ -566,9 +570,12 @@ async fn okms_kind(state: &AppState, tenant_id: Uuid) -> Result<InventoryKind, s
     let mut items: BTreeMap<String, String> =
         registry.into_iter().map(|(n, d)| (n, format!("registry: {d}"))).collect();
     let mut error = None;
-    match state.kms.list_keys().await {
+    match state.kms.key_listing().await {
         Ok(listed) => {
-            for k in listed.into_iter().filter(|k| is_tenant_key(&k.name, tenant_id)) {
+            if listed.partial {
+                error = Some(LISTING_CUT.to_owned());
+            }
+            for k in listed.entries.into_iter().filter(|k| is_tenant_key(&k.name, tenant_id)) {
                 items.insert(k.name, format!("OKMS: {} {}", k.key_type, k.state));
             }
         }

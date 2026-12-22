@@ -242,6 +242,7 @@ fn eat(nonce: &str, change: impl FnOnce(&mut serde_json::Value, &mut Option<Stri
         "eat_profile": format!("{ISSUER}/eat/profile/v2"),
         "ueid": "013f2a9c147b584e219f0d6c8b1a2d4e59",
         "eat_nonce": nonce,
+        "eat_nonce_bound": true,
         "policy_result": "pass",
         "tee_type": "SEV_SNP",
         "tenant_id": TENANT,
@@ -483,6 +484,13 @@ async fn each_refusal_has_its_code() {
     other_ca.push(0);
     r.ca_der = other_ca;
     says(&verdict(Fake::new(), r).await, code::NONCE_MISMATCH, "another CA");
+    // The nonce of this peer and key, which its TEE did not sign.
+    let r = request(good_eat(|c, _| {
+        c.as_object_mut().expect("claims").remove("eat_nonce_bound");
+    }));
+    says(&verdict(Fake::new(), r).await, code::NONCE_NOT_BOUND, "a nonce the hardware did not sign");
+    let r = request(good_eat(|c, _| c["eat_nonce_bound"] = serde_json::json!(false)));
+    says(&verdict(Fake::new(), r).await, code::NONCE_NOT_BOUND, "a nonce said not bound");
     let mut r = request(good_eat(|_, _| {}));
     r.node_name = String::new();
     says(&verdict(Fake::new(), r).await, "node_name_empty", "an empty name");
@@ -797,6 +805,7 @@ fn the_fixture_is_the_wire() {
     let codes: Vec<&str> = fx["refusal_codes"].as_array().expect("codes").iter().filter_map(|c| c.as_str()).collect();
     for c in [
         code::NONCE_MISMATCH,
+        code::NONCE_NOT_BOUND,
         code::NO_KID,
         code::UNKNOWN_KID,
         code::EVIDENCE_REFUSED,
@@ -814,7 +823,7 @@ fn the_fixture_is_the_wire() {
     ] {
         assert!(codes.contains(&c), "{c} is not in the fixture's list");
     }
-    assert_eq!(codes.len(), 15);
+    assert_eq!(codes.len(), 16);
 }
 
 /// The production reads map the control plane's statuses: 200 a body, 404

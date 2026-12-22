@@ -406,6 +406,13 @@ fn launch_problem(launch: Option<&serde_json::Value>) -> Result<(), String> {
     if cmdline.is_empty() {
         return Err(incomplete());
     }
+    // Both go into the command a third party is given to paste.
+    if !vcpu_type.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) || vcpu_type.is_empty() {
+        return Err(format!("the launch's vcpu_type {vcpu_type:?} is not letters, digits, '.', '_' and '-'"));
+    }
+    if cmdline.chars().any(char::is_control) {
+        return Err("the launch's cmdline carries a control character".to_owned());
+    }
     if vcpu_type.chars().count() > MAX_VCPU_TYPE || cmdline.chars().count() > MAX_CMDLINE {
         return Err(format!(
             "the launch's vcpu_type or cmdline is too long ({MAX_VCPU_TYPE} and {MAX_CMDLINE} characters at most)"

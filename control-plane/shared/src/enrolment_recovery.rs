@@ -39,12 +39,12 @@
 //!
 //! [`verify`] here (the key is the certificate's, P-256 only, and the
 //! signature verifies over this request's binding) and [`window_refusal`]
-//! (expired at most [`RECOVERY_WINDOW_SECS`] ago); then, read from the
-//! database: the serial is on file, the certificate is signed by the CA row
-//! it was recorded under, it is not revoked, it is the newest certificate of
-//! its enclave, and the quote derives that enclave (same tenant, node and
-//! measurement). Then every gate a renewal faces. The certificate is
-//! recorded `issued_via = 'recovery'`.
+//! (expired at most [`RECOVERY_WINDOW_SECS`] ago), the serial on file, signed
+//! by its CA row, unrevoked, no later certificate of its enclave presented:
+//! all before the quote is verified, and the certificate again after it. The
+//! quote derives that enclave (same tenant, node and measurement). Then every
+//! gate a renewal faces. The certificate is recorded
+//! `issued_via = 'recovery'`.
 //!
 //! Standalone: `p256` (with `pkcs8`), `x509-cert`, this crate's binding. Not
 //! built since 2026-12-21.
@@ -86,8 +86,8 @@ pub enum RecoveryRefusal {
     Issuer,
     /// The certificate is revoked.
     Revoked,
-    /// A newer certificate of the same enclave was issued: only the last one
-    /// recovers.
+    /// A newer certificate of the same enclave was presented: only the last
+    /// one in use recovers.
     NotNewest,
     /// Expired more than [`RECOVERY_WINDOW_SECS`] ago.
     OutsideWindow,

@@ -157,6 +157,34 @@ fn pinned(database_url: &str) -> Result<PgConnectOptions, sqlx::Error> {
     Ok(options.options([("search_path", SEARCH_PATH)]))
 }
 
+/// How long a readiness probe waits for `SELECT 1` ([`database_ready`]).
+///
+/// Below the kubelet's one-second default (the chart sets no
+/// `timeoutSeconds`), so that an outage is answered, and logged, by the
+/// service instead of by the kubelet giving up on it.
+pub const READYZ_DB_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(800);
+
+/// Whether the database behind `db` answers `SELECT 1` within
+/// [`READYZ_DB_TIMEOUT`]; when it does not, the reason is logged.
+///
+/// api-gw's `/readyz` since 2026-12-22 (G44): it asked the pool directly,
+/// whose own wait is ten seconds, so an outage took the pod out of service
+/// with no line saying why. The four other services still hold a copy each.
+pub async fn database_ready(db: &sqlx::PgPool) -> bool {
+    let probe = sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(db);
+    match tokio::time::timeout(READYZ_DB_TIMEOUT, probe).await {
+        Ok(Ok(_)) => true,
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "readiness: database unreachable");
+            false
+        }
+        Err(_) => {
+            tracing::warn!(timeout = ?READYZ_DB_TIMEOUT, "readiness: database did not answer in time");
+            false
+        }
+    }
+}
+
 /// The pin without the server's verification, for the database tests: their
 /// throwaway `PostgreSQL` has no certificate. Never compiled into a service.
 ///

@@ -2,9 +2,9 @@
 //!
 //! Written for the AMD VCEK list, below. Since 2026-09-23 the same check reads
 //! Intel's two lists as well - the PCK CA list, for the PCK certificate a
-//! quote carries, and the root CA list, for the CA that issued it - through
-//! [`check_at`] from `intel_collateral`, under the same fail-open-on-fetch
-//! policy and for the same reason.
+//! quote carries, and the root CA list, for the CA that issued it - from
+//! `intel_collateral`, under the same fail-open-on-fetch policy and for the
+//! same reason, and through [`read_at`] since 2026-12-22 (G5).
 //!
 //! # Why this exists
 //!
@@ -34,7 +34,8 @@
 //!    ([`check_at`]), because a stale list trusted silently is a revocation
 //!    that never arrives. Its revocations are not stale, though: since
 //!    2026-12-12 [`read_at`] reads them without the freshness refusal, for
-//!    the SEV-SNP verifier's list on hand (S-ARKCRLSTALE).
+//!    the SEV-SNP verifier's list on hand (S-ARKCRLSTALE), and since
+//!    2026-12-22 for Intel's (G5).
 //! 3. The subject's serial number against the revoked entries.
 //!
 //! # AMD's list is the ARK's
@@ -60,10 +61,10 @@
 //! What is NOT fail-open: a list that was read and names the serial. That
 //! refuses, always, whatever the list's age: a verified list past its
 //! `nextUpdate` can only name revocations that were true when it was
-//! signed, so the SEV-SNP verifier still honours what a stale cached list
-//! names ([`read_at`], S-ARKCRLSTALE, 2026-12-12). Nor is a list fetched
-//! just now and already past its `nextUpdate`: the SEV-SNP verifier refuses
-//! the attestation then ([`RevocationCheck::Expired`]), as the threat
+//! signed, so both verifiers still honour what a stale cached list names
+//! ([`read_at`], S-ARKCRLSTALE, 2026-12-12; Intel's, G5, 2026-12-22). Nor is
+//! a list fetched just now and already past its `nextUpdate`: the attestation
+//! is refused then ([`RevocationCheck::Expired`]), as the threat
 //! model's N6 states. A stale list that names nothing, and no list at all,
 //! remain fail-open.
 
@@ -95,8 +96,8 @@ pub enum RevocationCheck {
     /// The list was fetched just now, verified, names none of the
     /// certificates it was read for, and is past its `nextUpdate`: the
     /// manufacturer is serving a list it no longer stands behind. Refuses
-    /// (S-ARKCRLSTALE, 2026-12-12, the threat model's N6). Only the SEV-SNP
-    /// verifier answers it; [`check_at`] never does.
+    /// (S-ARKCRLSTALE, 2026-12-12, the threat model's N6). Both verifiers
+    /// answer it; [`check_at`] never does.
     Expired,
 }
 
@@ -204,10 +205,9 @@ pub fn check(
 
 /// [`check`], at a given time.
 ///
-/// Also the entry point for Intel's PCK and root CA lists since 2026-09-23,
-/// which is why the messages below no longer say "AMD": the rule is the same
-/// for both manufacturers, and a test pinned to the day its list was captured
-/// needs the clock as a parameter.
+/// The messages below do not say "AMD": the rule is the same for both
+/// manufacturers. The clock is a parameter for the tests, pinned to the day
+/// their list was captured; both verifiers read through [`read_at`].
 ///
 /// # Errors
 ///

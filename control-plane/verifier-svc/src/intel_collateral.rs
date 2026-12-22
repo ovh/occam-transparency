@@ -26,8 +26,10 @@
 //!
 //! | What fails | Result |
 //! |---|---|
-//! | a revocation list cannot be fetched or verified | proceed - the same fail-open trade as the AMD list, for the same reason, logged at `error` |
-//! | a list names the PCK or its CA | `Revoked` |
+//! | a revocation list cannot be fetched or verified, and none is cached | proceed - the same fail-open trade as the AMD list, for the same reason, logged at `error` |
+//! | a list names the PCK or its CA | `Revoked`, a list past its `nextUpdate` included (G5, 2026-12-22) |
+//! | the cached list is past its `nextUpdate` and names neither | proceed, logged at `error`: it says nothing current |
+//! | a list Intel serves just now is past its `nextUpdate` and names neither | `Unknown`, refused, as the AMD list is (the threat model's N6; it proceeded until 2026-12-22) |
 //! | the QE, or the TDX module, is not the one Intel publishes | refused, `QuoteVerificationFailed` - a foreign enclave is not an out-of-date one |
 //! | a document cannot be fetched, is unsigned, stale, or for another platform | `Unknown`, refused by the verifier |
 //!
@@ -179,12 +181,22 @@ impl IntelCollateral {
         td: Option<&TdTcb>,
         now: DateTime<Utc>,
     ) -> Result<IntelAppraisal, AttestationError> {
-        if self.revoked(section, pck, now).await {
-            return Ok(IntelAppraisal {
-                status: TcbStatus::Revoked,
-                detail: None,
-                cause: TcbRefusalCause::IntelRevoked,
-            });
+        match self.revocation(section, pck, now).await {
+            RevocationCheck::Revoked => {
+                return Ok(IntelAppraisal {
+                    status: TcbStatus::Revoked,
+                    detail: None,
+                    cause: TcbRefusalCause::IntelRevoked,
+                });
+            }
+            RevocationCheck::Expired => {
+                return Ok(IntelAppraisal {
+                    status: TcbStatus::Unknown,
+                    detail: None,
+                    cause: TcbRefusalCause::IntelCollateralUnavailable,
+                });
+            }
+            RevocationCheck::NotRevoked | RevocationCheck::Unavailable => {}
         }
         let qe = self.qe_status(tee, section, now).await?;
         let (platform, info) = self.platform_status(tee, pck, td, now).await?;
@@ -286,24 +298,26 @@ impl IntelCollateral {
         Ok((status, Some(info)))
     }
 
-    /// Whether Intel has revoked the PCK certificate, or the CA that issued it.
+    /// What Intel's lists say of the PCK certificate and of the CA that
+    /// issued it: `Revoked` when either is named, `Expired` when a list Intel
+    /// served just now is past its `nextUpdate` and names neither.
     ///
-    /// Fail-open on anything that is not a positive revocation - see the
-    /// module note - and logged at `error` when a list could not be read.
-    async fn revoked(
+    /// Fail-open on a list that is missing - see the module note - and logged
+    /// at `error` when one could not be read.
+    async fn revocation(
         &self,
         section: &SignatureSection,
         pck: &PckExtensions,
         now: DateTime<Utc>,
-    ) -> bool {
+    ) -> RevocationCheck {
         let Some(leaf) = crate::chain::all_certs(&section.pck.leaf)
             .into_iter()
             .next()
         else {
-            return false;
+            return RevocationCheck::Unavailable;
         };
         let Ok(leaf_issuer) = leaf.tbs_certificate.issuer.to_der() else {
-            return false;
+            return RevocationCheck::Unavailable;
         };
         // Candidates for the PCK CA: only certificates carrying the leaf's
         // issuer name. The path to the pinned root has already been validated,
@@ -319,55 +333,88 @@ impl IntelCollateral {
             .collect();
         let root: Vec<Certificate> = crate::chain::all_certs(crate::anchors::intel_root_pem());
 
-        if self.listed(IntelCrl::Pck(pck.ca), &cas, &leaf, now).await {
+        let mut verdict = self.listed(IntelCrl::Pck(pck.ca), &cas, &leaf, now).await;
+        if verdict == RevocationCheck::Revoked {
             tracing::error!("Intel has revoked this PCK certificate");
-            return true;
+            return verdict;
         }
         for ca in &cas {
-            if self.listed(IntelCrl::Root, &root, ca, now).await {
-                tracing::error!("Intel has revoked the CA that issued this PCK certificate");
-                return true;
+            match self.listed(IntelCrl::Root, &root, ca, now).await {
+                RevocationCheck::Revoked => {
+                    tracing::error!("Intel has revoked the CA that issued this PCK certificate");
+                    return RevocationCheck::Revoked;
+                }
+                // Kept for the end: a CA not read yet may be named.
+                RevocationCheck::Expired => verdict = RevocationCheck::Expired,
+                RevocationCheck::NotRevoked | RevocationCheck::Unavailable => {}
             }
         }
-        false
+        verdict
     }
 
-    /// Whether `subject` is on `crl`, signed by one of `issuers`.
+    /// What `crl`, signed by one of `issuers`, says of `subject`.
+    ///
+    /// The rules of `SnpVerifier::vcek_revocation` (S-ARKCRLSTALE, G5): a
+    /// verified list revokes what it names whatever its age, for a
+    /// revocation is never undone; past its `nextUpdate` and naming nothing,
+    /// the cached one is no list at all and the one served just now is
+    /// `Expired`; one served just now that does not verify is not cached and
+    /// does not stand in for the one that is.
     async fn listed(
         &self,
         crl: IntelCrl,
         issuers: &[Certificate],
         subject: &Certificate,
         now: DateTime<Utc>,
-    ) -> bool {
-        let cached = fresh(&self.crls, &crl, CRL_TTL);
-        let (der, fetched) = if let Some(der) = cached {
-            (der, false)
-        } else {
-            match self.fetcher.fetch_intel_crl(crl).await {
-                Ok(der) => (der, true),
-                Err(e) => {
-                    tracing::warn!(url = %crl.url(), error = %e, "Intel CRL could not be fetched - falling back to any cached list");
-                    let Some(der) = any(&self.crls, &crl) else {
-                        tracing::error!(url = %crl.url(), "no Intel CRL available - revocation NOT checked");
-                        return false;
-                    };
-                    (der, false)
+    ) -> RevocationCheck {
+        let read = |der: &[u8]| {
+            crate::crl::read_at(der, issuers, subject, SystemTime::from(now)).map(|list| {
+                if list.revoked {
+                    RevocationCheck::Revoked
+                } else if list.expired {
+                    RevocationCheck::Expired
+                } else {
+                    RevocationCheck::NotRevoked
                 }
+            })
+        };
+        let on_hand = |der: &[u8]| match read(der) {
+            Ok(RevocationCheck::Expired) => {
+                tracing::error!(url = %crl.url(), "the cached Intel CRL is past its nextUpdate and does not name this certificate - revocation NOT checked");
+                RevocationCheck::Unavailable
+            }
+            Ok(verdict) => verdict,
+            Err(e) => {
+                tracing::error!(url = %crl.url(), error = %e, "the cached Intel CRL is unusable - revocation NOT checked");
+                RevocationCheck::Unavailable
             }
         };
-        match crate::crl::check_at(&der, issuers, subject, SystemTime::from(now)) {
-            Ok(verdict) => {
-                if fetched {
-                    remember(&self.crls, crl, der);
+        if let Some(der) = fresh(&self.crls, &crl, CRL_TTL) {
+            return on_hand(&der);
+        }
+        match self.fetcher.fetch_intel_crl(crl).await {
+            Ok(der) => match read(&der) {
+                Ok(RevocationCheck::Expired) => {
+                    tracing::error!(url = %crl.url(), "the CRL Intel served is past its nextUpdate - not cached, the attestation refused (threat model N6)");
+                    return RevocationCheck::Expired;
                 }
-                verdict == RevocationCheck::Revoked
-            }
+                Ok(verdict) => {
+                    remember(&self.crls, crl, der);
+                    return verdict;
+                }
+                Err(e) => {
+                    tracing::error!(url = %crl.url(), error = %e, "the CRL Intel served does not verify - not cached; falling back to any cached list");
+                }
+            },
             Err(e) => {
-                tracing::error!(url = %crl.url(), error = %e, "Intel CRL unusable - revocation NOT checked");
-                false
+                tracing::warn!(url = %crl.url(), error = %e, "Intel CRL could not be fetched - falling back to any cached list");
             }
         }
+        let Some(der) = any(&self.crls, &crl) else {
+            tracing::error!(url = %crl.url(), "no Intel CRL available - revocation NOT checked");
+            return RevocationCheck::Unavailable;
+        };
+        on_hand(&der)
     }
 
     /// A document, and whether it was fetched just now (and so is not cached
@@ -665,8 +712,9 @@ mod tests {
         let (section, pck, td) = evidence();
         let now = CapturedIntelCollateral::captured_at();
 
-        assert!(
-            !intel.revoked(&section, &pck, now).await,
+        assert_eq!(
+            intel.revocation(&section, &pck, now).await,
+            RevocationCheck::NotRevoked,
             "the PCK is on no list"
         );
         assert_eq!(
@@ -704,6 +752,112 @@ mod tests {
             first,
             "all four were cached"
         );
+    }
+
+    /// Answers every CRL request with one list, or with an error, and
+    /// nothing else.
+    struct OneList(Option<Vec<u8>>);
+
+    #[async_trait::async_trait]
+    impl CollateralFetcher for OneList {
+        async fn fetch_intel_document(
+            &self,
+            document: IntelDocument,
+        ) -> Result<IntelSignedDocument, AttestationError> {
+            Err(AttestationError::Internal(anyhow::anyhow!("no {}", document.url())))
+        }
+
+        async fn fetch_intel_crl(&self, crl: IntelCrl) -> Result<Vec<u8>, AttestationError> {
+            self.0.clone().ok_or_else(|| AttestationError::Internal(anyhow::anyhow!("no {}", crl.url())))
+        }
+
+        async fn fetch_vcek_amd(
+            &self,
+            _chip_id: &[u8],
+            _processor_model: &str,
+            _tcb_fields: &[u8; 8],
+        ) -> Result<crate::collateral_client::PckFetchResult, AttestationError> {
+            Err(AttestationError::Internal(anyhow::anyhow!("lists only")))
+        }
+
+        async fn fetch_vcek_crl(&self, _processor_model: &str) -> Result<Vec<u8>, AttestationError> {
+            Err(AttestationError::Internal(anyhow::anyhow!("lists only")))
+        }
+    }
+
+    /// G5 (2026-12-22): an Intel list is read as AMD's is since
+    /// S-ARKCRLSTALE. Past its `nextUpdate` it still revokes what it names,
+    /// on hand or served just now; naming nothing, the one on hand is no
+    /// list and the one served refuses and is not cached; and a served list
+    /// that does not verify leaves the one on hand to answer. The lists are
+    /// the test PKI's, whose rules do not depend on who signed them: Intel
+    /// publishes no expired list naming a certificate of ours.
+    #[tokio::test]
+    async fn g5_an_intel_list_past_its_next_update_still_revokes_what_it_names() {
+        use x509_cert::der::Decode as _;
+        const REVOKED: &[u8] = include_bytes!("../tests/fixtures/amd/test-pki/crl-ask-revoked.der");
+        const EMPTY: &[u8] = include_bytes!("../tests/fixtures/amd/test-pki/crl-empty.der");
+        const WRONG_KEY: &[u8] = include_bytes!("../tests/fixtures/amd/test-pki/crl-wrong-key.der");
+        let cert = |der: &[u8]| Certificate::from_der(der).expect("a test certificate");
+        let issuers = [cert(include_bytes!("../tests/fixtures/amd/test-pki/ark.der"))];
+        let subject = cert(include_bytes!("../tests/fixtures/amd/test-pki/ask.der"));
+        // The test lists are valid from 2026-11-01 to 2099-01-01.
+        let within = DateTime::from_timestamp(1_794_268_800, 0).expect("2026-11-10");
+        let past = DateTime::from_timestamp(4_102_444_800, 0).expect("2100-01-01");
+        let old = CRL_TTL + Duration::from_secs(60);
+        for (served, cached, now, want, kept) in [
+            // On hand alone: Intel cannot be reached.
+            (None, Some(REVOKED), within, RevocationCheck::Revoked, true),
+            (None, Some(REVOKED), past, RevocationCheck::Revoked, true),
+            (None, Some(EMPTY), within, RevocationCheck::NotRevoked, true),
+            (None, Some(EMPTY), past, RevocationCheck::Unavailable, true),
+            (None, None, within, RevocationCheck::Unavailable, false),
+            // Served just now.
+            (Some(REVOKED), None, past, RevocationCheck::Revoked, true),
+            (Some(EMPTY), None, within, RevocationCheck::NotRevoked, true),
+            (Some(EMPTY), None, past, RevocationCheck::Expired, false),
+            // Served and signed by a stranger.
+            (Some(WRONG_KEY), None, within, RevocationCheck::Unavailable, false),
+            (Some(WRONG_KEY), Some(REVOKED), within, RevocationCheck::Revoked, true),
+        ] {
+            let intel = IntelCollateral::new(Arc::new(OneList(served.map(<[u8]>::to_vec))));
+            if let Some(der) = cached {
+                // Older than `CRL_TTL`, so that a fetch is tried first.
+                let entry = Cached {
+                    value: der.to_vec(),
+                    fetched_at: Instant::now().checked_sub(old).expect("a machine up for six hours"),
+                };
+                intel.crls.lock().expect("unpoisoned").insert(IntelCrl::Root, entry);
+            }
+            let got = intel.listed(IntelCrl::Root, &issuers, &subject, now).await;
+            assert_eq!(got, want, "served {:?}, cached {:?}, {now}", served.map(<[u8]>::len), cached.map(<[u8]>::len));
+            assert_eq!(any(&intel.crls, &IntelCrl::Root).is_some(), kept, "{want:?}: kept");
+            if kept {
+                // And from the fresh entry, no fetch made.
+                let der = any(&intel.crls, &IntelCrl::Root).expect("kept");
+                remember(&intel.crls, IntelCrl::Root, der);
+                assert_eq!(intel.listed(IntelCrl::Root, &issuers, &subject, now).await, want);
+            }
+        }
+    }
+
+    /// G5: a list Intel serves already past its `nextUpdate` gives no
+    /// verdict, before the documents are asked for, and blames the
+    /// collateral, not the platform.
+    #[tokio::test]
+    async fn g5_an_expired_list_served_by_intel_refuses_the_quote() {
+        let list = include_bytes!("../tests/fixtures/intel/pcs/pck-platform-ca.crl").to_vec();
+        let intel = IntelCollateral::new(Arc::new(OneList(Some(list))));
+        let (section, pck, td) = evidence();
+        // The captured list's `nextUpdate` is 2026-10-23.
+        let later = CapturedIntelCollateral::captured_at() + chrono::Duration::days(60);
+        assert_eq!(intel.revocation(&section, &pck, later).await, RevocationCheck::Expired);
+        let appraisal = intel
+            .appraise_with_detail(IntelTee::Tdx, &section, &pck, Some(&td), later)
+            .await
+            .expect("no identity mismatch");
+        assert_eq!(appraisal.status, TcbStatus::Unknown);
+        assert_eq!(appraisal.cause, TcbRefusalCause::IntelCollateralUnavailable);
     }
 
     /// Stale is stale: a month after capture the same collateral grades

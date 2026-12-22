@@ -78,10 +78,10 @@ async fn a_stream_asked_and_answered_whole_is_read_whole() {
 #[test]
 fn an_error_event_is_one_sse_event_with_the_code() {
     let text = String::from_utf8(error_event(&error::UPSTREAM_STREAM_INTERRUPTED)).expect("utf8");
-    assert!(text.starts_with("event: error\ndata: {"), "{text}");
+    assert!(text.starts_with("\n\nevent: error\ndata: {"), "{text}");
     assert!(text.ends_with("}\n\n"));
     assert!(text.contains(r#""code":"upstream_stream_interrupted""#));
-    assert_eq!(text.matches('\n').count(), 3, "one data line");
+    assert_eq!(text.matches('\n').count(), 5, "one data line, an empty line before");
 }
 
 /// CI-2c: `authorization` is read for the gateway's own check and kept out

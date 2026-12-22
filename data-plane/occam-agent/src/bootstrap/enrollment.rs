@@ -81,7 +81,9 @@
 //! answer is `403 OCCAM_ERR_002`, never final here: the heartbeat loop stops,
 //! systemd restarts the agent, which enrols with its credential. A credential
 //! refusal (`OCCAM_ERR_018`, an older control plane that ignores the field)
-//! is not recorded as final on this route.
+//! is not recorded as final on this route. A 4xx oCCAM did not write (the
+//! ingress's own `404 page not found` while its routes load) decided nothing:
+//! it is transient on this route, the nonce's included (2026-12-22).
 //!
 //! # When the certificate is renewed
 //!
@@ -375,6 +377,28 @@ const fn is_transient(delivery: Delivery, rate_limited: bool) -> bool {
     rate_limited || matches!(delivery, Delivery::NotDelivered | Delivery::Unknown)
 }
 
+/// Whether an answer's body is a refusal oCCAM wrote: its error shape, with a
+/// code of its own. The code is read as text, so that one this agent does not
+/// know yet is still the control plane's.
+fn is_occam_refusal(body: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Coded {
+        error_code: String,
+    }
+    serde_json::from_str::<Coded>(body).is_ok_and(|b| b.error_code.starts_with("OCCAM_ERR_"))
+}
+
+/// Whether a recovery met a 4xx oCCAM did not write (2026-12-22).
+///
+/// An ingress back before its routes answers a bare 404. Nothing judged the
+/// recovery, and stopping on it would wipe the one key that proves it, so it
+/// is worth another attempt. Only on [`Route::Recover`]: a first enrolment
+/// and a renewal read a 4xx as they did, `--claim-once`'s exit code with
+/// them.
+fn is_undecided_recovery(route: Route<'_>, status: reqwest::StatusCode, body: &str) -> bool {
+    matches!(route, Route::Recover(_)) && status.is_client_error() && !is_occam_refusal(body)
+}
+
 /// A failed attempt, and what it says about the control plane's state.
 struct AttemptFailed {
     error: occam_shared::AgentError,
@@ -645,9 +669,9 @@ impl EnrollmentClient {
     ///
     /// # Errors
     ///
-    /// As [`Self::enroll`]; [`Self::failure_is_transient`] tells an outage
-    /// (retried) from a refusal (the caller stops, and the restarted agent
-    /// enrols with its credential). No stored certificate is a refusal.
+    /// As [`Self::enroll`]; [`Self::failure_is_transient`] tells an outage, a
+    /// 4xx oCCAM did not write included (retried), from a refusal (the caller
+    /// stops, and the restarted agent enrols with its credential). No stored certificate is a refusal.
     pub async fn recover(
         &self,
         config: &AgentConfig,
@@ -829,7 +853,7 @@ impl EnrollmentClient {
         // quote and one round trip. A new one on every call: this function
         // is also the renewal, and a nonce is spent by the first enrolment
         // whose quote verifies.
-        let nonce = self.fetch_enrolment_nonce().await?;
+        let nonce = self.fetch_enrolment_nonce(route).await?;
 
         // The self-quote, bound to the server nonce, the CSR *and* the
         // encryption key.
@@ -910,8 +934,9 @@ impl EnrollmentClient {
     ///
     /// No nonce issues nothing, so every failure here delivered nothing,
     /// but only a 4xx refused this enrolment (CLAIM-75, 2026-10-15): a 5xx
-    /// or no connection is transient, and `--claim-once` exits 75 on it.
-    async fn fetch_enrolment_nonce(&self) -> Result<[u8; NONCE_LEN], AttemptFailed> {
+    /// or no connection is transient, and `--claim-once` exits 75 on it. On
+    /// a recovery, only a 4xx oCCAM wrote ([`is_undecided_recovery`]).
+    async fn fetch_enrolment_nonce(&self, route: Route<'_>) -> Result<[u8; NONCE_LEN], AttemptFailed> {
         let url = format!("{}/v1/enroll/nonce", self.cp_endpoint);
         let resp = self
             .http_client
@@ -922,15 +947,19 @@ impl EnrollmentClient {
         if !resp.status().is_success() {
             let status = resp.status();
             let body = crate::http_limits::excerpt(resp).await;
+            let error = occam_shared::AgentError::BootstrapFailed {
+                reason: format!("Enrolment nonce refused by CP: status={status}, body={body}"),
+            };
+            if is_undecided_recovery(route, status, &body) {
+                return Err(AttemptFailed::not_delivered(error));
+            }
             return Err(AttemptFailed {
                 delivery: if status.is_client_error() {
                     Delivery::Refused
                 } else {
                     Delivery::NotDelivered
                 },
-                error: occam_shared::AgentError::BootstrapFailed {
-                    reason: format!("Enrolment nonce refused by CP: status={status}, body={body}"),
-                },
+                error,
                 route_missing: false,
                 rate_limited: status == reqwest::StatusCode::TOO_MANY_REQUESTS,
             });
@@ -1015,7 +1044,11 @@ impl EnrollmentClient {
                 *self.node_revoked.lock().unwrap_or_else(PoisonError::into_inner) = Some(refusal);
             }
             return Err(AttemptFailed {
-                delivery: delivery_of_status(status, &body),
+                delivery: if is_undecided_recovery(route, status, &body) {
+                    Delivery::NotDelivered
+                } else {
+                    delivery_of_status(status, &body)
+                },
                 error: occam_shared::AgentError::BootstrapFailed {
                     reason: format!("Enrollment rejected by CP: status={status}, body={body}"),
                 },
@@ -1280,6 +1313,27 @@ mod tests {
         };
         let v = serde_json::to_value(&req).expect("serialises");
         assert_eq!(v["enrolment_nonce"].as_array().map(Vec::len), Some(NONCE_LEN));
+    }
+
+    /// On a recovery a 4xx decides only when oCCAM wrote it (2026-12-22): its
+    /// error shape and code, a code this agent does not know included. A
+    /// first enrolment's 4xx is read as before.
+    #[test]
+    fn r_agentrecover_only_a_refusal_occam_wrote_decides_a_recovery() {
+        let status = |code: u16| reqwest::StatusCode::from_u16(code).expect("status");
+        let material = RecoveryMaterial {
+            cert_der: Vec::new(),
+            private_key: Zeroizing::new(Vec::new()),
+        };
+        let recover = Route::Recover(&material);
+        for body in ["404 page not found", "", "{}", r#"{"error_code":404}"#, r#"{"error_code":"not_found"}"#] {
+            assert!(is_undecided_recovery(recover, status(404), body), "{body:?} taken for oCCAM's");
+            assert!(!is_undecided_recovery(Route::Enrol, status(404), body), "{body:?}: a first enrolment");
+        }
+        for code in ["OCCAM_ERR_002", "OCCAM_ERR_999"] {
+            let body = format!(r#"{{"error_code":"{code}","message":"m","request_id":"r"}}"#);
+            assert!(!is_undecided_recovery(recover, status(403), &body), "{code} not taken for a refusal");
+        }
     }
 
     // ── An answer lost on the way back (2026-10-05) ──────────────────────

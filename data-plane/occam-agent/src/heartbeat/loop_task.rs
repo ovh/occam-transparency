@@ -41,9 +41,10 @@
 //!   until then the agent retried for ever and never restarted - and
 //!   recovers by attestation on the public route instead
 //!   ([`EnrollmentClient::recover`]), retried on the heartbeat's backoff while
-//!   the control plane is unreachable or answers 5xx or 429. Refused (another
-//!   4xx), it stops: the process exits 1, systemd restarts it, and it enrols
-//!   with its credential. The final exits (77, 79) are unchanged.
+//!   the control plane is unreachable or answers 5xx, 429 or a 4xx oCCAM did
+//!   not write (an ingress without its routes yet). Refused (a 4xx carrying
+//!   an oCCAM code), it stops: the process exits 1, systemd restarts it, and
+//!   it enrols with its credential. The final exits (77, 79) are unchanged.
 //!
 //! SECURITY: The heartbeat carries the enclave status. If the CP responds
 //! with `ok: false`, the agent stops processing workloads immediately.
@@ -89,8 +90,9 @@ enum Renewal {
 enum Recovery {
     /// A new certificate is in the store: the loop goes on.
     Recovered,
-    /// The control plane unreachable, a 5xx or a 429: retried on the
-    /// heartbeat's backoff, nothing else sent meanwhile.
+    /// The control plane unreachable, a 5xx, a 429 or a 4xx oCCAM did not
+    /// write: retried on the heartbeat's backoff, the identity kept, nothing
+    /// else sent meanwhile.
     Unavailable,
     /// Refused: the agent stops (exit 1, or 77 or 79 for the final codes
     /// `main` reads), and the restarted agent enrols with its credential.
@@ -707,11 +709,12 @@ impl HeartbeatLoop {
     /// ([`EnrollmentClient::recover`]).
     ///
     /// Recovered, the new identity is in the store and the loop goes on, no
-    /// restart. Unreachable, a 5xx or a 429: tried again on the backoff.
-    /// Refused under a retired policy or as a revoked node: stop, `main`
-    /// exiting 77 or 79 as for a renewal. Any other refusal: stop, exit 1,
-    /// and the restarted agent enrols with its credential (the way back the
-    /// incident lacked when the credential itself was valid).
+    /// restart. Unreachable, a 5xx, a 429 or a 4xx oCCAM did not write: tried
+    /// again on the backoff. Refused under a retired policy or as a revoked
+    /// node: stop, `main` exiting 77 or 79 as for a renewal. Any other
+    /// refusal oCCAM wrote: stop, exit 1, and the restarted agent enrols with
+    /// its credential (the way back the incident lacked when the credential
+    /// itself was valid).
     async fn recover(&self) -> Recovery {
         tracing::warn!(
             "The certificate has expired: recovering by attestation over the public route \
@@ -740,7 +743,7 @@ impl HeartbeatLoop {
                     return Recovery::Stop;
                 }
                 if self.enrollment_client.failure_is_transient() {
-                    tracing::warn!(error = %e, "The recovery did not reach a decision (unreachable, 5xx or 429): retrying on the backoff");
+                    tracing::warn!(error = %e, "The recovery did not reach a decision (unreachable, 5xx, 429 or a 4xx oCCAM did not write): retrying on the backoff");
                     return Recovery::Unavailable;
                 }
                 tracing::error!(
@@ -1400,6 +1403,36 @@ mod tests {
             stub.asked()
         );
         assert!(looped.cert_store.holds_expired_identity().await);
+    }
+
+    /// A 404 the ingress writes while its routes load, on the nonce route
+    /// then on `/v1/enroll`, stops nothing (2026-12-22): the identity is kept,
+    /// the recovery tried again on the backoff, and it passes once the
+    /// service answers.
+    #[tokio::test]
+    async fn r_agentrecover_a_404_of_the_ingress_is_retried_and_the_key_kept() {
+        let bare = || "404 page not found".to_owned();
+        let nonce = serde_json::to_string(&occam_shared::types::EnrollNonceResponse {
+            nonce: vec![7; occam_shared::enrolment_nonce::NONCE_LEN],
+            expires_in: 300,
+        })
+        .expect("serialises");
+        let stub = serve(vec![
+            ("/v1/enroll/nonce", "404 Not Found", bare()),
+            ("/v1/enroll/nonce", "200 OK", nonce),
+            ("/v1/enroll", "404 Not Found", bare()),
+            ("/v1/enroll", "200 OK", recovered_answer()),
+        ])
+        .await;
+        let (mut looped, stop, held) = expired_loop(&stub, unreachable_client()).await;
+        // Two waits, of at most 2 s and 4 s.
+        run_for(&mut looped, &stop, 9).await;
+        let count = |path: &str| stub.asked().iter().filter(|p| *p == path).count();
+        assert_eq!(count("/v1/enroll/nonce"), 3, "{:?}", stub.asked());
+        assert_eq!(count("/v1/enroll"), 2, "{:?}", stub.asked());
+        let body = stub.body_of("/v1/enroll").expect("the recovery's body");
+        assert_eq!(body["enrolment_recovery"]["certificate"], serde_json::json!(held), "not the certificate held");
+        assert!(looped.cert_store.has_valid_identity().await, "the recovered identity is not in the store");
     }
 
     /// The control plane's routes for a renewal, the enrolment answered

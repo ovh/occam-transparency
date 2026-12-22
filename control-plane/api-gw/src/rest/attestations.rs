@@ -752,7 +752,7 @@ fn purge_record_tenants(mut by_tenant: Vec<(Uuid, i64)>, scope: Option<Uuid>) ->
 ///
 /// A refusal has no Attestation Result, so nothing else keeps it; seven days
 /// covers the time between an incident and somebody asking why.
-const REFUSAL_RETENTION_DAYS: i32 = 7;
+pub const REFUSAL_RETENTION_DAYS: i32 = 7;
 
 /// What a purge deletes: neither a record whose Attestation Result is still
 /// live (revocation is built from it), nor a refusal younger than

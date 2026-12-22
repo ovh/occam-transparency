@@ -35,6 +35,7 @@
 #![allow(clippy::future_not_send)]
 #![allow(dead_code)]
 
+mod attestation_retention;
 mod jwks;
 mod jwt;
 mod keycloak_onboard;
@@ -260,6 +261,13 @@ async fn main() -> anyhow::Result<()> {
     let dp_bundle_url_prefix = rest::dp_bundle::bundle_prefix_from_env().map_err(|e| anyhow::anyhow!("{e}"))?;
     info!(dp_bundle_url_prefix = ?dp_bundle_url_prefix, "bundle bucket (OCCAM_DP_BUNDLE_URL_PREFIX)");
 
+    // Attestation records' retention (G38): off unless
+    // OCCAM_ATTESTATION_RETENTION_DAYS says a number of days; a value that is
+    // not one stops the start.
+    let attestation_retention =
+        attestation_retention::retention_days_from_env().map_err(|e| anyhow::anyhow!("{e}"))?;
+    info!(days = ?attestation_retention, "attestation record retention (OCCAM_ATTESTATION_RETENTION_DAYS)");
+
     // ── result signer ───────────────────────────────────────────────────
     // SECURITY: no fallback between the two modes. `tee` that cannot obtain
     // its report refuses to start rather than serve an OKMS key under a
@@ -277,7 +285,21 @@ async fn main() -> anyhow::Result<()> {
 
     // ── bootstrap regional KMS keys ──────────────────────────────────
     {
+        use occam_shared::kms_client::{ensure_key, listed_key_id};
         use occam_shared::types::{KeyRef, KeyType};
+
+        // One listing of OKMS's keys for the whole start (G42, 2026-12-22):
+        // `create_key` lists them all again each time, once per tenant until
+        // then, at the moment a deploy relaunches every replica. Only a name
+        // this listing does not show active goes through it. A listing that
+        // failed asks for each key, as before.
+        let listed = match kms.key_listing().await {
+            Ok(listing) => Some(listing),
+            Err(e) => {
+                tracing::warn!(error = %e, "OKMS did not list its keys at start; each key is asked for on its own");
+                None
+            }
+        };
 
         // Resolu avant la liste : voir le commentaire sur la racine PKI.
         let root_key_ref = occam_shared::kms_client::resolve_pki_root(kms.as_ref(), &region).await;
@@ -320,15 +342,21 @@ async fn main() -> anyhow::Result<()> {
             (root_key_ref, KeyType::EcP256, "regional PKI root"),
         ];
         for (key_ref, key_type, desc) in &regional_keys {
-            match kms.create_key(key_ref, *key_type).await {
-                Ok(true) => info!(key_ref = %key_ref, "Bootstrapped regional key: {desc}"),
-                Ok(false) => info!(key_ref = %key_ref, "Regional key already exists: {desc}"),
+            let okms_id = match ensure_key(kms.as_ref(), listed.as_ref(), key_ref, *key_type).await {
+                Ok(key) => {
+                    if key.created {
+                        info!(key_ref = %key_ref, "Bootstrapped regional key: {desc}");
+                    } else {
+                        info!(key_ref = %key_ref, "Regional key already exists: {desc}");
+                    }
+                    key.okms_id
+                }
                 Err(e) => {
                     tracing::warn!(key_ref = %key_ref, error = %e, "Failed to bootstrap regional key: {desc} (will retry on use)");
+                    None
                 }
-            }
+            };
             // Register the key reference in the DB so the UI can display it.
-            let okms_id = kms.get_key_id(key_ref).await.ok().flatten();
             let okms_type = match key_type {
                 KeyType::EcP256 => "EC",
                 KeyType::Aes256 | KeyType::HmacSha256 => "oct",
@@ -370,13 +398,7 @@ async fn main() -> anyhow::Result<()> {
         // pas les quatre d'un tenant.
         provision_system_tenant(&db, kms.as_ref(), &region).await;
 
-        let tenants: Vec<(uuid::Uuid, String)> = sqlx::query_as(
-            "SELECT id, home_region FROM tenants WHERE name <> '__system__' AND status <> 'deleted'",
-        )
-        .fetch_all(&db)
-        .await
-        .unwrap_or_default();
-        for (tenant_id, home_region) in tenants {
+        for (tenant_id, home_region) in live_tenants(&db).await {
             let Ok(tenant_region) = occam_shared::region::validate(&home_region) else {
                 tracing::error!(
                     tenant_id = %tenant_id,
@@ -386,17 +408,23 @@ async fn main() -> anyhow::Result<()> {
                 continue;
             };
             let enc_ref = KeyRef::tenant_encryption_in(tenant_id, &tenant_region);
-            match kms.create_key(&enc_ref, KeyType::Aes256).await {
-                Ok(true) => info!(tenant_id = %tenant_id, key_ref = %enc_ref, "Provisioned the missing regional encryption key of an existing tenant"),
-                Ok(false) => {}
-                Err(e) => tracing::error!(
-                    tenant_id = %tenant_id,
-                    key_ref = %enc_ref,
-                    error = %e,
-                    "could not provision the tenant's regional encryption key; every seal for this tenant will fail"
-                ),
-            }
-            let okms_id = kms.get_key_id(&enc_ref).await.ok().flatten();
+            let okms_id = match ensure_key(kms.as_ref(), listed.as_ref(), &enc_ref, KeyType::Aes256).await {
+                Ok(key) => {
+                    if key.created {
+                        info!(tenant_id = %tenant_id, key_ref = %enc_ref, "Provisioned the missing regional encryption key of an existing tenant");
+                    }
+                    key.okms_id
+                }
+                Err(e) => {
+                    tracing::error!(
+                        tenant_id = %tenant_id,
+                        key_ref = %enc_ref,
+                        error = %e,
+                        "could not provision the tenant's regional encryption key; every seal for this tenant will fail"
+                    );
+                    None
+                }
+            };
             crate::rest::kms::log_registry_write(
                 sqlx::query(
                     "INSERT INTO kms_keys (name, okms_id, okms_type, scope, tenant_id, region) \
@@ -423,7 +451,7 @@ async fn main() -> anyhow::Result<()> {
             // it. The replay now spares rows with an `okms_id`; this puts back
             // a row already lost.
             let pki_ref = KeyRef::pki_ca(tenant_id, &tenant_region);
-            if let Some(pki_okms_id) = kms.get_key_id(&pki_ref).await.ok().flatten() {
+            if let Some(pki_okms_id) = listed_key_id(kms.as_ref(), listed.as_ref(), &pki_ref).await {
                 crate::rest::kms::log_registry_write(
                     sqlx::query(
                         "INSERT INTO kms_keys (name, okms_id, okms_type, scope, tenant_id, region) \
@@ -621,6 +649,12 @@ async fn main() -> anyhow::Result<()> {
     // and, with mail settings in force, claims the episode's mail before
     // it sends it: one replica sends. See `rest::tcb_watch_mail`.
     tokio::spawn(rest::tcb_watch_mail::late_check_forever(state.clone()));
+
+    // ── the attestation records' retention (G38, 2026-12-22) ────────────
+    // Off by default. See `attestation_retention`.
+    if let Some(days) = attestation_retention {
+        tokio::spawn(attestation_retention::sweep_forever(state.db.clone(), state.audit_client.clone(), days));
+    }
 
     // ── router ──────────────────────────────────────────────────────────
     let app = build_router(state);
@@ -834,6 +868,52 @@ async fn healthz() -> impl IntoResponse {
     StatusCode::OK
 }
 
+/// How many times, how long each and how far apart a read of the start is
+/// tried: under 12 s in all, well inside what the liveness probe allows.
+const START_READ_ATTEMPTS: u32 = 3;
+const START_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+const START_READ_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// `read`, tried [`START_READ_ATTEMPTS`] times; `None`, said in the log, when
+/// every one failed.
+async fn read_at_start<T, F, Fut>(what: &str, read: F) -> Option<T>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Result<T, sqlx::Error>>,
+{
+    for attempt in 1..=START_READ_ATTEMPTS {
+        match tokio::time::timeout(START_READ_TIMEOUT, read()).await {
+            Ok(Ok(value)) => return Some(value),
+            Ok(Err(e)) => tracing::warn!(what, attempt, error = %e, "a read of the start failed"),
+            Err(_) => tracing::warn!(what, attempt, timeout = ?START_READ_TIMEOUT, "a read of the start did not answer"),
+        }
+        if attempt < START_READ_ATTEMPTS {
+            tokio::time::sleep(START_READ_WAIT).await;
+        }
+    }
+    tracing::error!(what, attempts = START_READ_ATTEMPTS, "a read of the start failed every time: what depends on it is skipped until the next start");
+    None
+}
+
+/// The tenants whose regional keys the start checks: every live one but the
+/// system's.
+///
+/// None when the database refused every attempt, which is logged (G43,
+/// 2026-12-22): until then one failed read was taken as "no tenants" without a
+/// line, and a tenant lacking its encryption key kept failing its seals. The
+/// start goes on, as after every other failure of this step: the repair is
+/// rarely needed, and refusing to start would take a working replica away.
+async fn live_tenants(db: &sqlx::PgPool) -> Vec<(uuid::Uuid, String)> {
+    read_at_start("the live tenants, whose missing encryption keys are created", || {
+        sqlx::query_as(
+            "SELECT id, home_region FROM tenants WHERE name <> '__system__' AND status <> 'deleted'",
+        )
+        .fetch_all(db)
+    })
+    .await
+    .unwrap_or_default()
+}
+
 /// Readiness probe: can this replica actually serve a request?
 ///
 /// `/readyz` was routed to `healthz` until 2026-09, so it was a constant
@@ -845,16 +925,14 @@ async fn healthz() -> impl IntoResponse {
 /// The KMS is deliberately not probed on this path: it would turn an OKMS
 /// blip into a fleet-wide removal from service, and the KMS-dependent
 /// routes already fail closed on their own.
-async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
-    match sqlx::query_scalar::<_, i32>("SELECT 1")
-        .fetch_one(&state.db)
-        .await
-    {
-        Ok(_) => StatusCode::OK,
-        Err(e) => {
-            tracing::warn!(error = %e, "readiness: database unreachable");
-            StatusCode::SERVICE_UNAVAILABLE
-        }
+///
+/// Bounded below the kubelet's own patience, so that the outage is logged
+/// here (G44, [`occam_shared::db_session::database_ready`]).
+async fn readyz(State(state): State<AppState>) -> StatusCode {
+    if occam_shared::db_session::database_ready(&state.db).await {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
     }
 }
 
@@ -1066,6 +1144,46 @@ async fn provision_system_tenant(
             .await,
             key_ref.as_str(),
         );
+    }
+}
+
+#[cfg(test)]
+mod start_and_readiness_tests {
+    use super::{read_at_start, readyz, START_READ_ATTEMPTS};
+    use axum::extract::State;
+    use axum::http::StatusCode;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// G43: a read that fails once is read again, and one that fails every
+    /// time gives nothing after a bounded number of attempts.
+    #[tokio::test(start_paused = true)]
+    async fn g43_a_failed_read_of_the_start_is_tried_again() {
+        for (failures, want, reads) in [(0, Some(7), 1), (2, Some(7), 3), (99, None, START_READ_ATTEMPTS)] {
+            let asked = AtomicU32::new(0);
+            let got = read_at_start("a test", || {
+                let n = asked.fetch_add(1, Ordering::SeqCst);
+                async move { if n < failures { Err(sqlx::Error::PoolTimedOut) } else { Ok(7) } }
+            })
+            .await;
+            assert_eq!((got, asked.load(Ordering::SeqCst)), (want, reads), "{failures} failures");
+        }
+        // One that never answers does not hold the start.
+        let got: Option<()> = read_at_start("a test", std::future::pending).await;
+        assert_eq!(got, None);
+    }
+
+    /// G44: the pool's own wait is 30 s here; the probe answers within its
+    /// bound, or the kubelet gives up first and no line says why.
+    #[tokio::test]
+    async fn g44_readyz_answers_within_its_own_timeout() {
+        let mut state = crate::rest::tests::test_state();
+        state.db = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_secs(30))
+            .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
+            .expect("a connection string that is never reached");
+        let started = std::time::Instant::now();
+        assert_eq!(readyz(State(state)).await, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "readyz waited {:?}", started.elapsed());
     }
 }
 

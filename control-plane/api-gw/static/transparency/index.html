@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-VDRk7F9UylQa317las/oJMRt5TfxIyb0I0nd9Rdh7xg=' 'sha256-SpOaUkR8HkaNZSSHl9Cz4EUYoAI/ICmlOCRFepbbjNI='; style-src 'sha256-hl95LW+4fcGXBP8Tiwhqs40YJ3tkIdZ8ReNd0DZxPP8=' 'sha256-NlqvCMWRKIzgmJBXvBOoAbqcuim0zSGnCSS9GWvPF3o='; img-src data:; font-src data:; connect-src 'self' https://occam-storage-eu-west-gra.s3.gra.io.cloud.ovh.net; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-57jOi1V7+1f3Ddu2+1jZVe2d9Y4W5hzjljxOQFDxW7E=' 'sha256-alPdjxj8BvUJfhqJJCkb902Mk4uGesdvy1UJXsYpgRI='; style-src 'sha256-hl95LW+4fcGXBP8Tiwhqs40YJ3tkIdZ8ReNd0DZxPP8=' 'sha256-1THiMhiWf6dizRQw59tbQaxIa4nSAY4xUIIt0qjNH2w='; img-src data:; font-src data:; connect-src 'self' https://occam-storage-eu-west-gra.s3.gra.io.cloud.ovh.net; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <title>oCCAM · transparency</title>
 <style>
@@ -294,6 +294,7 @@ dl.kv dd { margin: 0; min-width: 0; overflow-wrap: anywhere; color: var(--ink); 
 /* a hash: monospace, wrapped anywhere, its copy button beside it */
 .h { font: 12.5px/1.5 var(--mono); overflow-wrap: anywhere; word-break: break-all; color: var(--ink); }
 .cp { margin-left: 6px; font: 600 11px/1 var(--sans); border: 1px solid var(--line); background: var(--surface); color: var(--ink-dim); border-radius: 6px; padding: 3px 7px; cursor: pointer; vertical-align: 1px; }
+.again { font: 600 .85rem/1 var(--sans); border: 1px solid var(--line); background: var(--surface); color: var(--ink); border-radius: 8px; padding: 7px 11px; cursor: pointer; }
 .cp:hover { color: var(--ink); }
 table.files { width: 100%; border-collapse: separate; border-spacing: 0; margin: 8px 0; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); font-size: .9rem; overflow: hidden; }
 table.files th, table.files td { text-align: left; vertical-align: top; padding: 9px 12px; border-bottom: 1px solid var(--line); }
@@ -662,6 +663,9 @@ result = verify(token, jwks, VerifyOptions(issuer=ISSUER, audience=AUDIENCE, exp
         || typeof l.vcpu_type !== "string" || typeof l.cmdline !== "string" || !l.cmdline) return ["le lancement est incomplet", "the launch is incomplete"];
     if (l.vcpus < 1 || l.vcpus > BUNDLE_MAX_VCPUS) return ["le lancement nomme " + l.vcpus + " vCPU, de 1 à " + BUNDLE_MAX_VCPUS, "the launch names " + l.vcpus + " vCPUs, 1 to " + BUNDLE_MAX_VCPUS];
     if (l.vcpu_type.length > BUNDLE_MAX_VCPU_TYPE || l.cmdline.length > BUNDLE_MAX_CMDLINE) return ["le type de vCPU ou la ligne de commande est trop long", "the launch's vcpu_type or cmdline is too long"];
+    // Both are in the command a visitor is given to paste.
+    if (!/^[A-Za-z0-9._-]+$/.test(l.vcpu_type)) return ["le type de vCPU porte un caractère refusé", "the launch's vcpu_type is not letters, digits, '.', '_' and '-'"];
+    if (/[\u0000-\u001f\u007f-\u009f]/.test(l.cmdline)) return ["la ligne de commande porte un caractère de contrôle", "the launch's cmdline carries a control character"];
     var f = m.files;
     if (!isObject(f) || Object.keys(f).sort().join(",") !== BUNDLE_FILES.slice().sort().join(",")) return ["les fichiers ne sont pas " + BUNDLE_FILES.join(", "), "the files are not " + BUNDLE_FILES.join(", ")];
     for (var i = 0; i < BUNDLE_FILES.length; i++) {
@@ -1450,22 +1454,31 @@ result = verify(token, jwks, VerifyOptions(issuer=ISSUER, audience=AUDIENCE, exp
   function logName(n) { return ("00000" + n).slice(-6) + ".dsse.json"; }
   // Fetches the published copy as occam.release_log.fetch_log probes it, with get(url) resolving to
   // { status, bytes }: the key, entries 000000 onwards until the first absent, then a head of each size
-  // up to the count plus one. 403 and 404 are absent. A request the browser refuses before any answer
-  // (CORS, the network) refuses the read "unreachable"; one refused after an answer is read as absent
-  // and counted (a bucket may send no CORS header with its 403 for a missing object).
+  // up to the count plus one. 403 and 404 are absent, and nothing else is: a request without an answer
+  // (CORS, the network), a 429 or a 5xx is asked again twice, then refuses the read, "unreachable" when
+  // nothing answered at all, "incomplete" otherwise (2026-12-22). Until then a request refused after an
+  // answer was read as absent, so one dropped request ended the log there. The bucket answers its 403
+  // with the CORS header (read on 2026-12-22), so an absent object is never a refused request.
+  var LOG_TRIES = 3, LOG_RETRY_MS = 400;
   function fetchReleaseLog(base, get) {
-    var answered = 0, unreadable = 0, out = { keys: [], entries: [], heads: [], unreadable: 0 };
-    function read(url, limit) {
+    var answered = 0, out = { keys: [], entries: [], heads: [] };
+    function ask(url, tries) {
       return Promise.resolve().then(function () { return get(url); }).then(function (r) {
         answered++;
+        return r.status === 429 || r.status >= 500 ? { failed: "HTTP " + r.status } : r;
+      }, function () { return { failed: "no answer" }; }).then(function (r) {
+        if (!r.failed) return r;
+        if (tries < LOG_TRIES) return new Promise(function (again) { setTimeout(again, LOG_RETRY_MS * tries); }).then(function () { return ask(url, tries + 1); });
+        if (!answered) refuseLog("unreachable", url);
+        return refuseLog("incomplete", url + ": " + r.failed);
+      });
+    }
+    function read(url, limit) {
+      return ask(url, 1).then(function (r) {
         if (r.status === 403 || r.status === 404) return null;
         if (r.status !== 200) refuseLog("log", url + ": HTTP " + r.status);
         if (r.bytes.length > limit) refuseLog("log", url + ": larger than " + limit + " bytes");
         return r.bytes;
-      }, function () {
-        if (!answered) refuseLog("unreachable", url);
-        unreadable++;
-        return null;
       });
     }
     function entries(n) {
@@ -1487,7 +1500,7 @@ result = verify(token, jwks, VerifyOptions(issuer=ISSUER, audience=AUDIENCE, exp
       if (k === null) refuseLog("log", "release-key.pub.pem is absent from the log");
       out.keys = [k];
       return entries(0);
-    }).then(function (n) { return heads(1, n + 1); }).then(function () { out.unreadable = unreadable; return out; });
+    }).then(function (n) { return heads(1, n + 1); }).then(function () { return out; });
   }
   function parsedJson(bytes, what) {
     try { return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); } catch (e) { return refuseLog("log", what + ": not JSON"); }
@@ -1495,8 +1508,8 @@ result = verify(token, jwks, VerifyOptions(issuer=ISSUER, audience=AUDIENCE, exp
   // The fetched copy verified whole, release_log.read_log's rules: every entry a statement under the
   // key, no statement twice, at least one head, each head signed, of the size its name says, over no
   // more entries than were read, its root the entries' own, none in the future (now plus 300 s), none
-  // issued before a smaller one. Resolves to { ok: true, keyId, entries, heads, newest, unpublished,
-  // unreadable } or { ok: false, code, message }: any refusal refuses the whole log. f.keys holds the
+  // issued before a smaller one. Resolves to { ok: true, keyId, entries, heads, newest, unpublished }
+  // or { ok: false, code, message }: any refusal refuses the whole log. f.keys holds the
   // release keys' PEM files (the bucket's release-key.pub.pem; more after a rotation), keyId the first's.
   function readReleaseLog(f, nowMs) {
     var keyId = null, entries = [], hashes = [], heads = [], payloads = {};
@@ -1545,7 +1558,7 @@ result = verify(token, jwks, VerifyOptions(issuer=ISSUER, audience=AUDIENCE, exp
       published.forEach(function (e) { e.release.retires.forEach(function (m) { retired[m] = true; }); });
       return { ok: true, keyId: keyId, entries: published, heads: heads, newest: newest,
         retired: Object.keys(retired).sort(),
-        unpublished: entries.length - newest.treeSize, unreadable: f.unreadable || 0 };
+        unpublished: entries.length - newest.treeSize };
     }, function (e) {
       if (e instanceof LogRefusal) return { ok: false, code: e.code, message: e.message };
       throw e;
@@ -1567,6 +1580,9 @@ result = verify(token, jwks, VerifyOptions(issuer=ISSUER, audience=AUDIENCE, exp
     if (!read.ok && read.code === "unreachable") return { state: "unknown",
       fr: "Votre navigateur n'a pas pu lire le journal : le seau n'autorise peut-être pas cette origine (CORS), ou n'a pas répondu. Rien n'est vérifié ici ; les liens et les commandes ci-dessous ne dépendent pas de cette page.",
       en: "Your browser could not read the log: the bucket may not allow this origin (CORS), or did not answer. Nothing is verified here; the links and commands below do not depend on this page." };
+    if (!read.ok && read.code === "incomplete") return { state: "unknown",
+      fr: "Le journal n'a pas été lu en entier (" + read.message + ") : rien n'en est conclu ici. Relancez la lecture.",
+      en: "The log was not read whole (" + read.message + "): nothing is concluded from it here. Read it again." };
     // At the address the page pins (none announced), a log not published there is absent, not refused.
     if (!read.ok && named.pinned && /^release-key\.pub\.pem is absent from the log$/.test(read.message)) return { state: "absent",
       fr: "Aucun journal n'est publié à l'adresse que cette page épingle : rien n'est vérifié ici.",
@@ -1816,7 +1832,7 @@ result = verify(token, jwks, VerifyOptions(issuer=ISSUER, audience=AUDIENCE, exp
     return T.releaseLogSource(named, copyM ? here : T.RELEASE_LOG_ORIGIN);
   }
   // The bucket's objects (the release log): no credential, no cache, no redirect; a refusal of the
-  // browser (CORS) rejects, which T.fetchReleaseLog reads as unreachable or absent.
+  // browser (CORS) rejects, which T.fetchReleaseLog asks again, then reads as unreachable or incomplete.
   function getBytes(url) {
     return fetch(url, { cache: "no-store", credentials: "omit", mode: "cors", redirect: "error" }).then(function (r) {
       return r.arrayBuffer().then(function (b) { return { status: r.status, bytes: new Uint8Array(b) }; });
@@ -1887,6 +1903,7 @@ result = verify(token, jwks, VerifyOptions(issuer=ISSUER, audience=AUDIENCE, exp
     renderLog();
   }
   // ── the release log: read once the discovery document names it, verified by T.readReleaseLog ──
+  function logCut() { return !!logRead && !logRead.ok && (logRead.code === "unreachable" || logRead.code === "incomplete"); }
   function startLog() {
     var named = logSource();
     var base = T.releaseLogBase(named.url, copyM ? here : null);
@@ -1894,7 +1911,12 @@ result = verify(token, jwks, VerifyOptions(issuer=ISSUER, audience=AUDIENCE, exp
       logStarted = true;
       T.fetchReleaseLog(base, getBytes).then(function (f) { return T.readReleaseLog(f, Date.now()); }, function (e) {
         return { ok: false, code: e && e.code ? e.code : "log", message: e && e.message ? e.message : String(e) };
-      }).then(function (r) { logRead = r; renderLog(); });
+      }).then(function (r) {
+        logRead = r;
+        // A reading the network cut short is not kept: "Read again" starts another.
+        if (logCut()) logStarted = false;
+        renderLog();
+      });
     }
     renderLog();
   }
@@ -1939,9 +1961,14 @@ result = verify(token, jwks, VerifyOptions(issuer=ISSUER, audience=AUDIENCE, exp
       }
       if (r.retired && r.retired.length) kv(dl, "mesures retirées", "retired measurements", String(r.retired.length));
       if (r.unpublished) kv(dl, "entrées sans tête", "entries under no head", String(r.unpublished));
-      if (r.unreadable) kv(dl, "requêtes refusées lues comme absentes", "refused requests read as absent", String(r.unreadable));
     }
     body.appendChild(dl);
+    if (base && logCut()) {
+      var ag = el("p"), ab = el("button", "again"); ab.type = "button"; ab.id = "rl-again";
+      ab.appendChild(bi("Relire le journal", "Read the log again"));
+      ab.onclick = function () { logRead = null; startLog(); };
+      ag.appendChild(ab); body.appendChild(ag);
+    }
     if (r) {
       // The latest statement alone (the user's request of 2026-11-03): the log holds every one, verified above,
       // and its files are listed below; the page shows the one in force last.

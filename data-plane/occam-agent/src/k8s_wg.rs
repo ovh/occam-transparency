@@ -141,6 +141,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 pub mod code {
     /// The EAT does not carry the nonce of this name, key and cluster.
     pub const NONCE_MISMATCH: &str = "nonce_mismatch";
+    /// The peer's TEE did not sign that nonce (no `eat_nonce_bound`).
+    pub const NONCE_NOT_BOUND: &str = "nonce_not_bound";
     /// The EAT's header names no key.
     pub const NO_KID: &str = "no_kid";
     /// No signer evidence for the key the EAT names (404).
@@ -955,7 +957,7 @@ impl PeerVerifier {
         let options = occam_verify::VerifyOptions {
             issuer: d.issuer.clone(),
             audience: d.audience.clone(),
-            expected_nonce: Some(nonce),
+            expected_nonce: Some(nonce.clone()),
         };
         let result = match occam_verify::verify_with_signer_key(&req.eat, &key, &options) {
             Ok(r) => r,
@@ -968,6 +970,13 @@ impl PeerVerifier {
             Err(e @ occam_verify::VerifyError::PolicyFailed(_)) => return refuse(code::POLICY_FAILED, e.to_string()),
             Err(e) => return refuse(code::TOKEN_REFUSED, e.to_string()),
         };
+        // The nonce is what names the peer's WireGuard key: unless the peer's
+        // TEE signed it, that binding rests on a row of the service's
+        // database, and an operator could submit an old genuine quote of the
+        // peer under the nonce of a key of its own.
+        if let Err(e) = occam_verify::require_bound_nonce(&result, &nonce) {
+            return refuse(code::NONCE_NOT_BOUND, e.to_string());
+        }
         if vouched == Vouched::Retained && !self.admitted_under(&kid, &req.decision_plane, &result.jti) {
             return refuse(
                 code::UNKNOWN_KID,

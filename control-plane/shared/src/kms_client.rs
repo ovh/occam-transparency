@@ -36,6 +36,99 @@ pub struct KmsKeyEntry {
     pub created_at: Option<String>,
 }
 
+impl KmsKeyEntry {
+    /// Whether the key is usable: its state is `active`, whatever the case.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.state.eq_ignore_ascii_case("active")
+    }
+}
+
+/// How many keys one listing of OKMS asks for, `/v1/servicekey?size=`: the
+/// one definition of the page size (G37, the code review of 2026-12-22).
+///
+/// OKMS answers an empty list without a `size`. Whether and how it continues
+/// past a page has not been read from a real answer, so nothing here follows
+/// a continuation: an answer of this many keys or more is one that may be
+/// cut ([`KeyListing::partial`]), and it proves no key absent.
+pub const KEY_LISTING_PAGE: usize = 200;
+
+/// One answer of OKMS to a key listing, and whether it may be cut.
+#[derive(Debug, Clone, Default)]
+pub struct KeyListing {
+    /// The keys OKMS returned, in its order.
+    pub entries: Vec<KmsKeyEntry>,
+    /// OKMS returned [`KEY_LISTING_PAGE`] keys or more: there may be others,
+    /// and a name that is not in `entries` is not thereby absent.
+    pub partial: bool,
+}
+
+impl KeyListing {
+    /// The listing `entries` make, partial when they fill a page.
+    #[must_use]
+    pub const fn of_entries(entries: Vec<KmsKeyEntry>) -> Self {
+        let partial = entries.len() >= KEY_LISTING_PAGE;
+        Self { entries, partial }
+    }
+
+    /// The OKMS id of the first active key named `name`, if one is listed.
+    #[must_use]
+    pub fn active_id(&self, name: &str) -> Option<&str> {
+        self.entries
+            .iter()
+            .find(|e| e.name == name && e.is_active() && !e.id.is_empty())
+            .map(|e| e.id.as_str())
+    }
+}
+
+/// What [`ensure_key`] found or made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnsuredKey {
+    /// The key did not exist and was created.
+    pub created: bool,
+    /// Its OKMS id, when known.
+    pub okms_id: Option<String>,
+}
+
+/// The key exists, created when it does not, asking OKMS nothing for a key
+/// `listing` already shows active (G42, the code review of 2026-12-22).
+///
+/// api-gw's start made one full listing per tenant, [`KmsClient::create_key`]
+/// making its own each time. With the listing taken once, only a name that
+/// looks absent goes through `create_key`, which lists again itself: its
+/// handling of an inactive key, and its refusal to create on a listing that
+/// may be cut, still decide. `None` (the listing failed) asks for every key.
+///
+/// # Errors
+///
+/// [`KmsClient::create_key`]'s.
+pub async fn ensure_key(
+    kms: &dyn KmsClient,
+    listing: Option<&KeyListing>,
+    key_ref: &KeyRef,
+    key_type: KeyType,
+) -> Result<EnsuredKey, KmsError> {
+    if let Some(id) = listing.and_then(|l| l.active_id(key_ref.as_str())) {
+        return Ok(EnsuredKey { created: false, okms_id: Some(id.to_owned()) });
+    }
+    let created = kms.create_key(key_ref, key_type).await?;
+    let okms_id = kms.get_key_id(key_ref).await.ok().flatten();
+    Ok(EnsuredKey { created, okms_id })
+}
+
+/// The OKMS id of a key that may not exist: read in `listing`, asked of OKMS
+/// only without one. `None` when it is not listed, or not known.
+pub async fn listed_key_id(
+    kms: &dyn KmsClient,
+    listing: Option<&KeyListing>,
+    key_ref: &KeyRef,
+) -> Option<String> {
+    if let Some(l) = listing {
+        return l.active_id(key_ref.as_str()).map(str::to_owned);
+    }
+    kms.get_key_id(key_ref).await.ok().flatten()
+}
+
 /// Le nom OKMS de la racine PKI de cette region, tel qu'il faut l'employer ici.
 ///
 /// Rend [`KeyRef::pki_root`] - `REGION_<region>_ROOT_PKI` - sauf si cette cle
@@ -179,7 +272,16 @@ pub trait KmsClient: Send + Sync {
     ///
     /// Retourne les metadonnees (id, nom, type, etat) de chaque cle.
     /// N'expose aucun materiel cryptographique.
+    ///
+    /// Une page au plus : [`Self::key_listing`] dit si elle peut etre coupee.
     async fn list_keys(&self) -> Result<Vec<KmsKeyEntry>, KmsError>;
+
+    /// [`Self::list_keys`], and whether the answer may be cut
+    /// ([`KeyListing::partial`]): for a caller that concludes from a name
+    /// that is not listed.
+    async fn key_listing(&self) -> Result<KeyListing, KmsError> {
+        self.list_keys().await.map(KeyListing::of_entries)
+    }
 
     /// Retourne l'UUID OKMS d'une cle si elle existe, `None` sinon.
     ///
@@ -573,7 +675,7 @@ fn malformed<E: std::fmt::Display>(e: E) -> KmsError {
     KmsError::Unavailable
 }
 
-/// Whether an entry of the OKMS key listing describes a usable key.
+/// The state of an entry of the OKMS key listing, `active` for a usable key.
 ///
 /// The state lives at `attributes.state`, in lowercase. Measured against a
 /// real listing on 2026-09-16:
@@ -591,14 +693,14 @@ fn malformed<E: std::fmt::Display>(e: E) -> KmsError {
 /// readers could not both be right.
 ///
 /// The top-level spellings are kept as fallbacks and the comparison ignores
-/// case: nothing here should turn on OKMS never capitalising a word.
-fn key_state_is_active(obj: &serde_json::Value) -> bool {
-    let state = obj["attributes"]["state"]
+/// case ([`KmsKeyEntry::is_active`]): nothing here should turn on OKMS never
+/// capitalising a word.
+fn key_state(obj: &serde_json::Value) -> &str {
+    obj["attributes"]["state"]
         .as_str()
         .or_else(|| obj["state"].as_str())
-        .or_else(|| obj["status"].as_str());
-    state.map_or_else(
-        || {
+        .or_else(|| obj["status"].as_str())
+        .unwrap_or_else(|| {
             // No state under any of the three spellings. Treated as active,
             // which is what the old default did: the alternative is deleting a
             // key whose shape this code does not recognise. Reported, because
@@ -607,10 +709,33 @@ fn key_state_is_active(obj: &serde_json::Value) -> bool {
                 key = %obj["name"].as_str().unwrap_or("(unnamed)"),
                 "OKMS key entry carries no state field - assuming active"
             );
-            true
-        },
-        |s| s.eq_ignore_ascii_case("active"),
-    )
+            "active"
+        })
+}
+
+/// The keys of one OKMS listing answer, `None` when it has no `objects_list`.
+///
+/// `partial` counts what OKMS returned, before the entries without a name are
+/// left out: a page of [`KEY_LISTING_PAGE`] holding one of those is as full.
+/// An entry without an id is kept (`create_key` refuses to act on it).
+fn parse_key_listing(body: &serde_json::Value) -> Option<KeyListing> {
+    let objects = body["objects_list"].as_array()?;
+    let text = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_owned();
+    let entries = objects
+        .iter()
+        .filter(|obj| obj["name"].as_str().is_some_and(|n| !n.is_empty()))
+        .map(|obj| KmsKeyEntry {
+            id: text(&obj["id"]),
+            name: text(&obj["name"]),
+            key_type: obj["type"].as_str().unwrap_or("oct").to_owned(),
+            state: key_state(obj).to_owned(),
+            created_at: obj["created_at"]
+                .as_str()
+                .or_else(|| obj["createdAt"].as_str())
+                .map(str::to_owned),
+        })
+        .collect();
+    Some(KeyListing { entries, partial: objects.len() >= KEY_LISTING_PAGE })
 }
 
 /// How long one OKMS request may take, connection included. Under the 10 s
@@ -843,91 +968,98 @@ impl OvhKmsClient {
             }
         }
 
-        // List all keys and find by name.
-        // OKMS returns an empty objects_list without an explicit ?size= parameter.
-        let url = format!("{}/v1/servicekey?size=200", self.endpoint);
+        // List all keys and find by name; the listing fills the cache.
+        let listing = self.fetch_key_listing().await?;
+        if let Some(id) = listing.active_id(name) {
+            return Ok(id.to_owned());
+        }
+        if listing.partial {
+            // G37 (2026-12-22): a full page proves no absence. Read as one, a
+            // key past it was "not found", and every seal of its tenant
+            // failed as if its key had been destroyed.
+            tracing::error!(
+                key_ref = %name,
+                total_keys_in_list = %listing.entries.len(),
+                "the key is not in OKMS's listing, which is a full page: it may be cut, the key's absence is not established"
+            );
+            return Err(KmsError::Unavailable);
+        }
+        tracing::error!(
+            key_ref = %name,
+            total_keys_in_list = %listing.entries.len(),
+            "Key not found in OKMS list - key exists in UI but not returned by API?"
+        );
+        Err(KmsError::KeyNotFound {
+            key_ref: name.to_string(),
+        })
+    }
+
+    /// The one listing of OKMS's keys, which [`Self::resolve_key_id`],
+    /// `create_key` and `key_listing` all read: one page of
+    /// [`KEY_LISTING_PAGE`], and whether it may be cut.
+    ///
+    /// Every failure is an error, never an empty listing: a request that
+    /// failed, a status that is not a success, a body that is not JSON or
+    /// carries no `objects_list`. `create_key` once read each of those as "no
+    /// such key" and created a second key of the name (2026-09-16).
+    ///
+    /// The ids of the active keys go to the cache, the FIRST active one of a
+    /// name winning. Every entry was inserted once, in listing order, so with
+    /// two keys of one name the winner was whichever OKMS returned last, and
+    /// a destroyed or deactivated key could overwrite an active one.
+    async fn fetch_key_listing(&self) -> Result<KeyListing, KmsError> {
+        let url = format!("{}/v1/servicekey?size={KEY_LISTING_PAGE}", self.endpoint);
         let resp = send_retrying_429("key list", || self.client.get(&url))
             .await
             .map_err(|e| {
-                tracing::error!(key_ref = %name, error = %e, "HTTP request to OKMS key list failed");
+                tracing::error!(error = %e, "HTTP request to OKMS key list failed");
                 KmsError::Unavailable
             })?;
-
         if !resp.status().is_success() {
             let status = resp.status();
             let body_text = resp.text().await.unwrap_or_default();
             tracing::error!(
-                key_ref = %name,
                 status = %status,
                 body = %body_text,
                 "OKMS key list returned non-200 status"
             );
             return Err(KmsError::Unavailable);
         }
-
         let body: serde_json::Value = resp.json().await.map_err(|e| {
-            tracing::error!(key_ref = %name, error = %e, "Failed to parse OKMS key list response as JSON");
+            tracing::error!(error = %e, "Failed to parse OKMS key list response as JSON");
             KmsError::Unavailable
         })?;
-        let objects = body["objects_list"].as_array().ok_or_else(|| {
+        let listing = parse_key_listing(&body).ok_or_else(|| {
             tracing::error!(
-                key_ref = %name,
                 body_keys = ?body.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()),
                 "OKMS key list response missing 'objects_list' array"
             );
             KmsError::Unavailable
         })?;
-
-        // Cache only keys that are usable, and let the FIRST active one win.
-        //
-        // This inserted every entry unconditionally, in listing order, so with
-        // two keys of one name the winner was whichever OKMS happened to
-        // return last - and a destroyed or deactivated key could overwrite an
-        // active one, after which every operation on that ref fails against a
-        // key that is no longer there. `create_key` no longer creates blind
-        // duplicates, but the ones made before this are still in the account.
-        let mut seen: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-        for obj in objects {
-            let obj_name = obj["name"].as_str().unwrap_or("");
-            let obj_id = obj["id"].as_str().unwrap_or("");
-            if obj_name.is_empty() || obj_id.is_empty() || !key_state_is_active(obj) {
-                continue;
-            }
-            match seen.entry(obj_name.to_string()) {
-                std::collections::hash_map::Entry::Vacant(slot) => {
-                    slot.insert(obj_id.to_string());
-                }
-                std::collections::hash_map::Entry::Occupied(slot) => {
-                    if slot.get() != obj_id {
-                        tracing::warn!(
-                            key_ref = %obj_name,
-                            kept = %slot.get(),
-                            ignored = %obj_id,
-                            "OKMS holds more than one active key with this name - keeping the first"
-                        );
-                    }
-                }
-            }
-        }
-        {
-            let mut cache = self.key_id_cache.write().await;
-            for (cached_name, cached_id) in seen {
-                cache.insert(cached_name, cached_id);
-            }
-        }
-
-        // Check cache again after refresh.
-        let cache = self.key_id_cache.read().await;
-        if cache.get(name).is_none() {
-            tracing::error!(
-                key_ref = %name,
-                total_keys_in_list = %objects.len(),
-                "Key not found in OKMS list - key exists in UI but not returned by API?"
+        if listing.partial {
+            tracing::warn!(
+                keys = listing.entries.len(),
+                "OKMS's key listing fills a page: there may be more keys, and none that is not listed is taken as absent"
             );
         }
-        cache.get(name).cloned().ok_or(KmsError::KeyNotFound {
-            key_ref: name.to_string(),
-        })
+
+        let mut seen: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+        for entry in listing.entries.iter().filter(|e| e.is_active() && !e.id.is_empty()) {
+            let kept = *seen.entry(&entry.name).or_insert(&entry.id);
+            if kept != entry.id {
+                tracing::warn!(
+                    key_ref = %entry.name,
+                    kept = %kept,
+                    ignored = %entry.id,
+                    "OKMS holds more than one active key with this name - keeping the first"
+                );
+            }
+        }
+        self.key_id_cache
+            .write()
+            .await
+            .extend(seen.into_iter().map(|(name, id)| (name.to_owned(), id.to_owned())));
+        Ok(listing)
     }
 }
 
@@ -1209,62 +1341,36 @@ impl KmsClient for OvhKmsClient {
         // A listing that cannot be read is therefore an error, not an absence.
         // api-gw's startup already treats an Err here as "warn and retry on
         // use", which is the correct outcome.
-        let list_url = format!("{}/v1/servicekey?size=200", self.endpoint);
-        let resp = send_retrying_429("key list", || self.client.get(&list_url)).await.map_err(|e| {
-            tracing::error!(
-                key_ref = %key_ref,
-                error = %e,
-                "Key list request to OKMS failed - not creating, a duplicate would be worse"
-            );
-            KmsError::Unavailable
+        let listing = self.fetch_key_listing().await.inspect_err(|_| {
+            tracing::error!(key_ref = %key_ref, "OKMS's key listing could not be read - not creating, a duplicate would be worse");
         })?;
-        if !resp.status().is_success() {
+        // The listing put its id in the cache.
+        if listing.active_id(key_ref.as_str()).is_some() {
+            tracing::debug!(key_ref = %key_ref, "Key already exists and is active in KMS");
+            return Ok(false);
+        }
+        // Nor is a listing that may be cut an absence (G37, 2026-12-22): the
+        // active key can be past the page. Before the inactive one below is
+        // deleted, for the same reason.
+        if listing.partial {
             tracing::error!(
                 key_ref = %key_ref,
-                status = %resp.status(),
-                "OKMS refused the key list - not creating"
+                listed = listing.entries.len(),
+                "no active key of this name in OKMS's listing, which is a full page and may be cut - not creating, a duplicate would be worse"
             );
             return Err(KmsError::Unavailable);
         }
-        let body: serde_json::Value = resp.json().await.map_err(|e| {
-            tracing::error!(
-                key_ref = %key_ref,
-                error = %e,
-                "OKMS key list is not JSON - not creating"
-            );
-            KmsError::Unavailable
-        })?;
-        let objects = body["objects_list"].as_array().ok_or_else(|| {
-            tracing::error!(
-                key_ref = %key_ref,
-                body_keys = ?body.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()),
-                "OKMS key list has no 'objects_list' array - not creating"
-            );
-            KmsError::Unavailable
-        })?;
 
-        for obj in objects {
-            if obj["name"].as_str().unwrap_or("") != key_ref.as_str() {
-                continue;
-            }
-            if key_state_is_active(obj) {
-                // Cache the UUID so resolve_key_id doesn't need another list call.
-                if let Some(id) = obj["id"].as_str() {
-                    let mut cache = self.key_id_cache.write().await;
-                    cache.insert(key_ref.as_str().to_string(), id.to_string());
-                }
-                tracing::debug!(key_ref = %key_ref, "Key already exists and is active in KMS");
-                return Ok(false);
-            }
-
+        if let Some(entry) = listing.entries.iter().find(|e| e.name == key_ref.as_str()) {
             // Key exists but is not active - delete it so we can recreate it.
             // (OKMS deactivation is a one-way transition; the only recovery is
             //  delete + recreate. The key is already deactivated so DELETE
             //  should succeed without another /deactivate call.)
-            let Some(id) = obj["id"].as_str() else {
-                tracing::error!(key_ref = %key_ref, "Inactive key has no id - not creating");
+            let id = entry.id.as_str();
+            if id.is_empty() {
+                tracing::error!(key_ref = %key_ref, "a listed key has no id - not creating");
                 return Err(KmsError::Unavailable);
-            };
+            }
             tracing::warn!(
                 key_ref = %key_ref,
                 id = %id,
@@ -1302,7 +1408,7 @@ impl KmsClient for OvhKmsClient {
                     return Err(KmsError::Unavailable);
                 }
             }
-            break; // Deleted - fall through to create.
+            // Deleted - fall through to create.
         }
 
         // Key doesn't exist - create it.
@@ -1370,60 +1476,13 @@ impl KmsClient for OvhKmsClient {
     }
 
     async fn list_keys(&self) -> Result<Vec<KmsKeyEntry>, KmsError> {
-        let url = format!("{}/v1/servicekey?size=200", self.endpoint);
-        let resp = send_retrying_429("key list", || self.client.get(&url))
-            .await
-            .map_err(|e| unavailable(&e))?;
+        self.key_listing().await.map(|listing| listing.entries)
+    }
 
-        if !resp.status().is_success() {
-            return Err(KmsError::Unavailable);
-        }
-
-        let body: serde_json::Value = resp.json().await.map_err(|e| unavailable(&e))?;
-        let objects = match body["objects_list"].as_array() {
-            Some(arr) => arr.clone(),
-            None => return Ok(vec![]),
-        };
-
-        let mut entries = Vec::with_capacity(objects.len());
-        let mut cache_updates: Vec<(String, String)> = Vec::new();
-
-        for obj in &objects {
-            let id = obj["id"].as_str().unwrap_or("").to_string();
-            let name = obj["name"].as_str().unwrap_or("").to_string();
-            if id.is_empty() || name.is_empty() {
-                continue;
-            }
-            let key_type = obj["type"].as_str().unwrap_or("oct").to_string();
-            let state = obj["state"]
-                .as_str()
-                .or_else(|| obj["status"].as_str())
-                .unwrap_or("active")
-                .to_string();
-            let created_at = obj["created_at"]
-                .as_str()
-                .or_else(|| obj["createdAt"].as_str())
-                .map(std::string::ToString::to_string);
-
-            cache_updates.push((name.clone(), id.clone()));
-            entries.push(KmsKeyEntry {
-                id,
-                name,
-                key_type,
-                state,
-                created_at,
-            });
-        }
-
-        // Update the local cache with all discovered key IDs.
-        if !cache_updates.is_empty() {
-            let mut cache = self.key_id_cache.write().await;
-            for (name, id) in cache_updates {
-                cache.insert(name, id);
-            }
-        }
-
-        Ok(entries)
+    async fn key_listing(&self) -> Result<KeyListing, KmsError> {
+        let mut listing = self.fetch_key_listing().await?;
+        listing.entries.retain(|e| !e.id.is_empty());
+        Ok(listing)
     }
 
     async fn get_key_id(&self, key_ref: &KeyRef) -> Result<Option<String>, KmsError> {
@@ -1603,7 +1662,17 @@ fn base64_decode(input: &str) -> Result<Vec<u8>, &'static str> {
 
 #[cfg(test)]
 mod key_state_tests {
-    use super::key_state_is_active;
+    /// Whether an entry of this state is taken as active.
+    fn key_state_is_active(obj: &serde_json::Value) -> bool {
+        super::KmsKeyEntry {
+            id: "k-1".to_owned(),
+            name: "K".to_owned(),
+            key_type: "oct".to_owned(),
+            state: super::key_state(obj).to_owned(),
+            created_at: None,
+        }
+        .is_active()
+    }
 
     /// Verbatim from an OKMS listing on 2026-09-16, trimmed to the fields this
     /// function reads. The point of pasting the real shape is that the code it
@@ -1880,7 +1949,10 @@ mod okms_timeout_tests {
 
 #[cfg(test)]
 mod okms_429_tests {
-    use super::{next_429_wait, retry_after, KmsClient as _, OvhKmsClient, OKMS_429_RETRIES};
+    use super::{
+        ensure_key, listed_key_id, next_429_wait, retry_after, EnsuredKey, KmsClient as _, OvhKmsClient,
+        KEY_LISTING_PAGE, OKMS_429_RETRIES,
+    };
     use crate::errors::KmsError;
     use crate::types::{KeyRef, KeyType};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1954,6 +2026,124 @@ mod okms_429_tests {
 
     fn key() -> KeyRef {
         KeyRef::tenant_encryption(uuid::Uuid::nil())
+    }
+
+    /// A listing of `n` other tenants' active keys and `last`, the entries
+    /// (JSON) put after them.
+    fn listing_of(n: usize, last: &[&str]) -> String {
+        let mut objects: Vec<String> = (0..n)
+            .map(|i| format!(r#"{{"id":"o-{i}","name":"OTHER_{i}","attributes":{{"state":"active"}}}}"#))
+            .collect();
+        objects.extend(last.iter().map(|&o| o.to_owned()));
+        ok(&format!(r#"{{"objects_list":[{}]}}"#, objects.join(",")))
+    }
+
+    /// G37 (2026-12-22): a page of [`KEY_LISTING_PAGE`] keys that does not
+    /// hold the name proves nothing. Until then the key was "not found", and
+    /// `create_key` made a second key of its name. One key fewer is a whole
+    /// listing: absent, and created.
+    #[tokio::test]
+    async fn g37_a_full_page_proves_no_key_absent_and_creates_none() {
+        let (endpoint, hits) = stub(vec![listing_of(KEY_LISTING_PAGE, &[])]).await;
+        let okms = client(&endpoint);
+        for (what, got) in [
+            ("an id", okms.get_key_id(&key()).await.map(|_| ())),
+            ("the existence", okms.key_exists(&key()).await.map(|_| ())),
+            ("a decryption", okms.decrypt(&key(), b"eyJ.a.b.c.d").await.map(|_| ())),
+            ("a creation", okms.create_key(&key(), KeyType::Aes256).await.map(|_| ())),
+        ] {
+            assert!(matches!(got, Err(KmsError::Unavailable)), "{what}: {got:?}");
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 4, "four listings, nothing created");
+
+        let (endpoint, hits) = stub(vec![listing_of(KEY_LISTING_PAGE - 1, &[]), ok(r#"{"id":"k-2"}"#)]).await;
+        let okms = client(&endpoint);
+        assert!(okms.create_key(&key(), KeyType::Aes256).await.expect("a whole listing"));
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        let (endpoint, _hits) = stub(vec![listing_of(KEY_LISTING_PAGE - 1, &[])]).await;
+        assert!(!client(&endpoint).key_exists(&key()).await.expect("a whole listing"), "absent");
+    }
+
+    /// G37: a key a full page does hold is found, whatever its length.
+    #[tokio::test]
+    async fn g37_a_key_on_a_full_page_is_found() {
+        let mine = r#"{"id":"k-1","name":"T_00000000_ENC","attributes":{"state":"active"}}"#;
+        let (endpoint, hits) = stub(vec![listing_of(KEY_LISTING_PAGE, &[mine])]).await;
+        let okms = client(&endpoint);
+        assert!(!okms.create_key(&key(), KeyType::Aes256).await.expect("listed"), "nothing to create");
+        assert_eq!(okms.get_key_id(&key()).await.expect("cached"), Some("k-1".to_owned()));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    /// G37: an inactive key of the name on a full page is not deleted nor
+    /// created again, the active one may be past the page; and one listed
+    /// before an active key of the same name is left alone.
+    #[tokio::test]
+    async fn g37_an_inactive_key_is_replaced_only_when_no_active_one_can_exist() {
+        let dead = r#"{"id":"k-0","name":"T_00000000_ENC","attributes":{"state":"deactivated"}}"#;
+        let live = r#"{"id":"k-1","name":"T_00000000_ENC","attributes":{"state":"active"}}"#;
+        let (endpoint, hits) = stub(vec![listing_of(KEY_LISTING_PAGE, &[dead])]).await;
+        let err = client(&endpoint).create_key(&key(), KeyType::Aes256).await.unwrap_err();
+        assert!(matches!(err, KmsError::Unavailable), "{err:?}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "nothing deleted, nothing created");
+
+        let (endpoint, hits) = stub(vec![listing_of(0, &[dead, live])]).await;
+        assert!(!client(&endpoint).create_key(&key(), KeyType::Aes256).await.expect("the active one"));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Alone on a whole listing, it is deleted and the key created.
+        let (endpoint, hits) = stub(vec![listing_of(0, &[dead]), ok("{}"), ok(r#"{"id":"k-2"}"#)]).await;
+        assert!(client(&endpoint).create_key(&key(), KeyType::Aes256).await.expect("created"));
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+    }
+
+    /// G37: `key_listing` says when the answer may be cut, counting what OKMS
+    /// returned and not what is kept of it, and carries each key's real
+    /// state; an answer without a list is an error, not an empty listing.
+    #[tokio::test]
+    async fn g37_the_listing_says_when_it_may_be_cut() {
+        let nameless = r#"{"id":"x"}"#;
+        let (endpoint, _hits) = stub(vec![listing_of(KEY_LISTING_PAGE - 1, &[nameless])]).await;
+        let listing = client(&endpoint).key_listing().await.expect("listed");
+        assert_eq!((listing.entries.len(), listing.partial), (KEY_LISTING_PAGE - 1, true));
+
+        let gone = r#"{"id":"k-0","name":"T_00000000_ENC","attributes":{"state":"destroyed"}}"#;
+        let (endpoint, _hits) = stub(vec![listing_of(1, &[gone])]).await;
+        let listing = client(&endpoint).key_listing().await.expect("listed");
+        assert!(!listing.partial);
+        assert_eq!(listing.entries[1].state, "destroyed");
+        assert_eq!(listing.active_id("T_00000000_ENC"), None);
+
+        let (endpoint, _hits) = stub(vec![ok("{}")]).await;
+        assert!(matches!(client(&endpoint).list_keys().await, Err(KmsError::Unavailable)));
+    }
+
+    /// G42 (2026-12-22): a key the start's one listing shows active costs no
+    /// call; one it does not show goes through `create_key`, which lists
+    /// again and creates nothing on a page that may be cut.
+    #[tokio::test]
+    async fn g42_a_listed_key_is_not_asked_of_okms_again() {
+        let (endpoint, hits) = stub(vec![listing(), ok(r#"{"objects_list":[]}"#), ok(r#"{"id":"k-9"}"#)]).await;
+        let okms = client(&endpoint);
+        let start = okms.key_listing().await.expect("listed");
+        for _ in 0..50 {
+            let got = ensure_key(&okms, Some(&start), &key(), KeyType::Aes256).await.expect("listed");
+            assert_eq!(got, EnsuredKey { created: false, okms_id: Some("k-1".to_owned()) });
+            assert_eq!(listed_key_id(&okms, Some(&start), &key()).await.as_deref(), Some("k-1"));
+        }
+        let absent = KeyRef::tenant_encryption(uuid::Uuid::max());
+        assert_eq!(listed_key_id(&okms, Some(&start), &absent).await, None);
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "the one listing");
+        let made = ensure_key(&okms, Some(&start), &absent, KeyType::Aes256).await.expect("created");
+        assert_eq!(made, EnsuredKey { created: true, okms_id: Some("k-9".to_owned()) });
+        assert_eq!(hits.load(Ordering::SeqCst), 3, "its own listing, then the creation");
+
+        let (endpoint, hits) = stub(vec![listing_of(KEY_LISTING_PAGE, &[])]).await;
+        let okms = client(&endpoint);
+        let start = okms.key_listing().await.expect("listed");
+        let err = ensure_key(&okms, Some(&start), &key(), KeyType::Aes256).await.unwrap_err();
+        assert!(matches!(err, KmsError::Unavailable), "{err:?}");
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "nothing created");
     }
 
     /// A 429 on the key listing and on the decrypt is sent again, and the

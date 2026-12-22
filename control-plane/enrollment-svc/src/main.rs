@@ -1052,7 +1052,7 @@ const TCB_REFUSED_MESSAGE: &str = concat!(
 /// and names no cause; the agent falls back to its enrolment credential.
 const RECOVERY_REFUSED_MESSAGE: &str = concat!(
     "recovery refused: the certificate presented cannot recover this node ",
-    "(not the last one issued to it, revoked, expired too long ago, or not this ",
+    "(replaced by one the node has used, revoked, expired too long ago, or not this ",
     "enclave's); enrol with the enrolment credential"
 );
 

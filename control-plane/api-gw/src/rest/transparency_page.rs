@@ -103,8 +103,7 @@
 //! nosniff`, `Referrer-Policy: no-referrer`. Behind `middleware::rate_limit`,
 //! like `/demo`, mounted at the root.
 //!
-//! Written on the workstation on 2026-10-31: built and tested in WSL, not
-//! built on the server, not deployed.
+//! Written on 2026-10-31 and served since by the deployed control plane.
 
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -124,10 +123,10 @@ pub const PATH: &str = "/transparency";
 /// order they appear.
 pub const CSP: &str = concat!(
     "default-src 'none'; ",
-    "script-src 'sha256-VDRk7F9UylQa317las/oJMRt5TfxIyb0I0nd9Rdh7xg=' ",
-    "'sha256-SpOaUkR8HkaNZSSHl9Cz4EUYoAI/ICmlOCRFepbbjNI='; ",
+    "script-src 'sha256-57jOi1V7+1f3Ddu2+1jZVe2d9Y4W5hzjljxOQFDxW7E=' ",
+    "'sha256-alPdjxj8BvUJfhqJJCkb902Mk4uGesdvy1UJXsYpgRI='; ",
     "style-src 'sha256-hl95LW+4fcGXBP8Tiwhqs40YJ3tkIdZ8ReNd0DZxPP8=' ",
-    "'sha256-NlqvCMWRKIzgmJBXvBOoAbqcuim0zSGnCSS9GWvPF3o='; ",
+    "'sha256-1THiMhiWf6dizRQw59tbQaxIa4nSAY4xUIIt0qjNH2w='; ",
     "img-src data:; ",
     "font-src data:; ",
     "connect-src 'self' https://occam-storage-eu-west-gra.s3.gra.io.cloud.ovh.net; ",

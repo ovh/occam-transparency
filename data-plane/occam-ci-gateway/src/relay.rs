@@ -299,10 +299,13 @@ pub fn interruption(e: &reqwest::Error) -> Refusal {
 }
 
 /// A refusal as the server-sent event a stream's final chunk carries:
-/// `event: error` and the body of section 2 on one `data:` line.
+/// `event: error` and the body of section 2 on one `data:` line. An empty
+/// line first: the stream may have been cut in the middle of an event, whose
+/// last line this one would otherwise continue; a reader ignores it anywhere
+/// else.
 #[must_use]
 pub fn error_event(refusal: &Refusal) -> Vec<u8> {
-    let mut out = b"event: error\ndata: ".to_vec();
+    let mut out = b"\n\nevent: error\ndata: ".to_vec();
     out.extend_from_slice(&refusal.body());
     out.extend_from_slice(b"\n\n");
     out

@@ -866,7 +866,9 @@ pub struct RecoveryCertificate {
     pub issuer_ca_id: Option<Uuid>,
     /// Revoked (superseded, by an administrator, by a compromise rotation).
     pub revoked: bool,
-    /// No certificate of its enclave was issued after it.
+    /// No certificate of its enclave issued after it was ever presented. One
+    /// issued and never presented does not count: its answer may have been
+    /// lost on the way to the agent, which then still holds only this one.
     pub newest: bool,
 }
 
@@ -1179,9 +1181,9 @@ pub trait EnclaveStore: Send + Sync {
 
     /// The certificate `serial`, as a recovery reads it (R-AGENTRECOVER,
     /// 2026-12-21): its enclave and tenant, the CA it was recorded under,
-    /// whether it is revoked and whether it is its enclave's newest. `None`
-    /// when no certificate has that serial. `SELECT` on `agent_certificates`
-    /// only.
+    /// whether it is revoked and whether it is its enclave's newest, the
+    /// later ones never presented left out. `None` when no certificate has
+    /// that serial. `SELECT` on `agent_certificates` only.
     ///
     /// # Errors
     ///
@@ -1823,18 +1825,20 @@ impl EnclaveStore for InMemoryEnclaveStore {
         Ok(CredentialAdmission::Admitted { first: true })
     }
 
-    /// Mirrors the SQL: newest is the last recorded of its enclave (the
-    /// vector is in issue order), revoked is on the revoked list.
+    /// Mirrors the SQL: newest while no certificate of its enclave recorded
+    /// after it (the vector is in issue order) was presented, revoked is on
+    /// the revoked list.
     async fn recovery_certificate(&self, serial: &[u8]) -> Result<Option<RecoveryCertificate>, EnrollmentError> {
+        let presented = self.presented.read().await.clone();
         let certificates = self.certificates.read().await;
         let Some(found) = certificates.iter().find(|c| c.serial == serial) else {
             return Ok(None);
         };
-        let newest = certificates
+        let newest = !certificates
             .iter()
             .rev()
-            .find(|c| c.enclave_id == found.enclave_id)
-            .is_some_and(|last| last.serial == serial);
+            .take_while(|c| c.serial != serial)
+            .any(|c| c.enclave_id == found.enclave_id && presented.contains(&c.serial));
         let (enclave_id, tenant_id, issuer_ca_id) = (found.enclave_id, found.tenant_id, found.issuer_ca_id);
         drop(certificates);
         let revoked = self.revoked.read().await.iter().any(|(s, _, _)| s == serial);
@@ -3294,15 +3298,16 @@ where
     /// certificate on the public route and proves its key over the binding
     /// the quote commits to.
     ///
-    /// The order: the request's cheap checks, then the proof (pure
-    /// cryptography, unaudited, before verifier-svc is asked, as a
-    /// credential's is since M-4: a caller without the certificate's key
-    /// costs no quote verification); the nonce spent and the quote verified;
-    /// then the certificate as recorded (on file, signed by its CA row,
-    /// unrevoked, its enclave's newest, within the window) and the enclave
-    /// the quote derives, each refusal audited; then every gate a renewal
-    /// faces ([`Self::admit_and_issue`], `renewal_of` the certificate's
-    /// enclave), recorded `issued_via = 'recovery'`.
+    /// The order: the request's cheap checks; then the proof and the
+    /// certificate as recorded (on file, signed by its CA row, unrevoked, its
+    /// enclave's newest, within the window), unaudited and before verifier-svc
+    /// is asked, as a credential is judged since M-4
+    /// ([`Self::refuse_recovery_before_the_verifier`]); the nonce spent and
+    /// the quote verified; then the certificate as recorded again, since it
+    /// may have been revoked or replaced meanwhile, and the enclave the quote
+    /// derives, each refusal audited; then every gate a renewal faces
+    /// ([`Self::admit_and_issue`], `renewal_of` the certificate's enclave),
+    /// recorded `issued_via = 'recovery'`.
     ///
     /// # Errors
     ///
@@ -3325,16 +3330,9 @@ where
             return Err(EnrollmentError::RecoveryNotAlone);
         }
         let checked = self.checked_request(req, request_id)?;
-        let presented = enrolment_recovery::verify(&recovery.certificate, &recovery.signature, &checked.binding)
-            .map_err(|refusal| {
-                tracing::warn!(
-                    request_id = %request_id,
-                    node_id = %req.node_id,
-                    cause = refusal.cause(),
-                    "Enrolment recovery refused on its proof before the quote is verified (not audited)"
-                );
-                EnrollmentError::RecoveryRefused { cause: refusal.cause() }
-            })?;
+        let presented = self
+            .refuse_recovery_before_the_verifier(&req.node_id, recovery, &checked.binding, request_id)
+            .await?;
         let verified = self.verified_checked(req, &checked, request_id).await?;
         let node_id = derive_node_id(&req.node_id, req.tee_type, &verified.mrenclave, &verified.mrsigner);
         let enclave = self
@@ -3359,6 +3357,46 @@ where
             },
         )
         .await
+    }
+
+    /// What refuses a recovery before the nonce is spent and verifier-svc is
+    /// asked (2026-12-22): its proof, then its certificate as recorded.
+    ///
+    /// The proof alone says nothing of who issued the certificate: until that
+    /// day a self-signed one, its proof made with its own key, reached
+    /// verifier-svc, and from there AMD KDS, for any anonymous caller. What
+    /// passes here is a certificate this service issued, presented by the
+    /// holder of its key.
+    ///
+    /// Not audited, like a credential refused before the quote
+    /// ([`Self::refuse_before_the_verifier`]): an entry per anonymous request
+    /// is what M-4 found growing. [`Self::recovered_enclave`] asks the same
+    /// of the certificate again after the quote, audited.
+    async fn refuse_recovery_before_the_verifier(
+        &self,
+        node_id: &str,
+        recovery: &occam_shared::types::EnrolmentRecovery,
+        binding: &[u8; 32],
+        request_id: Uuid,
+    ) -> Result<PresentedCertificate, EnrollmentError> {
+        let refused = |refusal: RecoveryRefusal| {
+            tracing::warn!(
+                request_id = %request_id,
+                node_id = %node_id,
+                cause = refusal.cause(),
+                "Enrolment recovery refused before the quote is verified (not audited)"
+            );
+            EnrollmentError::RecoveryRefused { cause: refusal.cause() }
+        };
+        let presented = enrolment_recovery::verify(&recovery.certificate, &recovery.signature, binding)
+            .map_err(refused)?;
+        let Some(row) = self.enclave_store.recovery_certificate(&presented.serial).await? else {
+            return Err(refused(RecoveryRefusal::UnknownSerial));
+        };
+        if let Some(refusal) = self.recovery_refusal(&row, &presented, &recovery.certificate).await? {
+            return Err(refused(refusal));
+        }
+        Ok(presented)
     }
 
     /// The enclave a recovery's certificate names, once the certificate as
@@ -3403,7 +3441,8 @@ where
 
     /// What refuses a recorded certificate for a recovery, in this order:
     /// not signed by the tenant CA row it was recorded under, revoked, not
-    /// its enclave's newest, expired more than the window ago.
+    /// its enclave's newest (a later one was presented), expired more than
+    /// the window ago.
     async fn recovery_refusal(
         &self,
         row: &RecoveryCertificate,
@@ -6975,6 +7014,12 @@ mod tests {
         let mut r = fresh(req);
         r.csr = kept_key_csr().1;
         r.enrolment_authorization = None;
+        r.enrolment_recovery = Some(recovery_over(&r, key, certificate));
+        r
+    }
+
+    /// `certificate` and the proof of `key` over the binding of `r` as it is.
+    fn recovery_over(r: &EnrollRequest, key: &[u8], certificate: &[u8]) -> occam_shared::types::EnrolmentRecovery {
         let nonce: [u8; occam_shared::enrolment_nonce::NONCE_LEN] =
             r.enrolment_nonce.clone().expect("a nonce").try_into().expect("32 bytes");
         let binding = occam_shared::enrolment_binding::enrolment_binding_for(
@@ -6984,11 +7029,10 @@ mod tests {
             r.encryption_pubkey_xwing.as_deref(),
             r.encryption_pubkey_mlkem1024p384.as_deref(),
         );
-        r.enrolment_recovery = Some(occam_shared::types::EnrolmentRecovery {
+        occam_shared::types::EnrolmentRecovery {
             certificate: certificate.to_vec(),
             signature: enrolment_recovery::prove(key, certificate, &binding).expect("proves"),
-        });
-        r
+        }
     }
 
     /// An enrolled node of a tenant that now requires a credential, the key
@@ -7045,16 +7089,18 @@ mod tests {
         assert_eq!(IssuedVia::Recovery.as_str(), "recovery");
     }
 
-    /// The certificate as recorded: revoked, or no longer its enclave's
-    /// newest, it recovers nothing; and the answer is 403 `OCCAM_ERR_002`,
+    /// The certificate as recorded: revoked, or followed by one the agent has
+    /// presented, it recovers nothing; and the answer is 403 `OCCAM_ERR_002`,
     /// never the credential's `OCCAM_ERR_018`, which the agent takes as final.
     #[tokio::test]
     async fn r_agentrecover_a_revoked_or_superseded_certificate_recovers_nothing() {
-        let (svc, _registry, _store, (tenant_id, req, _m, key, enrolled)) = enrolled_for_recovery().await;
+        let (svc, _registry, store, (tenant_id, req, _m, key, enrolled)) = enrolled_for_recovery().await;
 
-        // Superseded: a renewal issued a newer certificate.
+        // Superseded: a renewal issued a newer certificate, which the agent
+        // received and presented.
         let identity = RenewalIdentity { enclave_id: enrolled.enclave_id, tenant_id };
         svc.renew(identity, &fresh(&req)).await.expect("renewed");
+        store.present(&store.certificates().await[1].serial).await;
         let err = svc
             .enroll(None, &recovering(&req, &key, &enrolled.certificate))
             .await
@@ -7070,6 +7116,120 @@ mod tests {
             .await
             .expect_err("a revoked certificate recovered");
         assert_eq!(recovery_cause(&err), "revoked");
+        assert_eq!(store.certificates().await.len(), 1, "a certificate was issued");
+    }
+
+    /// A renewal, then a recovery, each issued and recorded while its answer
+    /// is lost (2026-12-22): the agent still holds its first certificate, and
+    /// recovers with it again. Until then the certificate it never received
+    /// refused it `not_newest`. Once the agent presents the one it did
+    /// receive, the first recovers nothing more, and the sweep revokes every
+    /// certificate before it: one stays live.
+    #[tokio::test]
+    async fn r_agentrecover_a_recovery_whose_answer_was_lost_is_retried() {
+        let (svc, _registry, store, (tenant_id, req, _m, key, enrolled)) = enrolled_for_recovery().await;
+        let identity = RenewalIdentity { enclave_id: enrolled.enclave_id, tenant_id };
+        svc.renew(identity, &fresh(&req)).await.expect("renewed, the answer lost");
+        svc.enroll(None, &recovering(&req, &key, &enrolled.certificate))
+            .await
+            .expect("recovered after a lost renewal, the answer lost");
+        let recovered = svc
+            .enroll(None, &recovering(&req, &key, &enrolled.certificate))
+            .await
+            .expect("a recovery retried after its own lost answer");
+        assert_eq!(recovered.enclave_id, enrolled.enclave_id);
+        let certs = store.certificates().await;
+        assert_eq!(certs.len(), 4);
+
+        store.present(&certs[3].serial).await;
+        let err = svc
+            .enroll(None, &recovering(&req, &key, &enrolled.certificate))
+            .await
+            .expect_err("recovered with a certificate whose successor is in use");
+        assert_eq!(recovery_cause(&err), "not_newest");
+        let swept = crate::supersession::sweep_once(&*store, &AuditClient::accept_all(), Utc::now())
+            .await
+            .expect("swept");
+        assert_eq!(swept.revoked, 3, "a certificate before the presented one stayed live");
+    }
+
+    /// A certificate this service did not issue is refused before
+    /// verifier-svc is asked, its nonce unspent and nothing audited
+    /// (2026-12-22): self-signed, whatever its serial, a genuine one's
+    /// included. Until then its proof, made with its own key, was enough to
+    /// have a quote verified for an anonymous caller.
+    #[tokio::test]
+    async fn r_agentrecover_a_self_signed_certificate_never_reaches_the_verifier() {
+        let (mut svc, _registry, store, (_t, req, _m, key, enrolled)) = enrolled_for_recovery().await;
+        // Audited, a refusal would be 503.
+        svc.audit_client = AuditClient::refuse_all();
+        let asked = svc.verifier.asked().len();
+        let genuine = recovering(&req, &key, &enrolled.certificate);
+        let on_file = store.certificates().await[0].serial.clone();
+        for (serial, cause) in [(None, "serial_unknown"), (Some(on_file), "issuer")] {
+            let own = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("P-256 keypair");
+            let mut params =
+                rcgen::CertificateParams::new(vec!["node-under-test".to_string()]).expect("certificate params");
+            params.serial_number = serial.map(rcgen::SerialNumber::from);
+            let certificate = params.self_signed(&own).expect("self-signed").der().to_vec();
+            let forged = EnrollRequest {
+                enrolment_recovery: Some(recovery_over(&genuine, &own.serialize_der(), &certificate)),
+                ..genuine.clone()
+            };
+            let err = svc.enroll(None, &forged).await.expect_err("a self-signed certificate recovered");
+            assert_eq!(recovery_cause(&err), cause);
+            assert_eq!(svc.verifier.asked().len(), asked, "{cause}: verifier-svc was asked");
+        }
+        svc.audit_client = AuditClient::accept_all();
+        svc.enroll(None, &genuine).await.expect("the refusals before the verifier spent the nonce");
+        assert_eq!(svc.verifier.asked().len(), asked + 1);
+    }
+
+    /// A verifier during whose answer the certificate `serial` is revoked.
+    struct RevokedMeanwhile {
+        inner: MockQuoteVerifier,
+        store: Arc<InMemoryEnclaveStore>,
+        serial: Vec<u8>,
+    }
+
+    #[async_trait]
+    impl QuoteVerifier for RevokedMeanwhile {
+        async fn verify_quote(
+            &self,
+            quote: &[u8],
+            tee_type: TeeType,
+            user_data: &[u8],
+        ) -> Result<VerifiedQuote, EnrollmentError> {
+            self.store.revoke_certificate(&self.serial).await;
+            self.inner.verify_quote(quote, tee_type, user_data).await
+        }
+    }
+
+    /// The certificate is judged again after the quote (2026-12-22): one
+    /// revoked while verifier-svc answered recovers nothing, though it passed
+    /// before.
+    #[tokio::test]
+    async fn r_agentrecover_a_certificate_revoked_during_the_quote_recovers_nothing() {
+        let (svc, _registry, store, (_t, req, _m, key, enrolled)) = enrolled_for_recovery().await;
+        let serial = store.certificates().await[0].serial.clone();
+        let raced = EnrollmentService::new(
+            Arc::clone(&svc.pki),
+            Arc::clone(&svc.kms),
+            Arc::new(RevokedMeanwhile { inner: MockQuoteVerifier::new(), store: Arc::clone(&store), serial }),
+            Arc::clone(&svc.mrenclave_registry),
+            Arc::clone(&svc.enclave_store),
+            Arc::clone(&svc.tenant_store),
+            Arc::clone(&svc.policy_creator),
+            svc.region.clone(),
+            AuditClient::accept_all(),
+            test_nonce_secret(),
+        );
+        let err = raced
+            .enroll(None, &recovering(&req, &key, &enrolled.certificate))
+            .await
+            .expect_err("a certificate revoked meanwhile recovered");
+        assert_eq!(recovery_cause(&err), "revoked");
+        assert_eq!(raced.verifier.inner.asked().len(), 1, "refused before the quote: the race was not run");
         assert_eq!(store.certificates().await.len(), 1, "a certificate was issued");
     }
 

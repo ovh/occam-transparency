@@ -773,7 +773,7 @@ async fn a_stream_cut_upstream_ends_with_an_error_event() {
     let read = client.open_chunked(&body).expect("opens");
     assert!(read.finished);
     let last = String::from_utf8(read.chunks.last().expect("final").clone()).expect("utf8");
-    assert!(last.starts_with("event: error\n"), "{last}");
+    assert!(last.starts_with("\n\nevent: error\n"), "{last}");
     assert!(last.contains("upstream_stream_interrupted"), "{last}");
     let events: Vec<u8> = read.chunks[1..read.chunks.len() - 1].concat();
     assert_eq!(events, crate::testkit::sse_events(&serde_json::json!({})).into_iter().take(2).collect::<Vec<_>>().concat());

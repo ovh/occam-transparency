@@ -1301,12 +1301,20 @@ const AGENT_CERTIFICATE_INSERT: &str = "WITH issuer AS ( \
 
 /// A certificate presented for a recovery (R-AGENTRECOVER, 2026-12-21), by
 /// its serial: its enclave, tenant and CA row, whether it is revoked, and
-/// whether no certificate of its enclave was issued after it. `SELECT` on
-/// `agent_certificates` only. One bind, the serial.
+/// whether no certificate of its enclave issued after it was ever presented.
+///
+/// `first_presented_at` (api-gw's mTLS serial check writes it) since
+/// 2026-12-22: a certificate is recorded before its answer leaves, so one
+/// whose answer was lost is on file and in nobody's hands. Counted, it
+/// refused every retry of the agent that never received it. It is the rule
+/// `PRESENTED_SUCCESSORS` revokes by.
+///
+/// `SELECT` on `agent_certificates` only. One bind, the serial.
 pub const RECOVERY_CERTIFICATE: &str = "SELECT c.enclave_id, c.tenant_id, c.issuer_ca_id, \
      c.revoked_at IS NOT NULL, \
      NOT EXISTS (SELECT 1 FROM agent_certificates n \
-                 WHERE n.enclave_id = c.enclave_id AND n.issued_at > c.issued_at) \
+                 WHERE n.enclave_id = c.enclave_id AND n.issued_at > c.issued_at \
+                   AND n.first_presented_at IS NOT NULL) \
      FROM agent_certificates c WHERE c.serial = $1";
 
 /// After [`AGENT_CERTIFICATE_INSERT`] recorded nothing for a certificate a
@@ -5630,7 +5638,8 @@ mod db_role_tests {
     /// R-AGENTRECOVER (2026-12-21), as `occam_enrollment`: the recovery's
     /// read (`RECOVERY_CERTIFICATE`) names a certificate's enclave, tenant
     /// and CA, says it the newest of its enclave until a later one is
-    /// recorded and revoked once revoked, and finds nothing for a serial
+    /// presented (recorded alone, its answer may be lost: 2026-12-22) and
+    /// revoked once revoked, and finds nothing for a serial
     /// never recorded; a certificate issued by a recovery is recorded
     /// `issued_via = 'recovery'`, which `v0005.sql`'s CHECK admits.
     ///
@@ -5675,6 +5684,13 @@ mod db_role_tests {
             .await
             .expect("the recovery's row");
         assert_eq!(via.as_deref(), Some("recovery"));
+        let first = enclaves.recovery_certificate(&[0x5C, 1]).await.expect("read").expect("found");
+        assert!(first.newest, "a certificate never presented supersedes the one held");
+        sqlx::query("UPDATE agent_certificates SET first_presented_at = NOW() WHERE serial = $1")
+            .bind(vec![0x5C_u8, 2])
+            .execute(&db.admin)
+            .await
+            .expect("presented");
         let first = enclaves.recovery_certificate(&[0x5C, 1]).await.expect("read").expect("found");
         assert!(!first.newest, "a superseded certificate read as the newest");
         assert!(enclaves.recovery_certificate(&[0x5C, 2]).await.expect("read").expect("found").newest);

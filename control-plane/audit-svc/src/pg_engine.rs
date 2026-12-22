@@ -697,16 +697,17 @@ impl PgAuditLogEngine {
             );
             return false;
         }
-        let listing = self.kms.list_keys().await;
+        let listing = self.kms.key_listing().await;
         let destroyed = destroyed_keys::is_destroyed(
             tenant_id,
             tenant.as_ref().map(|(s, r)| (s.as_str(), r.as_str())),
-            listing.as_deref(),
+            listing.as_ref(),
         );
         if !destroyed {
             tracing::error!(
                 tenant_id = %tenant_id,
-                listed = ?listing.as_ref().map(Vec::len),
+                listed = ?listing.as_ref().map(|l| l.entries.len()),
+                partial = ?listing.as_ref().map(|l| l.partial),
                 "a deleted tenant's key is refused and its absence from OKMS is not established: the entry's error stands"
             );
         }
@@ -1870,6 +1871,18 @@ mod walk_page_tests {
         assert!(end.complete && end.valid);
         let broken = page.broken(11, 1, 0, "x".to_owned());
         assert!(broken.complete && !broken.valid && broken.last_hmac.is_none());
+    }
+
+    /// G39 (2026-12-22): the newest entry is read by every audit write, under
+    /// the tenant's lock, so its filter and its order have an index.
+    #[test]
+    fn g39_the_newest_entry_read_has_its_index() {
+        assert!(super::NEWEST_ENTRY_SQL.contains("WHERE tenant_id = $1 ORDER BY seq DESC LIMIT 1"));
+        assert!(
+            occam_shared::schema_fixture::SCHEMA
+                .contains("CREATE INDEX idx_audit_log_tenant_seq ON audit_log USING btree (tenant_id, seq);"),
+            "no migration indexes audit_log by tenant and seq"
+        );
     }
 
     #[test]

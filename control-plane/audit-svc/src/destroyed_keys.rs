@@ -32,10 +32,11 @@
 //! - the tenant's row says `status = 'deleted'` (a soft-deleted tenant): a
 //!   key missing for a live, suspended or unknown tenant is a fault to
 //!   report, never a purge;
-//! - a fresh OKMS key listing (`KmsClient::list_keys`, not the client's id
+//! - a fresh OKMS key listing (`KmsClient::key_listing`, not the client's id
 //!   cache, which can hold the id of a key deleted since) answered, holds at
-//!   least one key, and holds fewer than [`KEY_LISTING_PAGE`] - a listing of
-//!   a full page may be truncated (`?size=200`), so it proves no absence;
+//!   least one key, and is not `partial` - a listing that fills a page
+//!   (`occam_shared::kms_client::KEY_LISTING_PAGE`) may be cut, so it proves
+//!   no absence;
 //! - neither of the tenant's two encryption key names
 //!   (`T_<region>_<tid8>_ENC`, `T_<tid8>_ENC`, the two `tenant_crypto::open`
 //!   tries) is in it, but as a key in state `destroyed`.
@@ -62,7 +63,7 @@ use std::future::Future;
 use uuid::Uuid;
 
 use occam_shared::errors::{AuditError, KmsError};
-use occam_shared::kms_client::KmsKeyEntry;
+use occam_shared::kms_client::{KeyListing, KmsKeyEntry};
 use occam_shared::types::{KeyRef, SecretBytes};
 
 /// The `details` of an entry whose tenant is deleted and whose encryption key
@@ -74,10 +75,6 @@ use occam_shared::types::{KeyRef, SecretBytes};
 /// `the_key_destroyed_listing_answer_is_the_fixture_the_clients_read`. api-gw
 /// counts those rows by the entry's `details_withheld`, never by this text.
 pub const KEY_DESTROYED_MARKER: &str = "key-destroyed: details unreadable";
-
-/// The page size of `OkmsClient::list_keys` (`/v1/servicekey?size=200`). A
-/// listing this long may hold only the first page, so it proves no absence.
-pub const KEY_LISTING_PAGE: usize = 200;
 
 /// The `tenants.status` of a soft-deleted tenant.
 pub const DELETED_STATUS: &str = "deleted";
@@ -116,14 +113,18 @@ fn absent(listing: &[KmsKeyEntry], name: &str) -> bool {
 pub fn is_destroyed(
     tenant_id: Uuid,
     tenant: Option<(&str, &str)>,
-    listing: Result<&[KmsKeyEntry], &KmsError>,
+    listing: Result<&KeyListing, &KmsError>,
 ) -> bool {
     let Some((status, home_region)) = tenant else { return false };
     if status != DELETED_STATUS {
         return false;
     }
     let Ok(listing) = listing else { return false };
-    if listing.is_empty() || listing.len() >= KEY_LISTING_PAGE {
+    if listing.partial {
+        return false;
+    }
+    let listing = listing.entries.as_slice();
+    if listing.is_empty() {
         return false;
     }
     let regional = KeyRef::tenant_encryption_in(tenant_id, home_region);
@@ -308,6 +309,11 @@ mod tests {
         }
     }
 
+    /// OKMS's answer holding these entries, partial when they fill a page.
+    fn answer(entries: &[KmsKeyEntry]) -> KeyListing {
+        KeyListing::of_entries(entries.to_vec())
+    }
+
     /// A listing of the region's other keys, without the tenant's.
     fn others() -> Vec<KmsKeyEntry> {
         vec![
@@ -330,15 +336,15 @@ mod tests {
     #[test]
     fn a_deleted_tenant_whose_two_key_names_are_gone_is_destroyed() {
         let listing = others();
-        assert!(is_destroyed(tenant(), Some(("deleted", REGION)), Ok(&listing)));
+        assert!(is_destroyed(tenant(), Some(("deleted", REGION)), Ok(&answer(&listing))));
         let mut with_destroyed = others();
         with_destroyed.push(entry("T_eu-west-gra_1aaddd80_ENC", "Destroyed"));
         assert!(
-            is_destroyed(tenant(), Some(("deleted", REGION)), Ok(&with_destroyed)),
+            is_destroyed(tenant(), Some(("deleted", REGION)), Ok(&answer(&with_destroyed))),
             "a key in state destroyed is gone"
         );
         assert!(
-            is_destroyed(tenant(), Some(("deleted", "EU-WEST-GRA")), Ok(&listing)),
+            is_destroyed(tenant(), Some(("deleted", "EU-WEST-GRA")), Ok(&answer(&listing))),
             "the region's case does not name another key"
         );
     }
@@ -348,9 +354,9 @@ mod tests {
     fn a_live_suspended_or_unknown_tenant_is_never_destroyed() {
         let listing = others();
         for status in ["active", "suspended", "pending_deletion", "Deleted", ""] {
-            assert!(!is_destroyed(tenant(), Some((status, REGION)), Ok(&listing)), "status {status:?}");
+            assert!(!is_destroyed(tenant(), Some((status, REGION)), Ok(&answer(&listing))), "status {status:?}");
         }
-        assert!(!is_destroyed(tenant(), None, Ok(&listing)), "no tenant row");
+        assert!(!is_destroyed(tenant(), None, Ok(&answer(&listing))), "no tenant row");
     }
 
     /// Either name still present, in any state but destroyed, is not a destruction.
@@ -365,7 +371,7 @@ mod tests {
             let mut listing = others();
             listing.push(entry(name, state));
             assert!(
-                !is_destroyed(tenant(), Some(("deleted", REGION)), Ok(&listing)),
+                !is_destroyed(tenant(), Some(("deleted", REGION)), Ok(&answer(&listing))),
                 "{name} {state}"
             );
         }
@@ -376,12 +382,16 @@ mod tests {
     fn an_unanswered_empty_or_full_listing_proves_no_absence() {
         let err = KmsError::Unavailable;
         assert!(!is_destroyed(tenant(), Some(("deleted", REGION)), Err(&err)));
-        assert!(!is_destroyed(tenant(), Some(("deleted", REGION)), Ok(&[])));
-        let full: Vec<KmsKeyEntry> = (0..KEY_LISTING_PAGE)
+        assert!(!is_destroyed(tenant(), Some(("deleted", REGION)), Ok(&answer(&[]))));
+        let full: Vec<KmsKeyEntry> = (0..occam_shared::kms_client::KEY_LISTING_PAGE)
             .map(|i| entry(&format!("T_eu-west-gra_{i:08x}_HMAC"), "active"))
             .collect();
-        assert!(!is_destroyed(tenant(), Some(("deleted", REGION)), Ok(&full)));
-        assert!(is_destroyed(tenant(), Some(("deleted", REGION)), Ok(&full[1..])));
+        assert!(!is_destroyed(tenant(), Some(("deleted", REGION)), Ok(&answer(&full))));
+        assert!(is_destroyed(tenant(), Some(("deleted", REGION)), Ok(&answer(&full[1..]))));
+        // What OKMS returned decides, not what is kept of it: a page cut at
+        // its size holding an entry without an id is partial all the same.
+        let cut = KeyListing { entries: full[1..].to_vec(), partial: true };
+        assert!(!is_destroyed(tenant(), Some(("deleted", REGION)), Ok(&cut)));
     }
 
     /// Only a KMS refusal other than unavailable asks the question.
@@ -472,22 +482,6 @@ mod tests {
             .unwrap();
         assert_eq!(gone, (serde_json::Value::String(KEY_DESTROYED_MARKER.to_owned()), true));
         assert_ne!(KEY_DESTROYED_MARKER, crate::details_envelope::LEGACY_DETAILS_MARKER);
-    }
-
-    /// The listing page the rule holds to is the OKMS client's.
-    #[test]
-    fn the_listing_page_is_the_okms_clients() {
-        let client = include_str!("../../shared/src/kms_client.rs");
-        let lines: Vec<&str> = client.lines().map(str::trim).collect();
-        let url = lines
-            .windows(2)
-            .find_map(|pair| {
-                (pair[0] == "async fn list_keys(&self) -> Result<Vec<KmsKeyEntry>, KmsError> {"
-                    && pair[1].starts_with("let url = format!("))
-                .then_some(pair[1])
-            })
-            .expect("OkmsClient::list_keys");
-        assert!(url.contains(&format!("/v1/servicekey?size={KEY_LISTING_PAGE}\"")), "{url}");
     }
 
     /// The tenant row is read by a role that may read it.

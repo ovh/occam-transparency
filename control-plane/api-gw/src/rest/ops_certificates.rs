@@ -34,8 +34,7 @@
 //! not served to a browser without a warning: the journal and the unit's
 //! failure remain the alert there, and `stale` says the silence afterwards.
 //!
-//! Written on the workstation on 2026-12-21: built and tested in WSL, not
-//! built on the server, not deployed.
+//! Deployed at `fadadfe2` on 2026-12-21.
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
