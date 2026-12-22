@@ -1,10 +1,10 @@
 {
- "decision_plane_measurement": "4558f590cb7fa3a9a608c703378a0ed94630be4001d2b42fb80a02a64a9ad5ebc9d727cedc83c86007224c7edf767808",
+ "decision_plane_measurement": "883601a5c0d777c0f947bea7d2d864fcbc7059308e2922e5426446be622436e8b315eae72bd7ea957aea2c3c98e2d660",
  "dp_binaries": {
   "binaries": {
    "occam-api-gw": {
-    "sha256": "8f772b67d30f36fcf12f0ee70f0e2212673eca17e0591432e0f2a6ed9b3c8f66",
-    "size": 30205344
+    "sha256": "7a45c97caff63a7765a7616ff2bd8606d4ee7fb67dde92720c3cd39a403c8612",
+    "size": 30205024
    },
    "occam-policy-engine": {
     "sha256": "76d7dc2990cdd8b8de2cf4078b09d4de0f8bfb0b8ca60c4dbf8ff9177071616c",
@@ -56,7 +56,7 @@
   },
   "README.md": {
    "mode": "644",
-   "sha256": "1a00019cb216fd0f53dfd78157a471c380318d56cd20cf8aa09e17457b035ab8",
+   "sha256": "4ca4bcde97f2edd4f496798c5b3d5f1830e995b6bfab4bb6b8047785dda01f90",
    "size": 9294
   },
   "SECURITY.md": {
@@ -231,7 +231,7 @@
   },
   "control-plane/api-gw/src/rest/demo_page.rs": {
    "mode": "644",
-   "sha256": "9f0b4ba857265b8c0001301bebfd407b8bb2bbdc402d52e19cedbba48e52984c",
+   "sha256": "c51012e08975be92133e054c649fcb61bf7c5558ec181cf13b763289b3592570",
    "size": 47126
   },
   "control-plane/api-gw/src/rest/dp_bundle.rs": {
@@ -446,7 +446,7 @@
   },
   "control-plane/api-gw/static/demo/index.html": {
    "mode": "644",
-   "sha256": "18e498f21dbc7ee5c4ca76594941dd3917488e8e7a9534d3186cf3edee4c2543",
+   "sha256": "e3efcb2f4175d788cb2ad479302c48421941846a7e63fb98a9a81ff32a08e3a6",
    "size": 1118861
   },
   "control-plane/api-gw/static/transparency/index.html": {
@@ -1567,9 +1567,9 @@
  },
  "format": "occam-transparency/v1",
  "names_in_sources_accepted": false,
- "occam_commit": "5e5429aac4966c6a2ad7befac356c769186bfccd",
- "occam_tree": "e847e488bc6c528733dd526df6e5cf9c9c7e778f",
- "source_date_epoch": 1797865038,
+ "occam_commit": "33e4ec183426d1dc130087bfa68ce181e4da65f3",
+ "occam_tree": "4b134eb3d1d9cb29bbb637d28d163fb2534fba89",
+ "source_date_epoch": 1797926112,
  "source_paths": [
   "Cargo.toml",
   "Cargo.lock",
@@ -1600,6 +1600,6 @@
   "control-plane/api-gw/static",
   "data-plane/occam-agent/pkg"
  ],
- "tag": "dp-4558f590cb7f",
+ "tag": "dp-883601a5c0d7",
  "toolchain": "1.100.0"
 }
