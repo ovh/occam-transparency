@@ -338,7 +338,7 @@ mod tests {
             "the reference host's TCB of 2026-10-16 against the real baseline",
         )));
         let why = require_posture_current(&behind).expect_err("behind").to_string();
-        assert!(why.contains("tcb_posture is behind (behind: AMD-SB-3059)"), "{why}");
+        assert!(why.contains("tcb_posture is behind (behind: AMD-SB-3059, AMD-SB-3038)"), "{why}");
         let unknown = result_with(Some(fixture_case("snp_posture", "Milan: an entry without a value")));
         let why = require_posture_current(&unknown).expect_err("unknown").to_string();
         assert!(why.contains("tcb_posture is unknown"), "{why}");

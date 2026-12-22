@@ -34,8 +34,8 @@
 //!   report, never a purge;
 //! - a fresh OKMS key listing (`KmsClient::key_listing`, not the client's id
 //!   cache, which can hold the id of a key deleted since) answered, holds at
-//!   least one key, and is not `partial` - a listing that fills a page
-//!   (`occam_shared::kms_client::KEY_LISTING_PAGE`) may be cut, so it proves
+//!   least one key, and is not `partial` - a listing OKMS did not end
+//!   (`occam_shared::kms_client::KeyListing`) may be cut, so it proves
 //!   no absence;
 //! - neither of the tenant's two encryption key names
 //!   (`T_<region>_<tid8>_ENC`, `T_<tid8>_ENC`, the two `tenant_crypto::open`

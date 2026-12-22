@@ -44,27 +44,36 @@ impl KmsKeyEntry {
     }
 }
 
-/// How many keys one listing of OKMS asks for, `/v1/servicekey?size=`: the
-/// one definition of the page size (G37, the code review of 2026-12-22).
+/// How many keys one page of OKMS's listing holds at most, the one
+/// definition of the page size (G37, the code review of 2026-12-22).
 ///
-/// OKMS answers an empty list without a `size`. Whether and how it continues
-/// past a page has not been read from a real answer, so nothing here follows
-/// a continuation: an answer of this many keys or more is one that may be
-/// cut ([`KeyListing::partial`]), and it proves no key absent.
-pub const KEY_LISTING_PAGE: usize = 200;
+/// OKMS's published specification (`ovh/okms-sdk-go`, `ListServiceKeys`, read
+/// on 2026-12-22) gives a page `max` keys, 100 at most and by default, and
+/// says where the listing stops: `is_truncated`, and the
+/// `continuation_token` that asks for the next page, which
+/// `fetch_key_listing` follows. An answer that does not carry
+/// `is_truncated` and holds this many keys or more may be cut
+/// ([`KeyListing::partial`]): it proves no key absent. The value was 200 until
+/// that day, so a listing cut at 100 would have read as whole.
+pub const KEY_LISTING_PAGE: usize = 100;
 
-/// One answer of OKMS to a key listing, and whether it may be cut.
+/// How many pages one listing follows: past them it is partial, and an OKMS
+/// that never ends its listing does not hold a service.
+const KEY_LISTING_MAX_PAGES: usize = 100;
+
+/// OKMS's key listing, every page of it, and whether it may be cut.
 #[derive(Debug, Clone, Default)]
 pub struct KeyListing {
     /// The keys OKMS returned, in its order.
     pub entries: Vec<KmsKeyEntry>,
-    /// OKMS returned [`KEY_LISTING_PAGE`] keys or more: there may be others,
-    /// and a name that is not in `entries` is not thereby absent.
+    /// OKMS did not say the listing ends there: there may be other keys, and
+    /// a name that is not in `entries` is not thereby absent.
     pub partial: bool,
 }
 
 impl KeyListing {
-    /// The listing `entries` make, partial when they fill a page.
+    /// The listing `entries` make when OKMS says nothing of its end, partial
+    /// when they fill a page.
     #[must_use]
     pub const fn of_entries(entries: Vec<KmsKeyEntry>) -> Self {
         let partial = entries.len() >= KEY_LISTING_PAGE;
@@ -713,15 +722,25 @@ fn key_state(obj: &serde_json::Value) -> &str {
         })
 }
 
+/// One page of OKMS's listing.
+struct KeyPage {
+    entries: Vec<KmsKeyEntry>,
+    /// The token of the page after it, when OKMS says there is one.
+    next: Option<String>,
+    /// There may be more keys, and nothing says how to ask for them.
+    cut: bool,
+}
+
 /// The keys of one OKMS listing answer, `None` when it has no `objects_list`.
 ///
-/// `partial` counts what OKMS returned, before the entries without a name are
-/// left out: a page of [`KEY_LISTING_PAGE`] holding one of those is as full.
-/// An entry without an id is kept (`create_key` refuses to act on it).
-fn parse_key_listing(body: &serde_json::Value) -> Option<KeyListing> {
+/// Whether it may be cut counts what OKMS returned, before the entries
+/// without a name are left out: a page of [`KEY_LISTING_PAGE`] holding one of
+/// those is as full. An entry without an id is kept (`create_key` refuses to
+/// act on it).
+fn parse_key_page(body: &serde_json::Value) -> Option<KeyPage> {
     let objects = body["objects_list"].as_array()?;
     let text = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_owned();
-    let entries = objects
+    let entries: Vec<KmsKeyEntry> = objects
         .iter()
         .filter(|obj| obj["name"].as_str().is_some_and(|n| !n.is_empty()))
         .map(|obj| KmsKeyEntry {
@@ -735,7 +754,29 @@ fn parse_key_listing(body: &serde_json::Value) -> Option<KeyListing> {
                 .map(str::to_owned),
         })
         .collect();
-    Some(KeyListing { entries, partial: objects.len() >= KEY_LISTING_PAGE })
+    let (next, cut) = match body["is_truncated"].as_bool() {
+        Some(false) => (None, false),
+        Some(true) => {
+            let token = body["continuation_token"].as_str().filter(|t| !t.is_empty());
+            (token.map(str::to_owned), token.is_none())
+        }
+        None => (None, objects.len() >= KEY_LISTING_PAGE),
+    };
+    Some(KeyPage { entries, next, cut })
+}
+
+/// `text` as the value of a query parameter: every byte that is not
+/// unreserved (RFC 3986) percent-encoded.
+fn query_value(text: &str) -> String {
+    use std::fmt::Write as _;
+    text.bytes().fold(String::with_capacity(text.len()), |mut out, b| {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+        out
+    })
 }
 
 /// How long one OKMS request may take, connection included. Under the 10 s
@@ -980,7 +1021,7 @@ impl OvhKmsClient {
             tracing::error!(
                 key_ref = %name,
                 total_keys_in_list = %listing.entries.len(),
-                "the key is not in OKMS's listing, which is a full page: it may be cut, the key's absence is not established"
+                "the key is not in OKMS's listing, which may be cut: the key's absence is not established"
             );
             return Err(KmsError::Unavailable);
         }
@@ -995,8 +1036,10 @@ impl OvhKmsClient {
     }
 
     /// The one listing of OKMS's keys, which [`Self::resolve_key_id`],
-    /// `create_key` and `key_listing` all read: one page of
-    /// [`KEY_LISTING_PAGE`], and whether it may be cut.
+    /// `create_key` and `key_listing` all read: every page OKMS says there
+    /// is, [`KEY_LISTING_MAX_PAGES`] at most, and whether it may be cut (a
+    /// page that repeats the token it was asked with ends it too). A page
+    /// that fails fails the whole: half a listing is not returned.
     ///
     /// Every failure is an error, never an empty listing: a request that
     /// failed, a status that is not a success, a body that is not JSON or
@@ -1008,38 +1051,21 @@ impl OvhKmsClient {
     /// two keys of one name the winner was whichever OKMS returned last, and
     /// a destroyed or deactivated key could overwrite an active one.
     async fn fetch_key_listing(&self) -> Result<KeyListing, KmsError> {
-        let url = format!("{}/v1/servicekey?size={KEY_LISTING_PAGE}", self.endpoint);
-        let resp = send_retrying_429("key list", || self.client.get(&url))
-            .await
-            .map_err(|e| {
-                tracing::error!(error = %e, "HTTP request to OKMS key list failed");
-                KmsError::Unavailable
-            })?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body_text = resp.text().await.unwrap_or_default();
-            tracing::error!(
-                status = %status,
-                body = %body_text,
-                "OKMS key list returned non-200 status"
-            );
-            return Err(KmsError::Unavailable);
+        let mut listing = KeyListing::default();
+        let mut token: Option<String> = None;
+        for _ in 0..KEY_LISTING_MAX_PAGES {
+            let page = self.fetch_key_page(token.as_deref()).await?;
+            listing.entries.extend(page.entries);
+            listing.partial = page.cut || page.next.is_some();
+            if page.next.is_none() || page.next == token {
+                break;
+            }
+            token = page.next;
         }
-        let body: serde_json::Value = resp.json().await.map_err(|e| {
-            tracing::error!(error = %e, "Failed to parse OKMS key list response as JSON");
-            KmsError::Unavailable
-        })?;
-        let listing = parse_key_listing(&body).ok_or_else(|| {
-            tracing::error!(
-                body_keys = ?body.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()),
-                "OKMS key list response missing 'objects_list' array"
-            );
-            KmsError::Unavailable
-        })?;
         if listing.partial {
             tracing::warn!(
                 keys = listing.entries.len(),
-                "OKMS's key listing fills a page: there may be more keys, and none that is not listed is taken as absent"
+                "OKMS's key listing may be cut: there may be more keys, and none that is not listed is taken as absent"
             );
         }
 
@@ -1060,6 +1086,44 @@ impl OvhKmsClient {
             .await
             .extend(seen.into_iter().map(|(name, id)| (name.to_owned(), id.to_owned())));
         Ok(listing)
+    }
+
+    /// One page of the listing, the first or the one `token` asks for.
+    /// `size` is what OKMS answered to before `max` was read in its
+    /// specification (an empty list without it), and stays beside it.
+    async fn fetch_key_page(&self, token: Option<&str>) -> Result<KeyPage, KmsError> {
+        let mut url = format!("{}/v1/servicekey?size={KEY_LISTING_PAGE}&max={KEY_LISTING_PAGE}", self.endpoint);
+        if let Some(token) = token {
+            url.push_str("&continuation-token=");
+            url.push_str(&query_value(token));
+        }
+        let resp = send_retrying_429("key list", || self.client.get(&url))
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, "HTTP request to OKMS key list failed");
+                KmsError::Unavailable
+            })?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body_text = resp.text().await.unwrap_or_default();
+            tracing::error!(
+                status = %status,
+                body = %body_text,
+                "OKMS key list returned non-200 status"
+            );
+            return Err(KmsError::Unavailable);
+        }
+        let body: serde_json::Value = resp.json().await.map_err(|e| {
+            tracing::error!(error = %e, "Failed to parse OKMS key list response as JSON");
+            KmsError::Unavailable
+        })?;
+        parse_key_page(&body).ok_or_else(|| {
+            tracing::error!(
+                body_keys = ?body.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()),
+                "OKMS key list response missing 'objects_list' array"
+            );
+            KmsError::Unavailable
+        })
     }
 }
 
@@ -1356,7 +1420,7 @@ impl KmsClient for OvhKmsClient {
             tracing::error!(
                 key_ref = %key_ref,
                 listed = listing.entries.len(),
-                "no active key of this name in OKMS's listing, which is a full page and may be cut - not creating, a duplicate would be worse"
+                "no active key of this name in OKMS's listing, which may be cut - not creating, a duplicate would be worse"
             );
             return Err(KmsError::Unavailable);
         }
@@ -1977,13 +2041,14 @@ mod okms_429_tests {
 
     /// Reads one whole request - headers, then `Content-Length` bytes of body -
     /// so the answer never races an unread body.
-    async fn read_request(sock: &mut tokio::net::TcpStream) {
+    /// Its request line is the answer.
+    async fn read_request(sock: &mut tokio::net::TcpStream) -> String {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 4096];
         loop {
             let n = sock.read(&mut chunk).await.unwrap_or(0);
             if n == 0 {
-                return;
+                return String::new();
             }
             buf.extend_from_slice(&chunk[..n]);
             let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
@@ -1996,9 +2061,32 @@ mod okms_429_tests {
                 .and_then(|v| v.trim().parse::<usize>().ok())
                 .unwrap_or(0);
             if buf.len() >= end + 4 + length {
-                return;
+                let head = String::from_utf8_lossy(&buf[..end]);
+                return head.lines().next().unwrap_or_default().to_owned();
             }
         }
+    }
+
+    /// [`stub`], with the request lines it received instead of their count.
+    async fn recording_stub(script: Vec<String>) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&asked);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let line = read_request(&mut sock).await;
+                let n = {
+                    let mut seen = seen.lock().unwrap();
+                    seen.push(line);
+                    seen.len() - 1
+                };
+                let answer = script.get(n).or_else(|| script.last()).cloned().unwrap_or_default();
+                let _ = sock.write_all(answer.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        (format!("http://{addr}"), asked)
     }
 
     /// A stub OKMS answering `script` in order, then its last line forever.
@@ -2036,6 +2124,64 @@ mod okms_429_tests {
             .collect();
         objects.extend(last.iter().map(|&o| o.to_owned()));
         ok(&format!(r#"{{"objects_list":[{}]}}"#, objects.join(",")))
+    }
+
+    /// The page `objects` make as OKMS's specification writes one, with the
+    /// token of the next.
+    fn page_of(objects: &[&str], next: Option<&str>) -> String {
+        ok(&format!(
+            r#"{{"objects_list":[{}],"is_truncated":{},"continuation_token":"{}"}}"#,
+            objects.join(","),
+            next.is_some(),
+            next.unwrap_or("end")
+        ))
+    }
+
+    /// OKMS ends a page at 100 keys and says so (2026-12-22): the listing
+    /// follows its token, percent-encoded, and is whole at the page that
+    /// says it is the last, however many keys that makes.
+    #[tokio::test]
+    async fn the_listing_follows_every_page() {
+        let other = r#"{"id":"o-1","name":"OTHER","attributes":{"state":"active"}}"#;
+        let mine = r#"{"id":"k-1","name":"T_00000000_ENC","attributes":{"state":"active"}}"#;
+        let full = vec![other; KEY_LISTING_PAGE];
+        let script = vec![page_of(&full, Some("a+b/c=")), page_of(&full, Some("t2")), page_of(&[mine], None)];
+        let (endpoint, asked) = recording_stub(script).await;
+        let listing = client(&endpoint).key_listing().await.expect("listed");
+        assert_eq!((listing.entries.len(), listing.partial), (2 * KEY_LISTING_PAGE + 1, false));
+        assert_eq!(listing.active_id("T_00000000_ENC"), Some("k-1"));
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [
+                "GET /v1/servicekey?size=100&max=100 HTTP/1.1",
+                "GET /v1/servicekey?size=100&max=100&continuation-token=a%2Bb%2Fc%3D HTTP/1.1",
+                "GET /v1/servicekey?size=100&max=100&continuation-token=t2 HTTP/1.1",
+            ]
+        );
+        // A last page that is full is still the last.
+        let (endpoint, _asked) = recording_stub(vec![page_of(&full, None)]).await;
+        assert!(!client(&endpoint).key_exists(&key()).await.expect("whole"), "absent");
+    }
+
+    /// What does not end proves nothing: a page said cut without a token,
+    /// one whose token never moves, a second page that fails.
+    #[tokio::test]
+    async fn a_listing_that_does_not_end_creates_no_key() {
+        let other = r#"{"id":"o-1","name":"OTHER","attributes":{"state":"active"}}"#;
+        let no_token = ok(&format!(r#"{{"objects_list":[{other}],"is_truncated":true,"continuation_token":""}}"#));
+        let refused = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned();
+        for (what, script, calls) in [
+            ("no token", vec![no_token], 1),
+            ("the same token", vec![page_of(&[other], Some("t"))], 2),
+            ("a page refused", vec![page_of(&[other], Some("t")), refused], 2),
+        ] {
+            let (endpoint, asked) = recording_stub(script).await;
+            let got = client(&endpoint).create_key(&key(), KeyType::Aes256).await;
+            assert!(matches!(got, Err(KmsError::Unavailable)), "{what}: {got:?}");
+            let asked = asked.lock().unwrap().clone();
+            assert_eq!(asked.len(), calls, "{what}");
+            assert!(asked.iter().all(|r| r.starts_with("GET ")), "{what}: nothing created");
+        }
     }
 
     /// G37 (2026-12-22): a page of [`KEY_LISTING_PAGE`] keys that does not
