@@ -456,6 +456,14 @@ mod pg_integration {
         p
     }
 
+    /// The gauge and the view agree on how far back a platform counts, and the
+    /// gauge never reads the whole history (2026-12-23).
+    #[test]
+    fn the_platforms_gauge_reads_the_views_window_only() {
+        let bound = format!("attested_at > NOW() - INTERVAL '{WINDOW_SECS} seconds'");
+        assert!(occam_shared::metrics::PLATFORMS_BY_POSTURE_SQL.contains(&bound));
+    }
+
     #[tokio::test]
     #[ignore = "needs a PostgreSQL database: set OCCAM_TEST_DATABASE_URL"]
     async fn pg_integration_the_posture_statements_read_what_was_recorded() {
@@ -522,7 +530,10 @@ mod pg_integration {
                 .map_err(|e| format!("enclave: {e}"))?;
         }
         // (enclave, platform, result, seconds ago, posture)
-        let rows: [Seeded<'_>; 7] = [
+        // p3 has been silent for more than a day: no count, no view lists it.
+        let p3 = "3".repeat(64);
+        let rows: [Seeded<'_>; 8] = [
+            (e4, Some(&p3), "pass", 200_001, Some(posture("behind", Some("Genoa")))),
             (e1, Some(&p1), "pass", 7200, Some(posture("current", Some("Turin")))),
             (e1, Some(&p1), "pass", 60, Some(posture("behind", Some("Turin")))),
             (e2, Some(&p1), "pass", 120, Some(posture("current", Some("Turin")))),

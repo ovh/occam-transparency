@@ -74,7 +74,7 @@
 //! ## Cache behaviour
 //!
 //! These fetchers are called only on cache miss, and each kind of collateral
-//! has its own cache: the AMD VCEK in `PckCache`, 7 days, KMS-encrypted
+//! has its own cache: the AMD VCEK in `PckCache`, 7 days, its shared row KMS-encrypted
 //! (the NVIDIA RIM's `RimCache` was removed on 2026-10-12, B300-03, with the
 //! GPU path nothing reached); revocation lists 6 h (`crl`,
 //! `intel_collateral`); Intel TCB info and QE identity 1 h, in memory, kept

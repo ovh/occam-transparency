@@ -1,8 +1,9 @@
-//! PCK/VCEK certificate cache, encrypted under a KMS-wrapped data key.
+//! PCK/VCEK certificate cache, its shared layer encrypted under a KMS-wrapped
+//! data key.
 //!
 //! Caches PCK (Provisioning Certification Key) certificates fetched from
-//! Intel PCS, and VCEK certificates fetched from AMD KDS. Entries are
-//! encrypted at rest under `REGION_{region}_PCK_ENC` - the name this module
+//! Intel PCS, and VCEK certificates fetched from AMD KDS. The shared
+//! rows are encrypted at rest under `REGION_{region}_PCK_ENC` - the name this module
 //! documented as `pck_cache_enc_{region}` until 2026-09-15, which is not and
 //! has never been what `KeyRef::pck_cache` produces.
 //!
@@ -21,10 +22,16 @@
 //! the dashboard's cache-hit ratio, which reads this table, was structurally
 //! zero no matter how well the in-memory cache was working.
 //!
-//! L1 is kept because it is doing real work: an L1 hit costs one KMS
-//! `decrypt`, an L2 hit costs two plus a re-seal, and a miss costs a round
-//! trip to AMD. The layers are strictly ordered - L1, then L2, then the
-//! caller's fetch - and a fill writes both.
+//! L1 is kept because it is doing real work: an L1 hit calls nothing, an L2
+//! hit costs two KMS `decrypt`, and a miss costs a round trip to AMD. The
+//! layers are strictly ordered - L1, then L2, then the caller's fetch - and a
+//! fill writes both.
+//!
+//! L1 holds its entries in clear since 2026-12-23 (S-KDSSHARE, G41): a
+//! manufacturer's certificate, its chain and a TCB level are public. Sealed
+//! there until then, each attestation of a known platform spent an OKMS
+//! `decrypt` to reopen them, and an OKMS outage refused an attestation whose
+//! VCEK was already in memory.
 //!
 //! ## Cache policy
 //!
@@ -32,14 +39,11 @@
 //!   L2 on the `expires_at` column, and both derive from the same constant.
 //! - Key: SHA-256 hash of platform identity, region-qualified in L2.
 //! - On cache miss: returns `None` (caller handles PCS/KDS fetch).
-//! - Encryption: envelope, via `occam_shared::kms_envelope`. The KMS wraps a
+//! - Encryption (L2): envelope, via `occam_shared::kms_envelope`. The KMS wraps a
 //!   32-byte data key and the entry is sealed under it with AES-256-GCM.
 //!   Calling `KmsClient::encrypt` on the entry itself - which this module did
 //!   until 2026-09-15 - exceeds the 4098-byte OKMS plaintext limit for any
 //!   real certificate, so every store failed and the cache was always empty.
-//!   L2 uses the same scheme and no other: a second sealing format for the
-//!   database would be the two-implementations defect this repository keeps
-//!   producing.
 //!
 //! ## The entry is split in L2, and why
 //!
@@ -66,8 +70,11 @@
 //!
 //! ## Security invariants
 //!
-//! - Cache entries are **always** encrypted, in both layers, before storage.
-//! - Decrypted entries are held in memory only during verification.
+//! - A shared row is **always** encrypted and bound to its place before it is
+//!   stored: what the table holds is not believed because it is there.
+//! - Nothing here is secret: L1 is this process's own memory, and a caller
+//!   checks every VCEK it gets (its path to the pinned ARK, the chip and level
+//!   it names, its revocation) at each verification, cached or not.
 //! - Cache key material never leaves the KMS.
 //! - Expired entries are pruned on access (lazy expiry), in both layers.
 //! - Each sealed half carries the `platform_id_hash` it belongs to, and a
@@ -89,9 +96,7 @@ use tokio::sync::RwLock;
 
 use occam_shared::kms_client::KmsClient;
 use occam_shared::column_binding::{self, Field};
-use occam_shared::kms_envelope;
 use occam_shared::types::{KeyRef, TcbStatus, TeeType};
-use occam_shared::AttestationError;
 
 // =============================================================================
 // Constants
@@ -180,18 +185,10 @@ struct TcbHalf {
     platform_id_hash: [u8; 32],
 }
 
-/// An encrypted cache entry as stored in the L1 map.
-#[derive(Clone)]
-struct EncryptedEntry {
-    /// Ciphertext of the whole entry (output of `kms_envelope::seal`).
-    ///
-    /// One blob, not the two halves L2 stores. An L1 hit is the hot path of
-    /// every SEV-SNP attestation and costs one KMS `decrypt`; storing the
-    /// halves separately here would double that for no benefit, since nothing
-    /// in this process expires them independently.
-    ciphertext: Vec<u8>,
-    /// Timestamp for lazy expiry without decryption.
-    cached_at: DateTime<Utc>,
+/// A cache entry as held in the L1 map, in clear: see the module docs.
+struct HeldEntry {
+    /// The entry.
+    entry: PckCacheEntry,
     /// Whether this replica has already recorded a use of the row in L2.
     ///
     /// Set once per entry per replica, so the dashboard's ratio counts
@@ -204,22 +201,21 @@ struct EncryptedEntry {
 // PckCache
 // =============================================================================
 
-/// PCK certificate cache with KMS-based encryption: in-process L1 over a
-/// database L2.
+/// PCK certificate cache: in-process L1 over a database L2 sealed by the KMS.
 ///
 /// Thread-safe via `RwLock`. Constructed with [`PckCache::new`] it is L1 only,
 /// which is what the unit tests use; production builds it with
 /// [`PckCache::with_database`] so the three replicas share one cache and keep
 /// it across restarts.
 pub struct PckCache<K: KmsClient> {
-    /// KMS client for encrypt/decrypt operations.
+    /// KMS client, for the shared rows alone.
     kms: Arc<K>,
     /// KMS key reference for cache encryption.
     key_ref: KeyRef,
     /// Region, stored on each L2 row and folded into its cache key.
     region: String,
-    /// In-memory L1: platform_id_hash -> encrypted entry.
-    cache: RwLock<HashMap<[u8; 32], EncryptedEntry>>,
+    /// In-memory L1: platform_id_hash -> entry.
+    cache: RwLock<HashMap<[u8; 32], HeldEntry>>,
     /// Shared L2. `None` leaves this an in-process cache and nothing else;
     /// every path that touches it is written so that its absence and its
     /// failure are the same case.
@@ -267,9 +263,6 @@ impl<K: KmsClient> PckCache<K> {
 
     /// Look up a PCK cache entry by platform identity hash.
     ///
-    /// Returns `Ok(Some(entry))` on cache hit, `Ok(None)` on cache miss,
-    /// or `Err` if decryption of an L1 entry fails.
-    ///
     /// L1 first, then L2. Expired entries are lazily pruned in whichever layer
     /// they were found in.
     ///
@@ -278,79 +271,34 @@ impl<K: KmsClient> PckCache<K> {
     /// already fails closed if the fetch fails; turning a database outage into
     /// a verification error would take the whole region down for something the
     /// cache exists only to make faster.
-    ///
-    /// # Errors
-    ///
-    /// Returns `AttestationError::KmsFailure` if an L1 entry is found and the
-    /// KMS cannot open it, and `AttestationError::Internal` if it opens to
-    /// something that is not an entry.
-    pub async fn get(
-        &self,
-        platform_id_hash: &[u8; 32],
-    ) -> Result<Option<PckCacheEntry>, AttestationError> {
-        if let Some(entry) = self.l1_get(platform_id_hash).await? {
-            return Ok(Some(entry));
+    pub async fn get(&self, platform_id_hash: &[u8; 32]) -> Option<PckCacheEntry> {
+        if let Some(entry) = self.l1_get(platform_id_hash).await {
+            return Some(entry);
         }
-
-        let Some(entry) = self.l2_get(platform_id_hash).await else {
-            return Ok(None);
-        };
-
-        // Promote into L1 so the next verification on this replica costs one
-        // KMS call instead of two. A failure to promote is not a failure to
-        // answer: the entry is already in hand.
-        if let Err(e) = self.l1_put(&entry, true).await {
-            tracing::warn!(
-                error = %e,
-                "VCEK read from the shared cache but not promoted into the in-process one"
-            );
-        }
-        Ok(Some(entry))
+        let entry = self.l2_get(platform_id_hash).await?;
+        // Into L1, so the next verification on this replica calls no KMS.
+        self.l1_put(&entry, true).await;
+        Some(entry)
     }
 
-    /// L1 lookup. `Ok(None)` covers both "absent" and "expired".
-    async fn l1_get(
-        &self,
-        platform_id_hash: &[u8; 32],
-    ) -> Result<Option<PckCacheEntry>, AttestationError> {
-        let cache = self.cache.read().await;
-        let Some(encrypted) = cache.get(platform_id_hash).cloned() else {
-            return Ok(None);
+    /// L1 lookup. `None` covers both "absent" and "expired". Never the KMS.
+    async fn l1_get(&self, platform_id_hash: &[u8; 32]) -> Option<PckCacheEntry> {
+        let (entry, used_marked) = {
+            let cache = self.cache.read().await;
+            let held = cache.get(platform_id_hash)?;
+            let read = (held.entry.clone(), held.used_marked);
+            drop(cache);
+            read
         };
-        drop(cache);
-
-        // Check lazy expiry before decryption.
-        let age = Utc::now().signed_duration_since(encrypted.cached_at);
-        if age.num_seconds() > CACHE_TTL_SECS {
-            self.cache.write().await.remove(platform_id_hash);
-            tracing::debug!("PCK cache entry expired and removed");
-            return Ok(None);
-        }
-
-        let decrypted = kms_envelope::open(&*self.kms, &self.key_ref, &encrypted.ciphertext)
-            .await
-            .map_err(|e| AttestationError::KmsFailure {
-                key_ref: self.key_ref.to_string(),
-                source: Box::new(e),
-            })?;
-
-        let entry: PckCacheEntry = serde_json::from_slice(decrypted.as_bytes()).map_err(|e| {
-            AttestationError::Internal(anyhow::anyhow!(
-                "Failed to deserialize PCK cache entry: {e}"
-            ))
-        })?;
-
-        // Double-check expiry after deserialization.
         if entry.is_expired() {
             self.cache.write().await.remove(platform_id_hash);
-            return Ok(None);
+            tracing::debug!("PCK cache entry expired and removed");
+            return None;
         }
-
-        if !encrypted.used_marked {
+        if !used_marked {
             self.note_used(platform_id_hash).await;
         }
-
-        Ok(Some(entry))
+        Some(entry)
     }
 
     /// L2 lookup. Every failure - no pool, no row, unreadable database, a row
@@ -450,56 +398,24 @@ impl<K: KmsClient> PckCache<K> {
         }
     }
 
-    /// Store a PCK cache entry, encrypting it via KMS.
+    /// Store a PCK cache entry in both layers.
     ///
-    /// Writes L1 first and L2 second, and L2 failing is a warning and not an
-    /// error: the entry is usable on this replica either way.
-    ///
-    /// # Errors
-    ///
-    /// Returns `AttestationError` if KMS encryption of the L1 blob fails.
-    pub async fn put(&self, entry: &PckCacheEntry) -> Result<(), AttestationError> {
-        self.l1_put(entry, false).await?;
+    /// L1 first, which cannot fail, and L2 second, whose failure is a warning
+    /// and not an error: the entry is usable on this replica either way.
+    pub async fn put(&self, entry: &PckCacheEntry) {
+        self.l1_put(entry, false).await;
         self.l2_put(entry).await;
-        Ok(())
     }
 
-    /// Seal an entry and place it in L1.
+    /// Place an entry in L1.
     ///
     /// `already_used` is `true` when the entry came from L2, which is itself a
     /// use and has already been recorded - without it, promoting a row into L1
     /// would make the next hit record a second use of the same row.
-    async fn l1_put(
-        &self,
-        entry: &PckCacheEntry,
-        already_used: bool,
-    ) -> Result<(), AttestationError> {
-        let serialized = serde_json::to_vec(entry).map_err(|e| {
-            AttestationError::Internal(anyhow::anyhow!("Failed to serialize PCK cache entry: {e}"))
-        })?;
-
-        // Envelope, not a direct KMS encrypt: OKMS caps a plaintext at 4098
-        // bytes and this entry is several times that, so every store used to
-        // fail. See occam_shared::kms_envelope.
-        let ciphertext = kms_envelope::seal(&*self.kms, &self.key_ref, &serialized)
-            .await
-            .map_err(|e| AttestationError::KmsFailure {
-                key_ref: self.key_ref.to_string(),
-                source: Box::new(e),
-            })?;
-
-        let encrypted = EncryptedEntry {
-            ciphertext,
-            cached_at: entry.cached_at,
-            used_marked: already_used,
-        };
-
-        let mut cache = self.cache.write().await;
-        cache.insert(entry.platform_id_hash, encrypted);
-        drop(cache);
-
-        tracing::debug!(key = %self.key_ref, "PCK cache entry stored (encrypted)");
-        Ok(())
+    async fn l1_put(&self, entry: &PckCacheEntry, already_used: bool) {
+        let held = HeldEntry { entry: entry.clone(), used_marked: already_used };
+        self.cache.write().await.insert(entry.platform_id_hash, held);
+        tracing::debug!("PCK cache entry stored in this process");
     }
 
     /// Seal both halves and upsert the shared row. Never fails the caller.
@@ -664,9 +580,8 @@ impl<K: KmsClient> PckCache<K> {
 
     /// Remove all expired entries from both layers.
     ///
-    /// Called periodically or as part of maintenance. Does not require
-    /// decryption - uses the stored `cached_at` timestamp in L1 and the
-    /// `expires_at` column in L2.
+    /// Called periodically or as part of maintenance. L1 goes by `cached_at`,
+    /// L2 by its `expires_at` column: nothing is decrypted.
     ///
     /// The returned count is L1's, unchanged from before there was an L2: it
     /// is per-replica and the callers that report it treat it that way. The
@@ -677,10 +592,7 @@ impl<K: KmsClient> PckCache<K> {
         let mut cache = self.cache.write().await;
         let before = cache.len();
 
-        cache.retain(|_, entry| {
-            let age = Utc::now().signed_duration_since(entry.cached_at);
-            age.num_seconds() <= CACHE_TTL_SECS
-        });
+        cache.retain(|_, held| !held.entry.is_expired());
 
         let pruned = before - cache.len();
         drop(cache);
@@ -728,7 +640,9 @@ impl<K: KmsClient> PckCache<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use occam_shared::kms_client::MockKmsClient;
+    use occam_shared::kms_client::{KmsKeyEntry, MockKmsClient};
+    use occam_shared::types::{KeyType, SecretBytes};
+    use occam_shared::KmsError;
 
     /// The environment variable naming the test database, matching
     /// `enrollment-svc`'s convention.
@@ -754,9 +668,9 @@ mod tests {
         let platform_hash = [0x11; 32];
         let entry = make_test_entry(platform_hash);
 
-        cache.put(&entry).await.unwrap();
+        cache.put(&entry).await;
 
-        let result = cache.get(&platform_hash).await.unwrap();
+        let result = cache.get(&platform_hash).await;
         assert!(result.is_some());
 
         let cached = result.unwrap();
@@ -770,7 +684,7 @@ mod tests {
         let kms = Arc::new(MockKmsClient::new());
         let cache = PckCache::new(kms, "test");
 
-        let result = cache.get(&[0xFF; 32]).await.unwrap();
+        let result = cache.get(&[0xFF; 32]).await;
         assert!(result.is_none());
     }
 
@@ -784,10 +698,10 @@ mod tests {
         // Set cached_at to 8 days ago (beyond 7-day TTL)
         entry.cached_at = Utc::now() - chrono::Duration::days(8);
 
-        cache.put(&entry).await.unwrap();
+        cache.put(&entry).await;
 
         // Should return None because entry is expired
-        let result = cache.get(&platform_hash).await.unwrap();
+        let result = cache.get(&platform_hash).await;
         assert!(result.is_none());
 
         // Cache should be empty after pruning
@@ -801,12 +715,12 @@ mod tests {
 
         // Insert a fresh entry
         let fresh = make_test_entry([0x01; 32]);
-        cache.put(&fresh).await.unwrap();
+        cache.put(&fresh).await;
 
         // Insert an expired entry
         let mut expired = make_test_entry([0x02; 32]);
         expired.cached_at = Utc::now() - chrono::Duration::days(8);
-        cache.put(&expired).await.unwrap();
+        cache.put(&expired).await;
 
         assert_eq!(cache.len().await, 2);
 
@@ -935,6 +849,65 @@ mod tests {
         );
     }
 
+    /// An OKMS that answers nothing: every `decrypt` and `encrypt` fails.
+    struct NoKms;
+
+    #[async_trait::async_trait]
+    impl KmsClient for NoKms {
+        async fn decrypt(&self, _k: &KeyRef, _c: &[u8]) -> Result<SecretBytes, KmsError> {
+            Err(KmsError::Unavailable)
+        }
+        async fn encrypt(&self, _k: &KeyRef, _p: &[u8]) -> Result<Vec<u8>, KmsError> {
+            Err(KmsError::Unavailable)
+        }
+        async fn sign(&self, k: &KeyRef, d: &[u8]) -> Result<Vec<u8>, KmsError> {
+            MockKmsClient.sign(k, d).await
+        }
+        async fn verify(&self, k: &KeyRef, d: &[u8], s: &[u8]) -> Result<bool, KmsError> {
+            MockKmsClient.verify(k, d, s).await
+        }
+        async fn get_public_key(&self, k: &KeyRef) -> Result<Vec<u8>, KmsError> {
+            MockKmsClient.get_public_key(k).await
+        }
+        async fn hmac(&self, k: &KeyRef, d: &[u8]) -> Result<Vec<u8>, KmsError> {
+            MockKmsClient.hmac(k, d).await
+        }
+        async fn hmac_verify(&self, k: &KeyRef, d: &[u8], m: &[u8]) -> Result<bool, KmsError> {
+            MockKmsClient.hmac_verify(k, d, m).await
+        }
+        async fn key_exists(&self, k: &KeyRef) -> Result<bool, KmsError> {
+            MockKmsClient.key_exists(k).await
+        }
+        async fn create_key(&self, k: &KeyRef, t: KeyType) -> Result<bool, KmsError> {
+            MockKmsClient.create_key(k, t).await
+        }
+        async fn list_keys(&self) -> Result<Vec<KmsKeyEntry>, KmsError> {
+            MockKmsClient.list_keys().await
+        }
+        async fn get_key_id(&self, k: &KeyRef) -> Result<Option<String>, KmsError> {
+            MockKmsClient.get_key_id(k).await
+        }
+        async fn rotate_key(&self, k: &KeyRef) -> Result<(), KmsError> {
+            MockKmsClient.rotate_key(k).await
+        }
+        async fn delete_key(&self, k: &KeyRef) -> Result<(), KmsError> {
+            MockKmsClient.delete_key(k).await
+        }
+    }
+
+    /// S-KDSSHARE, G41: a VCEK in this process's memory is served while OKMS
+    /// is down, and so costs it nothing when it is up.
+    #[tokio::test]
+    async fn an_entry_held_in_memory_is_served_without_the_kms() {
+        let cache = PckCache::new(Arc::new(NoKms), "test");
+        let entry = make_test_entry([0x66; 32]);
+        cache.put(&entry).await;
+        for _ in 0..2 {
+            let got = cache.get(&[0x66; 32]).await.expect("held in memory, OKMS down");
+            assert_eq!(got.pck_cert, entry.pck_cert);
+        }
+    }
+
     /// Without an L2 every path must behave exactly as it did before there was
     /// one. This is the test that would catch an L2 helper that panics or
     /// errors when `db` is `None`.
@@ -944,8 +917,8 @@ mod tests {
         let cache = PckCache::new(kms, "test");
         let entry = make_test_entry([0x55; 32]);
 
-        cache.put(&entry).await.expect("put");
-        assert!(cache.get(&[0x55; 32]).await.expect("get").is_some());
+        cache.put(&entry).await;
+        assert!(cache.get(&[0x55; 32]).await.is_some());
         cache.l2_delete("test:whatever").await;
         cache.note_used(&[0x55; 32]).await;
         assert_eq!(cache.prune_expired().await, 0);
@@ -972,7 +945,7 @@ mod tests {
         let hash = [0xA1; 32];
         let writer = PckCache::with_database(Arc::clone(&kms), "pgtest", db.clone());
         writer.l2_delete(&writer.cache_key(&hash)).await;
-        writer.put(&make_test_entry(hash)).await.expect("put");
+        writer.put(&make_test_entry(hash)).await;
 
         // A second replica: same region, same database, its own empty L1.
         let reader = PckCache::with_database(kms, "pgtest", db.clone());
@@ -981,13 +954,13 @@ mod tests {
             "L1 starts empty, as after a restart"
         );
 
-        let found = reader.get(&hash).await.expect("get").expect("shared hit");
+        let found = reader.get(&hash).await.expect("shared hit");
         assert_eq!(found.platform_id_hash, hash);
         assert_eq!(found.tcb_status, TcbStatus::UpToDate);
         assert_eq!(found.tcb_svn, vec![2, 2, 2, 2, 2, 2, 2, 2]);
         assert_eq!(found.tee_type, TeeType::SevSnp);
 
-        // Promoted into L1, so the second read costs one KMS call, not two.
+        // Promoted into L1, so the second read calls no KMS.
         assert!(!reader.is_empty().await);
 
         // And the dashboard's SELECT can now see it as used.
@@ -1014,11 +987,11 @@ mod tests {
         let hash = [0xB2; 32];
         let mut entry = make_test_entry(hash);
         entry.cached_at = Utc::now() - chrono::Duration::days(8);
-        cache.put(&entry).await.expect("put");
+        cache.put(&entry).await;
 
         // L1 drops it on age; L2's predicate drops it on expires_at. Neither
         // may serve it.
-        assert!(cache.get(&hash).await.expect("get").is_none());
+        assert!(cache.get(&hash).await.is_none());
 
         cache.prune_expired().await;
         let left: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM pck_cache WHERE cache_key = $1")
@@ -1038,12 +1011,12 @@ mod tests {
         let cache = PckCache::with_database(kms, "pgtest-refetch", db.clone());
 
         let hash = [0xC3; 32];
-        cache.put(&make_test_entry(hash)).await.expect("put");
+        cache.put(&make_test_entry(hash)).await;
         cache.note_used(&hash).await;
 
         // The upsert arm: same key, new content, and last_used_at back to NULL
         // so the ratio counts uses of the row that is actually there.
-        cache.put(&make_test_entry(hash)).await.expect("re-put");
+        cache.put(&make_test_entry(hash)).await;
         let used: Option<DateTime<Utc>> =
             sqlx::query_scalar("SELECT last_used_at FROM pck_cache WHERE cache_key = $1")
                 .bind(cache.cache_key(&hash))

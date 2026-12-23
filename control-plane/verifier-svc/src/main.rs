@@ -3556,11 +3556,11 @@ mod db_role_tests {
             platform_id_hash: [7; 32],
             tee_type: TeeType::SevSnp,
         };
-        cache.put(&entry).await.expect("the L2 write");
+        cache.put(&entry).await;
         let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM pck_cache").fetch_one(&db.admin).await.expect("count");
         assert_eq!(rows, 1, "the L2 write did not land as occam_verifier");
         let fresh = PckCache::with_database(Arc::new(MockKmsClient::new()), "eu-west-gra", pool.clone());
-        assert!(fresh.get(&[7; 32]).await.expect("read").is_some(), "the L2 read as occam_verifier");
+        assert!(fresh.get(&[7; 32]).await.is_some(), "the L2 read as occam_verifier");
         let _ = fresh.prune_expired().await;
 
         let store = PgCollateralStore::new(pool.clone());

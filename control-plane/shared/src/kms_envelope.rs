@@ -46,7 +46,7 @@
 //! need both. That is the shape of defect this repository keeps producing -
 //! the agent computed a binding the control plane discarded, the evaluator
 //! enforced a rule the API could not express - so the layout is written
-//! once, here, and `pck_cache` and `rim_cache` call it.
+//! once, here (the VCEK cache's shared rows through `column_binding`).
 //!
 //! # What this does not do
 //!

@@ -1390,19 +1390,12 @@ impl<K: KmsClient> SnpVerifier<K> {
         let mut to_fetch: Vec<[u8; 8]> = Vec::with_capacity(candidates.len());
 
         for tcb in candidates {
-            let entry = match self.pck_cache.get(&parsed.vcek_cache_key(tcb)).await {
-                Ok(Some(entry)) => entry,
-                Ok(None) => {
-                    // No log line here: whether AMD KDS is called is only
-                    // known once the cached levels have been tried, and the
-                    // "fetching" line is written in the fetch loop below.
-                    to_fetch.push(tcb);
-                    continue;
-                }
-                Err(e) => {
-                    tracing::error!("VCEK cache error: {e}");
-                    return Err(AttestationError::PckCacheUnavailable);
-                }
+            let Some(entry) = self.pck_cache.get(&parsed.vcek_cache_key(tcb)).await else {
+                // No log line here: whether AMD KDS is called is only known
+                // once the cached levels have been tried, and the "fetching"
+                // line is written in the fetch loop below.
+                to_fetch.push(tcb);
+                continue;
             };
             // INFO, the same level as the miss in the fetch loop, and that symmetry is
             // the point: on 2026-09-15 a hit at `debug!` and a miss at
@@ -1738,18 +1731,7 @@ impl<K: KmsClient> SnpVerifier<K> {
             // cache's shared row has always declared `tee_type NOT NULL`.
             tee_type: TeeType::SevSnp,
         };
-        if let Err(e) = self.pck_cache.put(&entry).await {
-            // `AttestationError::KmsFailure` carries a `#[source]` that its
-            // `Display` does not print, so the cause is logged explicitly, and
-            // so is what the failure costs: one round trip to AMD KDS for
-            // every verification from here on.
-            tracing::warn!(
-                error = %e,
-                cause = std::error::Error::source(&e)
-                    .map_or_else(String::new, ToString::to_string),
-                "Failed to cache VCEK cert - every further verification will call AMD KDS"
-            );
-        }
+        self.pck_cache.put(&entry).await;
     }
 
     /// Verify the ECDSA P-384 signature over the SEV-SNP report.
@@ -3393,7 +3375,6 @@ mod tests {
         assert!(
             pck.get(&parsed.vcek_cache_key(parsed.current_tcb))
                 .await
-                .expect("the cache answers")
                 .is_some(),
             "the VCEK that verified is cached"
         );
@@ -3458,7 +3439,6 @@ mod tests {
             assert!(
                 pck.get(&parsed.vcek_cache_key(tcb))
                     .await
-                    .expect("the cache answers")
                     .is_none(),
                 "a VCEK that did not verify the report was cached under {tcb:?}"
             );
@@ -3513,7 +3493,6 @@ mod tests {
         assert!(
             pck.get(&parsed.vcek_cache_key(parsed.current_tcb))
                 .await
-                .expect("the cache answers")
                 .is_some(),
             "AMD's VCEK for this chip and level is cached, though this report did not verify"
         );
@@ -4479,7 +4458,6 @@ mod tests {
             let cached = pck
                 .get(&parsed.vcek_cache_key(test_pki::HIGH))
                 .await
-                .expect("the cache answers")
                 .expect("AMD's VCEK for the level replaced the sealed one");
             assert_eq!(cached.pck_cert, test_pki::VCEK_HIGH, "the sealed entry kept");
         }
@@ -4500,7 +4478,7 @@ mod tests {
             .await
             .expect_err("the old level's VCEK served for the high level");
         assert!(
-            pck.get(&parsed.vcek_cache_key(test_pki::HIGH)).await.expect("answers").is_none(),
+            pck.get(&parsed.vcek_cache_key(test_pki::HIGH)).await.is_none(),
             "a VCEK that does not name its level was cached"
         );
     }

@@ -25,7 +25,7 @@
 //! | `occam_gpu_verdicts_total{source,status}` | `verifier-svc`, per GPU appraisal (B300-13) |
 //! | `occam_nras_latency_seconds{outcome}` | `verifier-svc`, per call to NRAS (B300-13) |
 //! | `occam_enclaves_by_posture{verdict}` | the database, [`publish_fleet_gauges_forever`] (TCB-POSTURE) |
-//! | `occam_platforms_by_posture{generation,verdict}` | the database, same task (TCB-POSTURE) |
+//! | `occam_platforms_by_posture{generation,verdict}` | the database, same task, platforms seen in the last day (TCB-POSTURE) |
 //!
 //! The last three are **fleet-wide** numbers read from PostgreSQL, not
 //! per-process counts. Every `api-gw` replica runs the task and publishes the
@@ -447,13 +447,19 @@ pub fn enclave_posture_counts(read: Vec<(String, i64)>) -> BTreeMap<String, i64>
 }
 
 /// Platforms by generation (the posture's, else the record's TEE type) and
-/// the verdict of their newest record carrying a posture (TCB-POSTURE P3).
+/// the verdict of their newest record of the last day carrying a posture
+/// (TCB-POSTURE P3).
+///
+/// The last day, as `GET /tcb/posture` lists them: every api-gw runs this each
+/// minute, and without a bound it sorted every record kept (2026-12-23). A
+/// platform silent for a day is counted no more.
 pub const PLATFORMS_BY_POSTURE_SQL: &str = "SELECT generation, verdict, count(*) FROM ( \
        SELECT DISTINCT ON (platform_id) \
               COALESCE(tcb_posture->>'generation', tee_type) AS generation, \
               COALESCE(tcb_posture->>'verdict', 'unknown') AS verdict \
          FROM attestation_records \
         WHERE platform_id IS NOT NULL AND tcb_posture IS NOT NULL \
+          AND attested_at > NOW() - INTERVAL '86400 seconds' \
         ORDER BY platform_id, attested_at DESC) newest \
      GROUP BY generation, verdict";
 
