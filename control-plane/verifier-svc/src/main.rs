@@ -130,6 +130,10 @@ pub struct VerificationResult {
     /// reports have no equivalent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snp_tcb: Option<occam_shared::types::SnpTcbLevels>,
+    /// The host's memory and power counters as a SEV-SNP report states them
+    /// (S-PLATINFO). `None` for TDX.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snp_platform: Option<occam_shared::snp_platform::SnpPlatform>,
     /// What Intel's verdict rests on, for TDX (2026-10-02). `None`
     /// for SEV-SNP, and when the verdict rests on no published level.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -384,6 +388,10 @@ pub struct VerifyResponse {
     /// policy instead of trusting this service's single word.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snp_tcb: Option<occam_shared::types::SnpTcbLevels>,
+    /// The host's memory and power counters as a SEV-SNP report states them
+    /// (S-PLATINFO). `None` for TDX.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snp_platform: Option<occam_shared::snp_platform::SnpPlatform>,
     /// What Intel's verdict rests on, for TDX - public for the same
     /// reason as `snp_tcb`: platform facts a relying party applies its own
     /// policy to (2026-10-02).
@@ -774,6 +782,7 @@ fn answer_verified(
         measurement_id,
         signer_id,
         snp_tcb: vr.snp_tcb,
+        snp_platform: vr.snp_platform.clone(),
         intel_tcb: vr.intel_tcb.clone(),
         tdx_registers: vr.tdx_registers.clone(),
         cpu_tee_type: vr.tee_type,
@@ -2232,6 +2241,7 @@ mod tests {
             gpu: None,
             tcb_posture: None,
             platform_id: None,
+            snp_platform: None,
         };
         let json = serde_json::to_value(&resp).unwrap();
         assert!(json.get("gpu").is_none(), "a CPU answer carries no gpu key");
@@ -2699,6 +2709,7 @@ mod composite_tests {
             cpu_only_composite: None,
             tcb_posture: None,
             platform_id: None,
+            snp_platform: None,
         }
     }
 
@@ -3023,9 +3034,11 @@ mod composite_tests {
             occam_shared::tcb_baseline::snp_posture(occam_shared::tcb_baseline::embedded(), Some("Turin"), &levels);
         vr.tcb_posture = Some(posture.clone());
         vr.platform_id = Some("ab".repeat(32));
+        vr.snp_platform = Some(occam_shared::snp_platform::read(4, 0));
         let body = body_of(answer_verified(Uuid::from_u128(1), 0.0, &vr)).await;
         assert_eq!(body["tcb_posture"], serde_json::to_value(&posture).expect("JSON"));
         assert_eq!(body["platform_id"], "ab".repeat(32));
+        assert_eq!(body["snp_platform"]["warnings"], serde_json::json!(["ecc_disabled", "rapl_enabled"]));
     }
 
     /// B300-13: a composite whose quote its CPU verifier verifies and whose

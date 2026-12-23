@@ -334,6 +334,8 @@ struct ParsedSnpReport {
     committed_tcb: [u8; 8],
     /// Launch TCB (offset 0x1F0) - the level this guest was started at.
     launch_tcb: [u8; 8],
+    /// `PLATFORM_INFO` (offset 0x40), read by `occam_shared::snp_platform`.
+    platform_info: u64,
 }
 
 
@@ -1294,6 +1296,11 @@ impl<K: KmsClient> SnpVerifier<K> {
             report[CPUID_MOD_ID_OFFSET],
         );
 
+        let mut platform_info = [0u8; 8];
+        let at = occam_shared::snp_platform::PLATFORM_INFO_OFFSET;
+        platform_info.copy_from_slice(&report[at..at + 8]);
+        let platform_info = u64::from_le_bytes(platform_info);
+
         Ok(ParsedSnpReport {
             version,
             guest_svn,
@@ -1310,6 +1317,7 @@ impl<K: KmsClient> SnpVerifier<K> {
             current_tcb,
             committed_tcb,
             launch_tcb,
+            platform_info,
         })
     }
 
@@ -2382,6 +2390,8 @@ impl<K: KmsClient> SnpVerifier<K> {
             cpu_only_composite: None,
             tcb_posture: Some(tcb_posture),
             platform_id,
+            // Said to the customer, refusing nothing (S-PLATINFO).
+            snp_platform: Some(occam_shared::snp_platform::read(parsed.version, parsed.platform_info)),
         };
         Ok((result, vcek.cert_der, vcek.chain))
     }
@@ -3744,6 +3754,10 @@ mod tests {
         assert_eq!(posture.generation.as_deref(), Some("Turin"));
         assert_eq!(posture.level, occam_shared::tcb_baseline::LEVEL_COMMITTED_LAUNCH_SIGNING);
         assert_eq!(posture.verdict, occam_shared::tcb_baseline::PostureVerdict::Behind, "{posture:?}");
+        // PLATFORM_INFO 0x65: ECC in use, RAPL not disabled, warned of (S-PLATINFO).
+        let platform = result.snp_platform.expect("a SEV-SNP result says its platform");
+        assert_eq!((platform.ecc, platform.rapl_disabled), (Some(true), Some(false)));
+        assert_eq!(platform.warnings, vec![occam_shared::snp_platform::PlatformWarning::RaplEnabled]);
         let id = result.platform_id.expect("a platform id");
         assert_eq!(
             Some(id),

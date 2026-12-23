@@ -454,6 +454,20 @@ pub fn tcb_posture_description() -> serde_json::Value {
     })
 }
 
+/// What a profile says of `cpu_claims.snp_platform` (S-PLATINFO), in v2 and
+/// v3 alike.
+pub fn snp_platform_description() -> serde_json::Value {
+    serde_json::json!({
+        "claim": "cpu_claims.snp_platform",
+        "presence": "optional: SEV_SNP only, absent (never null) on TDX and from a result whose verifier did not read it",
+        "decides": "nothing: a warning, a risk for the Relying Party to weigh; no result is refused for it",
+        "ecc": "true: the host runs with ECC memory; false: it does not; null: the report does not say",
+        "rapl_disabled": "true: the host's power counters (RAPL) are disabled; false: they are not; null: the report does not say",
+        "warnings": "ecc_disabled: flipped memory bits (Rowhammer) are neither corrected nor seen; rapl_enabled: the host can measure the processor's power while the guest computes, a side channel on its secrets; [] when neither",
+        "meaning": "the processor's own statement, in the report it signed"
+    })
+}
+
 /// What the discovery document says this deployment does NOT guarantee.
 ///
 /// Until 2026-09-24 these were literals: `verifier_in_tee: false` and
@@ -880,6 +894,7 @@ pub fn eat_profile_v3_document(base: &str, result_signer: &str) -> serde_json::V
         },
         "gpu_verification": gpu_verification(),
         "tcb_posture": tcb_posture_description(),
+        "snp_platform": snp_platform_description(),
         "eat_nonce_bound": eat_nonce_binding(),
         "revocation": {
             "uri": format!("{base}/.well-known/revocations/{{jti}}"),
@@ -946,6 +961,7 @@ async fn eat_profile(State(state): State<crate::AppState>) -> impl IntoResponse 
         // here; no new profile version (the rule `signing` and `intel_tcb`
         // were added under).
         "tcb_posture": tcb_posture_description(),
+        "snp_platform": snp_platform_description(),
         // S-NONCEROW (2026-12-13, the user's decision): a claim added beside
         // `eat_nonce`, described here; no new profile version.
         "eat_nonce_bound": eat_nonce_binding(),

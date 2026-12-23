@@ -658,6 +658,7 @@ impl TdxVerifier {
             request_id: ctx.request_id,
             // TDX carries no SEV-SNP TCB block.
             snp_tcb: None,
+            snp_platform: None,
             // What Intel's verdict rests on (2026-10-02).
             intel_tcb,
             tdx_registers: Some(register_claims(parsed)),

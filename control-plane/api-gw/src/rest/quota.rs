@@ -364,11 +364,15 @@ mod tests {
         precheck(&pool, full, Adding::Credential).await.expect("far under the ceiling of all credentials");
 
         // The same tenant and kind in a second transaction: it waits, and
-        // no longer than the bound.
+        // no longer than the bound. The test has a limit of its own, so that
+        // a wait without a bound fails it instead of hanging it: `first`
+        // holds the lock until this answers.
         let mut second = pool.begin().await.expect("a second transaction");
         let started = std::time::Instant::now();
-        let gave_up = check(&mut second, full, Adding::LiveCredential)
+        let limit = std::time::Duration::from_secs(30);
+        let gave_up = tokio::time::timeout(limit, check(&mut second, full, Adding::LiveCredential))
             .await
+            .expect("the wait for the tenant's lock has no bound")
             .expect_err("two transactions of one tenant counted at once");
         assert_eq!(gave_up.status(), StatusCode::SERVICE_UNAVAILABLE);
         let waited = i64::try_from(started.elapsed().as_millis()).expect("milliseconds");

@@ -262,6 +262,7 @@ pub fn build_claims_template(
             intel_tcb: None,
             tdx: None,
             tcb_posture: None,
+            snp_platform: None,
         },
         gpu_claims: None,
         policy_result: "pending".to_string(),

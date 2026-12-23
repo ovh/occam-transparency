@@ -2053,6 +2053,11 @@ fn cpu_claims(
         // policy's posture requirement (P8), which policy-engine judges on
         // the same reading. A malformed block is dropped whole.
         tcb_posture: verified_posture(verify_json),
+        // The host's memory and power counters as its report states them
+        // (S-PLATINFO): the verifier's reading, copied. A warning, no verdict.
+        snp_platform: verify_json
+            .get("snp_platform")
+            .and_then(|v| serde_json::from_value(v.clone()).ok()),
     })
 }
 
@@ -2567,6 +2572,23 @@ mod tests {
         assert!(cpu.snp_tcb.expect("levels").signing.is_none());
         let wire = serde_json::to_value(&cpu).unwrap();
         assert!(wire["snp_tcb"].get("signing").is_none(), "absent, not null");
+    }
+
+    /// S-PLATINFO: the platform and its warnings reach the result as the
+    /// verifier answered them; an answer without them, or with a block that
+    /// does not read, gives a result without the key.
+    #[test]
+    fn the_platforms_warnings_reach_the_result_and_are_absent_when_not_answered() {
+        let mut answer = verifier_answer(&[0xAB; 48]);
+        let wire = |answer: &serde_json::Value| {
+            serde_json::to_value(cpu_claims(answer, TeeType::SevSnp, TcbStatus::NotPublished).unwrap()).unwrap()
+        };
+        assert!(wire(&answer).get("snp_platform").is_none(), "absent, not null");
+        let said = serde_json::json!({ "ecc": true, "rapl_disabled": false, "warnings": ["rapl_enabled"] });
+        answer["snp_platform"] = said.clone();
+        assert_eq!(wire(&answer)["snp_platform"], said);
+        answer["snp_platform"]["warnings"] = serde_json::json!(["x"]);
+        assert!(wire(&answer).get("snp_platform").is_none());
     }
 
     /// TCB-POSTURE: the verifier's `tcb_posture` reaches `cpu_claims` as it

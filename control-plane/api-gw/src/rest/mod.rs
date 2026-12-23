@@ -2983,6 +2983,7 @@ pub mod tests {
         for path in ["/eat/profile/v2", "/eat/profile/v3"] {
             let (_, _, _, profile) = served(path).await;
             assert_eq!(profile["tcb_posture"], well_known::tcb_posture_description(), "{path}");
+            assert_eq!(profile["snp_platform"], well_known::snp_platform_description(), "{path}");
         }
         let s = spec();
         let documented = &s["components"]["schemas"]["DiscoveryDocument"]["properties"];

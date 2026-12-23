@@ -935,6 +935,12 @@ pub struct CpuClaims {
     /// its bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tcb_posture: Option<crate::tcb_baseline::TcbPosture>,
+    /// What a SEV-SNP report says of its host's memory and power counters,
+    /// with its warnings (S-PLATINFO, 2026-12-23, `crate::snp_platform`):
+    /// read by verifier-svc, copied by api-gw, deciding nothing. Absent
+    /// (never `null`) on TDX and from an older verifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snp_platform: Option<crate::snp_platform::SnpPlatform>,
 }
 
 /// The registers of a TD report - see `CpuClaims::tdx`.
