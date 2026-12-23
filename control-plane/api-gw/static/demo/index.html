@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-Cd4ouA+CNg2Hl6IgrDWWTXq0dqvJJ6L+C2of9f/vSsE=' 'sha256-by4rX/yEWsAVW6uT8nimpThmrnt+p3CuBnEnMEqy1Q8='; style-src 'sha256-6ka2Kg2x6ztT/cFi9LeKsw4ZM4ZcXEdanGD2a5dXuAo=' 'sha256-F4N+0fD8AXO5fJF5ZDkQLBJC7ooiFrZP8unKnZyfQzk='; img-src data:; font-src data:; connect-src 'self' https://occam-eu-west-gra.occam-lab.ovh https://occam-storage-eu-west-gra.s3.gra.io.cloud.ovh.net; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-I+DoZfK9w3qbnJEtP2J8rHO30u8uiApDOwr0gGiI+cI=' 'sha256-by4rX/yEWsAVW6uT8nimpThmrnt+p3CuBnEnMEqy1Q8='; style-src 'sha256-6ka2Kg2x6ztT/cFi9LeKsw4ZM4ZcXEdanGD2a5dXuAo=' 'sha256-F4N+0fD8AXO5fJF5ZDkQLBJC7ooiFrZP8unKnZyfQzk='; img-src data:; font-src data:; connect-src 'self' https://occam-eu-west-gra.occam-lab.ovh https://occam-storage-eu-west-gra.s3.gra.io.cloud.ovh.net; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <title>oCCAM · démo publique · public demo</title>
 <style>
@@ -3533,9 +3533,9 @@ EOF</pre>
   var DEMO_CVMS = {
     snp: {
       label: "AMD SEV-SNP", teeType: "SEV_SNP", feedTee: "SEV-SNP",
-      image: "34cbfb9ab7e1",
-      measurement: "0885ba40d82417583ac8e3d7e84ed86c700c1e239838612345a636721ae1acb99dc32cf63cf07cc727a01e0accfa90ad",
-      rootHash: "220c229d61af2d428a5f7105f501c08d76554996705f52b16cb6eadeea581477",
+      image: "7e028afe68c5",
+      measurement: "408ab8163e63f546091009a7f0356f6a429c64e00ecdea5619b28f22837d2741467d1a35d7f611489ba52fade7b2e578",
+      rootHash: "21655528dbfa5d88acc0b79fafeb7a14939b4e9d746ffda595d9856c4e08ef4c",
       keyMode: "customer",
       // The relay (DEMO-6): in this image; the page asks it at relayPath.
       relay: true, relayPath: "/demo/v1/attest",
@@ -3556,9 +3556,9 @@ EOF</pre>
     },
     tdx: {
       label: "Intel TDX", teeType: "TDX", feedTee: "TDX",
-      image: "1a2bb3173ae0",
-      measurement: "43351ed79c313341be04efc92c5209fc35271e20f83f01e14f79605ffd8343a07aadc9aa6f30280e87fbad2b0b50383a",
-      rootHash: "5ecadc304c8e2a77a28987e1d7f4f5e5a1c79ccca767f15fef8bd80555d0f4e8",
+      image: "c84abae15c55",
+      measurement: "e36062d2f06974b04fd01a8d15476af6f1121a2185136b1ba735fb7e7d278f4b7701d3c8e720958c7a136d84354d721f",
+      rootHash: "6fb32d86fd1dbcc3d338d3ab97f0e3989547b817ce56e45a3ebc9095c3657eed",
       keyMode: "customer",
       // The relay (2026-11-02, the user's decision: Q-D-11 decided, a relay in the TD): the TD pinned
       // here was built by tools/demo-cvms.py migrate-customer tdx that day, with the relay, and pinned by
@@ -3599,10 +3599,10 @@ EOF</pre>
     relay: { path: "/demo/v1/k8s/attest", namespace: "occam-demo", container: "relay",
       image: "sha256:3506d1f04a6758b0f95b3d9712d897dc6b24c8b3f9184d5cca5e78bf0c154ed5", domain: "occam/demo-k8s-visitor/v1" },
     pools: [
-      { id: "snp", label: "AMD SEV-SNP", teeType: "SEV_SNP", feedTee: "SEV-SNP", image: "cd280c0e7736", profile: "snp-epyc-v4-4c-8g",
-        measurement: "98b724d2ff971107d592c0c4a5f0791c49eb8c69f9f8c7bd7a3ac5edd80e5f0d7a3407561f5397eb954082b953ea37bd" },
-      { id: "tdx", label: "Intel TDX", teeType: "TDX", feedTee: "TDX", image: "808fd9b3576d", profile: "tdx-u2510-4c-8g",
-        measurement: "9270f9a42b8e4f93f48a987d82407b0e1be6c01d0cb84965ad77d4d0c6465a9104ef661f81470825d5df338a47f75f15" }
+      { id: "snp", label: "AMD SEV-SNP", teeType: "SEV_SNP", feedTee: "SEV-SNP", image: "75e7822f62aa", profile: "snp-epyc-v4-4c-8g",
+        measurement: "c63fe77901fe5407310c2d92874fe7a2c2197ee2664ec3f3cd681dcaf4fc28d1407dfc89a572ea12e285d8c161ed4c2e" },
+      { id: "tdx", label: "Intel TDX", teeType: "TDX", feedTee: "TDX", image: "73e06b9ea663", profile: "tdx-u2510-4c-8g",
+        measurement: "fc69ff912a9b17accd9c8022a11f6d0ad10c8162159c1cce0b096738c0922e1cf350451b0d7ec4e1c7ceb3d263d9563e" }
     ]
   };
   // French by default, whatever the browser's language says (the user's request of 2026-10-15);

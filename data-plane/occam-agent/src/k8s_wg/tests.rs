@@ -5,7 +5,7 @@
 //! since no real report was ever requested over a key.
 
 use super::*;
-use occam_verify::signer_evidence::{self, Jwk, SnpReport, TcbLevel};
+use occam_verify::signer_evidence::{self, Jwk, SnpReport, TcbFloor, TcbLevel};
 use p256::elliptic_curve::sec1::ToSec1Point as _;
 use p256::pkcs8::EncodePrivateKey as _;
 
@@ -97,7 +97,7 @@ fn composed(
     evidence: &[u8],
     trusted: &[[u8; 48]],
     expected: Option<&str>,
-    floor: Option<TcbLevel>,
+    floor: Option<TcbFloor>,
     now: std::time::SystemTime,
 ) -> Result<SignerKey, EvidenceError> {
     CHECKED_AT.with(|c| c.set(Some(now)));
@@ -932,7 +932,7 @@ fn the_production_verifier_checks_evidence_with_occam_verify() {
 async fn s_reldptcb_the_nodes_dp_floor_and_clock_reach_the_evidence_check() {
     let at = |spec: Option<&str>| {
         let mut c = config(Some(TENANT));
-        c.dp_snp_min_tcb = spec.map(|s| TcbLevel::parse(s).expect("a floor"));
+        c.dp_snp_min_tcb = spec.map(|s| TcbFloor::parse(s).expect("a floor"));
         c
     };
     let (v, _) = verifier_with(Fake::new(), &at(Some("0,0,1,71")));
@@ -962,6 +962,9 @@ fn s_reldptcb_no_floor_is_said_at_start() {
     let mut c = config(Some(TENANT));
     let why = no_dp_floor_warning(&c).expect("said without a floor");
     assert!(why.starts_with("OCCAM_DP_SNP_MIN_TCB is not set"), "{why}");
-    c.dp_snp_min_tcb = TcbLevel::parse("0,0,1,71");
+    c.dp_snp_min_tcb = TcbFloor::parse("0,0,1,71");
+    let why = no_dp_floor_warning(&c).expect("one level for any generation is said");
+    assert!(why.contains("names no processor generation"), "{why}");
+    c.dp_snp_min_tcb = TcbFloor::parse("Turin=0,0,1,71");
     assert_eq!(no_dp_floor_warning(&c), None);
 }

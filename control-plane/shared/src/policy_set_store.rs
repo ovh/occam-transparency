@@ -2670,11 +2670,21 @@ mod pg_integration {
             "UPDATE policy_set_epoch_floor SET epoch = 0",
             "DELETE FROM policy_set_epoch_floor",
             "TRUNCATE policy_set_epoch_floor",
+            // S-FLOOREQ (2026-12-23): the signature in force at an epoch is
+            // never replaced by another signed at it, so a second set at the
+            // epoch of the floor needs the superuser, across a restart too.
+            "UPDATE policy_set_signatures SET signature = '\\x00'",
+            "DELETE FROM policy_set_signatures",
+            "TRUNCATE policy_set_signatures",
         ] {
             match sqlx::query(forbidden).execute(app).await {
                 Err(e) if e.to_string().contains("permission denied") => {}
                 other => return Err(format!("{forbidden}: {other:?}, not a permission error")),
             }
+        }
+        match submit(app, kms, key, tenant, 2).await {
+            Err(e) if e.contains("policy_set_signatures_pkey") => {}
+            other => return Err(format!("a second signature at epoch 2: {other:?}, not the primary key's refusal")),
         }
         put_back(app, tenant, 1, prod, &at_one).await?;
         match load_verified(app, kms, tenant, REGION).await {

@@ -166,7 +166,7 @@ pub struct AgentConfig {
     /// k8s-node recipe writes it in `/etc/occam-k8s/k8s-policy.env`), never
     /// from the network. `None` when unset or empty: no TCB level held, said
     /// once at start; a value that does not parse stops the agent.
-    pub dp_snp_min_tcb: Option<occam_verify::signer_evidence::TcbLevel>,
+    pub dp_snp_min_tcb: Option<occam_verify::signer_evidence::TcbFloor>,
     /// Where the CSI socket listens (`pod_secrets`, K8S-7), if anywhere.
     ///
     /// `None` unless `OCCAM_CSI_SOCKET` is set and not empty: the k8s-node
@@ -365,20 +365,21 @@ fn okms_and_source(
 pub const DP_SNP_MIN_TCB_VAR: &str = "OCCAM_DP_SNP_MIN_TCB";
 
 /// `OCCAM_DP_SNP_MIN_TCB` read (S-RELDPTCB): unset or empty is no floor, a
-/// value is `bl,tee,snp,ucode[,fmc]`
-/// ([`occam_verify::signer_evidence::TcbLevel::parse`], the form of the
+/// value is a level per generation, `Turin=0,0,1,71;Genoa=0,0,30,0`, or one
+/// `bl,tee,snp,ucode[,fmc]` held to any, said at start
+/// ([`occam_verify::signer_evidence::TcbFloor::parse`], the form of the
 /// SDK's `--min-dp-snp-tcb` and of the service's `OCCAM_SNP_MIN_TCB`).
 ///
 /// # Errors
 ///
 /// [`ConfigError::Invalid`] for a value that does not parse: the agent does
 /// not start on a floor it cannot read, never read as no floor.
-pub fn dp_snp_min_tcb_from(raw: Option<&str>) -> Result<Option<occam_verify::signer_evidence::TcbLevel>, ConfigError> {
+pub fn dp_snp_min_tcb_from(raw: Option<&str>) -> Result<Option<occam_verify::signer_evidence::TcbFloor>, ConfigError> {
     match raw.map(str::trim) {
         None | Some("") => Ok(None),
-        Some(spec) => occam_verify::signer_evidence::TcbLevel::parse(spec).map(Some).ok_or(ConfigError::Invalid(
+        Some(spec) => occam_verify::signer_evidence::TcbFloor::parse(spec).map(Some).ok_or(ConfigError::Invalid(
             DP_SNP_MIN_TCB_VAR,
-            "not bl,tee,snp,ucode[,fmc], each an integer from 0 to 255",
+            "not GENERATION=bl,tee,snp,ucode[,fmc] entries separated by ;, each number from 0 to 255",
         )),
     }
 }
@@ -1757,7 +1758,7 @@ mod tests {
     /// is read, a malformed value stops the agent, never read as no floor.
     #[test]
     fn s_reldptcb_the_dp_floor_is_read_from_the_measured_configuration() {
-        use occam_verify::signer_evidence::TcbLevel;
+        use occam_verify::signer_evidence::{TcbFloor, TcbLevel};
         let with = |value: Option<&'static str>| {
             AgentConfig::from_vars(move |name| match name {
                 "OCCAM_CP_ENDPOINT" => Some("https://cp.test.invalid".to_owned()),
@@ -1771,13 +1772,17 @@ mod tests {
         assert_eq!(with(Some(" ")).expect("empty").dp_snp_min_tcb, None);
         assert_eq!(
             with(Some("0,0,1,71")).expect("a floor").dp_snp_min_tcb,
-            Some(TcbLevel { fmc: None, bl: 0, tee: 0, snp: 1, ucode: 71 })
+            Some(TcbFloor::Any(TcbLevel { fmc: None, bl: 0, tee: 0, snp: 1, ucode: 71 }))
         );
         assert_eq!(
             with(Some("0,0,1,71,2")).expect("a floor").dp_snp_min_tcb,
-            Some(TcbLevel { fmc: Some(2), bl: 0, tee: 0, snp: 1, ucode: 71 })
+            Some(TcbFloor::Any(TcbLevel { fmc: Some(2), bl: 0, tee: 0, snp: 1, ucode: 71 }))
         );
-        for bad in ["0,0,1", "0,0,1,256", "x", "+0,0,1,71", "0,0,1,71,0,0"] {
+        assert_eq!(
+            with(Some("Turin=0,0,1,71;Genoa=0,0,30,0")).expect("a floor").dp_snp_min_tcb,
+            TcbFloor::parse("Turin=0,0,1,71;Genoa=0,0,30,0")
+        );
+        for bad in ["0,0,1", "0,0,1,256", "x", "+0,0,1,71", "0,0,1,71,0,0", "Venice=0,0,1,71"] {
             match with(Some(bad)) {
                 Err(ConfigError::Invalid(var, _)) => assert_eq!(var, "OCCAM_DP_SNP_MIN_TCB", "{bad}"),
                 other => panic!("{bad}: {:?}", other.map(|c| c.dp_snp_min_tcb)),

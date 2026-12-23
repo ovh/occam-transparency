@@ -56,7 +56,7 @@
 //!
 //! - **the validity windows** of the ARK, the ASK and the VCEK are checked at
 //!   a time the caller gives (`now`): the crate reads no clock;
-//! - **an optional TCB floor** ([`TcbLevel`], `bl,tee,snp,ucode[,fmc]`, the
+//! - **an optional TCB floor** ([`TcbFloor`], a level per generation, the
 //!   form of the service's `OCCAM_SNP_MIN_TCB`) holds the decision plane's
 //!   own report, with the service's rule (`TcbVersion::at_least` of
 //!   `verifier-svc/src/snp_verifier.rs`: component by component, FMC only
@@ -333,6 +333,91 @@ impl std::fmt::Display for TcbLevel {
     }
 }
 
+/// The generations a floor may name, in the SDK's order
+/// (`occam.verify.SNP_FLOOR_GENERATIONS`).
+const FLOOR_GENERATIONS: [&str; 4] = ["Milan", "Genoa", "Siena", "Turin"];
+
+/// Your floor for the decision plane's SEV-SNP TCB: a level per AMD
+/// generation, or one level for any.
+///
+/// AMD numbers each generation's levels on a scale of its own, so one level
+/// says nothing of another generation: `0,0,1,71`, Turin's, is met by a Milan
+/// processor far below Milan's own minimum (S-VERIFYTCB, 2026-12-23). Name
+/// the generation; one level is still read, for a configuration measured
+/// before, and [`names_generations`](Self::names_generations) tells it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TcbFloor {
+    /// One level, held to whatever the generation.
+    Any(TcbLevel),
+    /// A level per generation, in the order of the names Milan, Genoa, Siena
+    /// and Turin; a report of a generation with none is refused.
+    ByGeneration([Option<TcbLevel>; 4]),
+}
+
+impl TcbFloor {
+    /// Parse `Turin=0,0,1,71;Genoa=0,0,30,0`, the grammar of the service's
+    /// `OCCAM_SNP_MIN_TCB` (`parse_snp_floor`), or one bare
+    /// `bl,tee,snp,ucode[,fmc]` ([`TcbLevel::parse`]).
+    ///
+    /// `None` for an unknown or repeated generation, an empty entry, a level
+    /// that does not parse, or an FMC for a generation that has none.
+    #[must_use]
+    pub fn parse(spec: &str) -> Option<Self> {
+        if !spec.contains('=') {
+            return TcbLevel::parse(spec).map(Self::Any);
+        }
+        let mut levels = [None; 4];
+        for entry in spec.split(';') {
+            let (name, level) = entry.split_once('=')?;
+            let at = FLOOR_GENERATIONS.iter().position(|g| *g == name.trim())?;
+            let level = TcbLevel::parse(level)?;
+            if levels[at].is_some() || (level.fmc.is_some() && FLOOR_GENERATIONS[at] != "Turin") {
+                return None;
+            }
+            levels[at] = Some(level);
+        }
+        Some(Self::ByGeneration(levels))
+    }
+
+    /// Whether the floor names generations, or is one level held to any.
+    #[must_use]
+    pub const fn names_generations(&self) -> bool {
+        matches!(self, Self::ByGeneration(_))
+    }
+
+    /// The levels `report` is held to, each of them, or why it has none.
+    ///
+    /// AMD files Siena's keys under Genoa, and only the CPUID tells them
+    /// apart: a version-2 report, which carries none, is held to both.
+    fn levels_for(&self, report: &SnpReport) -> std::result::Result<Vec<TcbLevel>, String> {
+        let levels = match self {
+            Self::Any(level) => return Ok(vec![*level]),
+            Self::ByGeneration(levels) => levels,
+        };
+        let generations: &[&str] = match (report.product, report.cpuid) {
+            ("Genoa", (0, 0)) => &["Genoa", "Siena"],
+            ("Genoa", (0x19, 0xA0..=0xAF)) => &["Siena"],
+            ("Genoa", _) => &["Genoa"],
+            ("Milan", _) => &["Milan"],
+            ("Turin", _) => &["Turin"],
+            _ => &[],
+        };
+        let named: Vec<TcbLevel> = FLOOR_GENERATIONS
+            .iter()
+            .zip(levels)
+            .filter(|(g, _)| generations.contains(*g))
+            .filter_map(|(_, level)| *level)
+            .collect();
+        if named.is_empty() || named.len() != generations.len() {
+            return Err(format!(
+                "its processor is of generation {}, and your floor does not name a level for it",
+                if generations.is_empty() { report.product.to_owned() } else { generations.join(" or ") }
+            ));
+        }
+        Ok(named)
+    }
+}
+
 /// `amd_product_name` of `verifier-svc/src/snp_verifier.rs`.
 const fn amd_product(family: u8, model: u8) -> Option<&'static str> {
     match (family, model) {
@@ -348,7 +433,7 @@ const fn amd_product(family: u8, model: u8) -> Option<&'static str> {
 /// committed and launch levels and the signing VCEK's level each at least
 /// the floor, in that order (the module's documentation says why these).
 #[must_use]
-pub fn tcb_problem(report: &SnpReport, floor: TcbLevel) -> Option<String> {
+pub fn tcb_problem(report: &SnpReport, floor: TcbFloor) -> Option<String> {
     let (family, model) = report.cpuid;
     let cpu = if report.cpuid == (0, 0) {
         Some(report.product)
@@ -363,6 +448,10 @@ pub fn tcb_problem(report: &SnpReport, floor: TcbLevel) -> Option<String> {
             report.product
         ));
     }
+    let floors = match floor.levels_for(report) {
+        Ok(levels) => levels,
+        Err(why) => return Some(why),
+    };
     let turin = report.product == "Turin";
     let current = TcbLevel::from_wire(report.current_tcb, turin);
     let reported = TcbLevel::from_wire(report.reported_tcb, turin);
@@ -375,7 +464,7 @@ pub fn tcb_problem(report: &SnpReport, floor: TcbLevel) -> Option<String> {
         return Some(format!("current TCB {current} is below the committed {committed}"));
     }
     for (what, level) in [("committed", committed), ("launch", launch)] {
-        if !level.at_least(floor) {
+        if let Some(floor) = floors.iter().find(|f| !level.at_least(**f)) {
             return Some(format!("{what} TCB {level} is below your floor {floor}"));
         }
     }
@@ -385,7 +474,7 @@ pub fn tcb_problem(report: &SnpReport, floor: TcbLevel) -> Option<String> {
                 .to_owned(),
         );
     };
-    if !signing.at_least(floor) {
+    if let Some(floor) = floors.iter().find(|f| !signing.at_least(**f)) {
         return Some(format!("the VCEK that signed is of TCB {signing}, below your floor {floor}"));
     }
     None
@@ -744,7 +833,7 @@ pub fn check_report_against_key(
     kid_published: Option<&str>,
     trusted: &[[u8; 48]],
     expected_kid: Option<&str>,
-    floor: Option<TcbLevel>,
+    floor: Option<TcbFloor>,
 ) -> Result<SignerKey> {
     if trusted.is_empty() {
         return Err(EvidenceError::Measurement(
@@ -844,7 +933,7 @@ pub fn verify_signer_evidence(
     evidence: &[u8],
     trusted: &[[u8; 48]],
     expected_kid: Option<&str>,
-    floor: Option<TcbLevel>,
+    floor: Option<TcbFloor>,
     now: std::time::SystemTime,
 ) -> Result<SignerKey> {
     if trusted.is_empty() {
@@ -1190,8 +1279,62 @@ mod tests {
     const TURIN_71: [u8; 8] = [0, 0, 0, 1, 0, 0, 0, 71];
     const LEVEL_71: TcbLevel = TcbLevel { fmc: Some(0), bl: 0, tee: 0, snp: 1, ucode: 71 };
 
-    fn floor(spec: &str) -> TcbLevel {
-        TcbLevel::parse(spec).expect("a floor")
+    fn floor(spec: &str) -> TcbFloor {
+        TcbFloor::parse(spec).expect("a floor")
+    }
+
+    /// S-VERIFYTCB: a floor per generation is read in the service's grammar,
+    /// and anything it cannot mean is refused, never read as no floor.
+    #[test]
+    fn s_verifytcb_a_floor_names_its_generations() {
+        let level = |s| TcbLevel::parse(s);
+        assert_eq!(
+            TcbFloor::parse("Turin=0,0,1,71;Siena=0,0,30,0"),
+            Some(TcbFloor::ByGeneration([None, None, level("0,0,30,0"), level("0,0,1,71")]))
+        );
+        assert_eq!(TcbFloor::parse(" Turin = 0,0,1,71,2 "), Some(TcbFloor::ByGeneration([None, None, None, level("0,0,1,71,2")])));
+        assert_eq!(TcbFloor::parse("0,0,1,71"), level("0,0,1,71").map(TcbFloor::Any));
+        assert!(!floor("0,0,1,71").names_generations());
+        assert!(floor("Turin=0,0,1,71").names_generations());
+        for bad in [
+            "", "Venice=0,0,1,71", "turin=0,0,1,71", "Turin=0,0,1", "Turin=0,0,1,71;", "Turin=0,0,1,71;Turin=0,0,1,72",
+            "Milan=0,0,31,0,1", "Turin=0,0,1,71;0,0,30,0", "Turin=Genoa=0,0,1,71", "=0,0,1,71",
+        ] {
+            assert_eq!(TcbFloor::parse(bad), None, "{bad:?} should not parse");
+        }
+    }
+
+    /// S-VERIFYTCB: a report is held to the level of its own generation. One
+    /// bare Turin level admitted a Genoa below Genoa's minimum; a generation
+    /// the floor does not name is refused; Siena is told from Genoa by its
+    /// CPUID, and a version-2 report, which has none, is held to both.
+    #[test]
+    fn s_verifytcb_a_report_is_held_to_its_own_generation() {
+        let genoa = |cpuid: (u8, u8), snp: u8| {
+            let wire = [0, 0, 0, 0, 0, 0, snp, 80];
+            with(|r| {
+                r.product = "Genoa";
+                r.cpuid = cpuid;
+                r.current_tcb = wire;
+                r.reported_tcb = wire;
+                r.committed_tcb = wire;
+                r.launch_tcb = wire;
+                r.vcek_tcb = Some(TcbLevel { fmc: None, bl: 0, tee: 0, snp, ucode: 80 });
+            })
+        };
+        let old = genoa((0x19, 0x11), 5);
+        assert_eq!(tcb_problem(&old, floor("0,0,1,71")), None, "what one level lets through");
+        let both = floor("Turin=0,0,1,71;Genoa=0,0,30,0");
+        assert!(tcb_problem(&old, both).expect("refused").contains("below your floor 0,0,30,0"));
+        assert_eq!(tcb_problem(&genoa((0x19, 0x11), 30), both), None);
+        assert!(tcb_problem(&old, floor("Turin=0,0,1,71")).expect("refused").contains("generation Genoa"));
+        let siena = genoa((0x19, 0xA1), 30);
+        assert!(tcb_problem(&siena, both).expect("refused").contains("generation Siena"));
+        assert_eq!(tcb_problem(&siena, floor("Siena=0,0,30,0")), None);
+        let v2 = genoa((0, 0), 30);
+        assert!(tcb_problem(&v2, both).expect("refused").contains("Genoa or Siena"));
+        assert_eq!(tcb_problem(&v2, floor("Genoa=0,0,20,0;Siena=0,0,30,0")), None);
+        assert!(tcb_problem(&v2, floor("Genoa=0,0,31,0;Siena=0,0,30,0")).expect("refused").contains("0,0,31,0"));
     }
 
     // ── S-RELDPTCB ─────────────────────────────────────────────────────
@@ -1234,8 +1377,8 @@ mod tests {
         for bad in ["3,4,5", "3,4,5,6,7,8", "3,4,5,6,x", "3,4,5,x", "", "3", "300,1,1,1", "+3,4,5,6", "3,,5,6"] {
             assert_eq!(TcbLevel::parse(bad), None, "{bad:?} should not parse");
         }
-        assert_eq!(floor("0,0,1,71").to_string(), "0,0,1,71");
-        assert_eq!(floor("0,0,1,71,2").to_string(), "0,0,1,71,2");
+        assert_eq!(TcbLevel::parse("0,0,1,71").expect("a level").to_string(), "0,0,1,71");
+        assert_eq!(TcbLevel::parse("0,0,1,71,2").expect("a level").to_string(), "0,0,1,71,2");
     }
 
     /// S-RELDPTCB: the two layouts of `TcbVersion::from_wire`.

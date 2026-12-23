@@ -4347,11 +4347,17 @@ mod pg_integration {
     }
 
     /// The tables the stale revocation sweep touches: its SELECTs, its
-    /// UPDATE, the blacklist's INSERT and the two triggers' INSERTs
-    /// (2026-10-06). The role under test holds enrollment-svc's grants on
+    /// two UPDATEs (the enclave, and its agent certificates since S-ENCREVCERT),
+    /// the blacklist's INSERT and the two triggers' INSERTs. The role under test holds enrollment-svc's grants on
     /// them, as the migration writes them.
-    const STALE_SWEEP_TABLES: [&str; 5] =
-        ["tenants", "enclaves", "attestation_records", "revocation_list", "node_revocations"];
+    const STALE_SWEEP_TABLES: [&str; 6] = [
+        "tenants",
+        "enclaves",
+        "agent_certificates",
+        "attestation_records",
+        "revocation_list",
+        "node_revocations",
+    ];
 
     /// The two revocation triggers, a role holding the sweep's grants alone,
     /// and a pool of two connections that runs as it: a test run as the
@@ -4476,6 +4482,16 @@ mod pg_integration {
             .expect("the attestation record");
         }
 
+        sqlx::query(
+            "INSERT INTO agent_certificates (serial, enclave_id, tenant_id, region, subject_dn, not_before, not_after) \
+             VALUES ('\\xa1', $1, $2, 'GRA', 'CN=a1', NOW() - INTERVAL '3 hours', NOW() + INTERVAL '1 hour')",
+        )
+        .bind(due)
+        .bind(opted_in)
+        .execute(&pool)
+        .await
+        .expect("the agent certificate");
+
         let store = crate::stale_revocation::PgStaleStore::new(as_role.clone(), "GRA".to_owned());
         // No enclave of any tenant heard in ten minutes - `verified` was
         // last heard two hours ago: the control plane may be the deaf party,
@@ -4493,6 +4509,12 @@ mod pg_integration {
             .expect("the sweep runs under the grants");
         assert_eq!((outcome.listed, outcome.revoked), (1, 1), "{outcome:?}");
         assert_eq!(status_of(&pool, due).await, ("revoked".to_owned(), Some("stale_heartbeat".to_owned())));
+        let certificate: Option<String> = sqlx::query_scalar("SELECT revoke_reason FROM agent_certificates WHERE enclave_id = $1")
+            .bind(due)
+            .fetch_one(&pool)
+            .await
+            .expect("the certificate row");
+        assert_eq!(certificate.as_deref(), Some("stale_heartbeat"), "its certificate is revoked with it");
         for (left, why) in [(recent, "unheard for less"), (never, "not opted in"), (frozen, "suspended tenant")] {
             assert_eq!(status_of(&pool, left).await.0, "stale", "{why}");
         }

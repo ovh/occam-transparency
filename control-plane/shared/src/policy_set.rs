@@ -774,8 +774,13 @@ pub const fn check_floor(floor: i64, epoch: i64) -> Result<(), PolicySetError> {
 /// epoch), so two sets at one epoch is a substitution. And a tenant it holds
 /// a floor for is a tenant that signed: [`refuse_keyless`](Self::refuse_keyless)
 /// refuses to read it as one that signs nothing once its key is gone
-/// (S-KCHAINERASE). Neither is recorded in the database: a floor seeded at
-/// start ([`raise`](Self::raise)) knows no set until one is admitted at it.
+/// (S-KCHAINERASE). The set is not recorded in the database: a floor seeded
+/// at start ([`raise`](Self::raise)) knows no set until one is admitted at it.
+/// Across a restart the database refuses the second set: one signature per
+/// tenant and epoch, which no service role may update or delete. The
+/// superuser can, and could rewrite a recorded digest as well, so none is
+/// kept; the result's `set_epoch` and policy digest let a Relying Party catch
+/// it (2026-12-23).
 #[derive(Debug, Default)]
 pub struct EpochFloor(Mutex<HashMap<Uuid, Floor>>);
 

@@ -89,7 +89,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use occam_shared::k8s_binding;
-use occam_verify::signer_evidence::{EvidenceError, SignerKey, TcbLevel};
+use occam_verify::signer_evidence::{EvidenceError, SignerKey, TcbFloor};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::UnixListener;
 use tokio::sync::watch;
@@ -609,7 +609,7 @@ pub type EvidenceCheck = fn(
     &[u8],
     &[[u8; 48]],
     Option<&str>,
-    Option<TcbLevel>,
+    Option<TcbFloor>,
     std::time::SystemTime,
 ) -> Result<SignerKey, EvidenceError>;
 
@@ -759,14 +759,23 @@ fn cache_key(kid: &str, pinned: &[[u8; 48]]) -> (String, Vec<[u8; 48]>) {
 }
 
 /// What the agent says once at start when the node pins no floor for the
-/// decision plane's SEV-SNP TCB (S-RELDPTCB), or `None` when it pins one.
+/// decision plane's SEV-SNP TCB (S-RELDPTCB), or pins one level for any
+/// generation (S-VERIFYTCB); `None` when it pins a level per generation.
 #[must_use]
-pub fn no_dp_floor_warning(config: &AgentConfig) -> Option<&'static str> {
-    config.dp_snp_min_tcb.is_none().then_some(
-        "OCCAM_DP_SNP_MIN_TCB is not set: the decision plane's signer evidence is held to no SEV-SNP TCB floor \
-         (only its certificates' windows, its measurement and its binding); set bl,tee,snp,ucode[,fmc] in the \
-         node's measured configuration (occam-k8s node-image build --dp-snp-tcb-floor)",
-    )
+pub const fn no_dp_floor_warning(config: &AgentConfig) -> Option<&'static str> {
+    match config.dp_snp_min_tcb {
+        None => Some(
+            "OCCAM_DP_SNP_MIN_TCB is not set: the decision plane's signer evidence is held to no SEV-SNP TCB floor \
+             (only its certificates' windows, its measurement and its binding); set a level per generation, \
+             Turin=0,0,1,71, in the node's measured configuration (occam-k8s node-image build --dp-snp-tcb-floor)",
+        ),
+        Some(floor) if !floor.names_generations() => Some(
+            "OCCAM_DP_SNP_MIN_TCB names no processor generation, so its one level is held to any: AMD numbers each \
+             generation's levels on a scale of its own; write a level per generation, Turin=0,0,1,71, in the node's \
+             measured configuration (occam-k8s node-image build --dp-snp-tcb-floor)",
+        ),
+        Some(_) => None,
+    }
 }
 
 /// Verifies peers' EATs: the agent's side of `/wg-verify-peer`.
@@ -777,7 +786,7 @@ pub struct PeerVerifier {
     evidence_check: EvidenceCheck,
     /// The node's floor for the decision plane's SEV-SNP TCB, from its
     /// measured configuration (`OCCAM_DP_SNP_MIN_TCB`, S-RELDPTCB).
-    dp_snp_min_tcb: Option<TcbLevel>,
+    dp_snp_min_tcb: Option<TcbFloor>,
     discovery: Mutex<Option<(Instant, Discovery)>>,
     evidence: Mutex<EvidenceCache>,
     admitted: Mutex<HashMap<String, String>>,
