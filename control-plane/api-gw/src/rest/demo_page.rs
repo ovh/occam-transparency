@@ -78,7 +78,7 @@ pub const PATH: &str = "/demo";
 /// admits the service's origin only), though its meta names the bucket.
 pub const CSP: &str = concat!(
     "default-src 'none'; ",
-    "script-src 'sha256-I+DoZfK9w3qbnJEtP2J8rHO30u8uiApDOwr0gGiI+cI=' ",
+    "script-src 'sha256-MHEeD4AR3WCMVxtKmzW6iZ/erG7rZdS9uQ1bO6yyNBs=' ",
     "'sha256-by4rX/yEWsAVW6uT8nimpThmrnt+p3CuBnEnMEqy1Q8='; ",
     "style-src 'sha256-6ka2Kg2x6ztT/cFi9LeKsw4ZM4ZcXEdanGD2a5dXuAo=' ",
     "'sha256-F4N+0fD8AXO5fJF5ZDkQLBJC7ooiFrZP8unKnZyfQzk='; ",

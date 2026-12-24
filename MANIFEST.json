@@ -1,9 +1,9 @@
 {
- "decision_plane_measurement": "a5525856aad4e2ac729ff78c86fafccf76e45c41f30f768c2f3074661d597d074da96195168cbcfe3c1ae68b6573924b",
+ "decision_plane_measurement": "dc159fff331a6796452a0a9c8ceb7bab0f5ff82f19b63ce32ce81d7a7f56d981f25c96287131520522b19f8a6439efdb",
  "dp_binaries": {
   "binaries": {
    "occam-api-gw": {
-    "sha256": "b3da924fafe83bdc063b3687f319e18e01b9d612ffd4a2aaef681ca98064d4b9",
+    "sha256": "2ad101d95a4712ee5877d3bb6306f1d2da21f9679650d35399d17831385754d3",
     "size": 30600288
    },
    "occam-policy-engine": {
@@ -56,7 +56,7 @@
   },
   "README.md": {
    "mode": "644",
-   "sha256": "3d1e1ebc1649b22fe007b1b430fe2cccf50a0ecb96123ac76f3ea450db12eaef",
+   "sha256": "f9708a715f4aa748287e770f51a7f90e4cba06d6fd6f8105b997433785021a4b",
    "size": 9294
   },
   "SECURITY.md": {
@@ -236,7 +236,7 @@
   },
   "control-plane/api-gw/src/rest/demo_page.rs": {
    "mode": "644",
-   "sha256": "e05fd3f5d9ef03c4c8fb7d01bb6d58a241344ac468dc020e7377e14893b2127e",
+   "sha256": "dde81a5a97380802a92fb68f7b6b5ecb8459b483c7b1e5e84e6dc461725c6a02",
    "size": 47126
   },
   "control-plane/api-gw/src/rest/dp_bundle.rs": {
@@ -451,7 +451,7 @@
   },
   "control-plane/api-gw/static/demo/index.html": {
    "mode": "644",
-   "sha256": "993faba7e40000bd5dca7544893bc4a76704979250973ec6143255c5561efd23",
+   "sha256": "afadf49330724137117374609234cfa47e18298b99a729f6d8d0f934c18c9b0f",
    "size": 1121918
   },
   "control-plane/api-gw/static/transparency/index.html": {
@@ -1577,9 +1577,9 @@
  },
  "format": "occam-transparency/v1",
  "names_in_sources_accepted": false,
- "occam_commit": "69f57ca83de10123c940ed7d3f4336278a3ca059",
- "occam_tree": "357cbe18469cc67faed1dba664cfa4c3872dcd82",
- "source_date_epoch": 1798103669,
+ "occam_commit": "545cc2de979cbb7a7d7290b7923acd0884ceb2c8",
+ "occam_tree": "d189ecb0a5aeb9ffc30df3be0e6c3f766d881b4c",
+ "source_date_epoch": 1798117416,
  "source_paths": [
   "Cargo.toml",
   "Cargo.lock",
@@ -1610,6 +1610,6 @@
   "control-plane/api-gw/static",
   "data-plane/occam-agent/pkg"
  ],
- "tag": "dp-a5525856aad4",
+ "tag": "dp-dc159fff331a",
  "toolchain": "1.100.0"
 }
